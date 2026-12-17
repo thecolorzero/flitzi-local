@@ -153,13 +153,13 @@ const ENGS = { fmt: null, inputs: new Set(), wins: new Map(), map: new Map(), pg
 function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
   if (c === 'format') ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den };
   else if (c === 'open') ENGS.inputs.add(cmd.i); else if (c === 'close') ENGS.inputs.delete(cmd.i);
-  else if (c === 'win') { if (cmd.master) for (const w of ENGS.wins.values()) w.master = false; ENGS.wins.set(res.id, { mon: cmd.mon, which: cmd.which, master: !!cmd.master }); ENGS.map.set(res.id, res.id); }
+  else if (c === 'win') { if (cmd.master) for (const w of ENGS.wins.values()) w.master = false; ENGS.wins.set(res.win, { mon: cmd.mon, which: cmd.which, master: !!cmd.master }); ENGS.map.set(res.win, res.win); }
   else if (c === 'winclose') ENGS.wins.delete(cmd._orig || cmd.id);
   else if (c === 'state') { ENGS.pgm = res.program; ENGS.pvw = res.preview; }
   else if (c === 'cut') ENGS.pgm = cmd.src; else if (c === 'pvw') ENGS.pvw = cmd.src; }
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
   await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) await engRaw({ c: 'open', i });
-  for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) ENGS.map.set(orig, r.id); }
+  for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) ENGS.map.set(orig, r.win); }
   if (ENGS.pgm != null) await engRaw({ c: 'cut', src: ENGS.pgm }); if (ENGS.pvw != null) await engRaw({ c: 'pvw', src: ENGS.pvw }); }
 function engRaw(cmd) { if (!ENG.sock) return Promise.resolve({ ok: false, error: 'Maschine läuft nicht' });
   const id = ++ENG.id; return new Promise(ok => { const t = setTimeout(() => { ENG.wait.delete(id); ok({ ok: false, error: 'Zeitüberschreitung' }); }, 15000); ENG.wait.set(id, { ok, t }); ENG.sock.write(JSON.stringify(Object.assign({}, cmd, { id })) + '\n'); }); }

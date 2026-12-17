@@ -5,7 +5,7 @@ on:
     paths: ['app/**', '.github/workflows/app-windows.yml']
   workflow_dispatch: {}
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: windows-2022
@@ -51,6 +51,15 @@ jobs:
           Rename-Item "app/out/Flitzi Local-win32-x64" "Flitzi Local"
           Compress-Archive -Path "app/out/Flitzi Local" -DestinationPath dist/Flitzi-Local-App-Windows.zip -CompressionLevel Optimal
           Get-Item dist/Flitzi-Local-App-Windows.zip | Select-Object Name, Length
+      - name: App-Dateien auf Branch app-build (zum schnellen Austauschen am Testrechner, ohne Release)
+        shell: bash
+        run: |
+          mkdir -p ab && cp -r "app/out/Flitzi Local/resources/app/." ab/
+          cd ab && rm -rf node_modules
+          echo "${GITHUB_SHA}" > BUILD.txt
+          git init -q && git checkout -q -b app-build
+          git -c user.name=ci -c user.email=ci@local add -A && git -c user.name=ci -c user.email=ci@local commit -qm "Build ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" app-build
       - uses: actions/upload-artifact@v4
         with:
           name: Flitzi-Local-App-Windows

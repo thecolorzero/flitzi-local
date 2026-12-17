@@ -39,7 +39,8 @@ contextBridge.exposeInMainWorld('fzApp', {
   } : null,
   /* Videomaschine als eigener Prozess (Direct3D 12): call({c:'…', …}) → Antwort; on(cb) für 'restart' */
   eng: { call: cmd => ipcRenderer.invoke('fz-eng', cmd), has: () => ipcRenderer.invoke('fz-eng-has'), on: cb => { const f = (e, ev) => cb(ev); ipcRenderer.on('fz-eng-event', f); return () => ipcRenderer.removeListener('fz-eng-event', f); } },
-  info: () => ipcRenderer.invoke('fz-info')
+  info: () => ipcRenderer.invoke('fz-info'),
+  placeOut: (name, pos) => ipcRenderer.send('fz-place', { name: String(name), pos: Object.assign({}, pos) })
 });
 window.addEventListener('beforeunload', () => { try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {} try { ENG && ENG.stop(); } catch (e) {} try { ENG && ENG.resetAllDisplayModes(); } catch (e) {} });
 
@@ -86,6 +87,14 @@ const MAIN = `(() => {
     } catch (e) { tracks.forEach(t => t.stop()); throw e; }
     return new MediaStream(tracks);
   };
+  /* Ausgabe-Fenster: moveTo/resizeTo/focus an die App weitergeben – im Vollbild würde Windows sie ignorieren */
+  { const oOpen = window.open; window.open = function (u, n) { const w = oOpen.apply(this, arguments);
+      if (w && n && A.placeOut) try { const mt = w.moveTo.bind(w), rt = w.resizeTo.bind(w), fo = w.focus.bind(w);
+        w.moveTo = (x, y) => { A.placeOut(n, { x, y }); try { mt(x, y); } catch (e) {} };
+        w.resizeTo = (a, b) => { A.placeOut(n, { w: a, h: b }); try { rt(a, b); } catch (e) {} };
+        w.focus = () => { A.placeOut(n, {}); try { fo(); } catch (e) {} };
+      } catch (e) {}
+      return w; }; }
   /* App-Start: direkt in die Live-Regie */
   if (/[?&]app=1/.test(location.search)) { let n = 0; const go = () => { if (window.FZREGIE && typeof FZREGIE.open === 'function') { if (!document.querySelector('.rg')) FZREGIE.open(); return; } if (++n < 200) setTimeout(go, 100); }; if (document.readyState === 'loading') addEventListener('DOMContentLoaded', go); else go(); }
   try { document.documentElement.classList.add('fz-app'); } catch (e) {}

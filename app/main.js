@@ -91,30 +91,12 @@ function wire(wc) {
     if (url && !url.startsWith('about:') && !isLocal(url)) { shell.openExternal(url); return { action: 'deny' }; }
     return { action: 'allow', overrideBrowserWindowOptions: winOpts({ backgroundColor: '#000000', title: 'Flitzi Ausgabe' }) };
   });
-  wc.on('did-create-window', w => {
+  wc.on('did-create-window', (w, det) => {
     wire(w.webContents);
+    const nm = det && det.frameName; if (nm) { OUTW.set(nm, w); w.on('closed', () => { if (OUTW.get(nm) === w) OUTW.delete(nm); }); }
     /* Ausgabe-Fenster auf einem anderen Monitor: gleich Vollbild, ohne Doppelklick */
     const fs_ = () => { try { const d = screen.getDisplayMatching(w.getBounds()); if (d.id !== screen.getPrimaryDisplay().id && !w.isFullScreen()) { w.setBounds(d.bounds); w.setFullScreen(true); } } catch (e) {} };
     setTimeout(fs_, 400); w.on('moved', () => setTimeout(fs_, 200));
-    /* Die Regie legt ein offenes Ausgabe-Fenster per moveTo/resizeTo auf einen anderen Bildschirm.
-       Ein Fenster im Vollbild ignoriert das – deshalb hier selbst umsetzen und das Fenster nach vorn holen
-       (sonst bleibt z. B. Program hinter Stage auf dem Fernseher bzw. lässt sich nicht mehr zurückholen). */
-    let placeT = null;
-    w.webContents.on('content-bounds-updated', (e, b) => {
-      clearTimeout(placeT);
-      placeT = setTimeout(() => {
-        try {
-          const to = screen.getDisplayMatching(b), from = screen.getDisplayMatching(w.getBounds());
-          const front = () => { try { w.show(); w.moveTop(); w.focus(); } catch (x) {} };
-          if (w.isFullScreen() && to.id !== from.id) {
-            w.once('leave-full-screen', () => setTimeout(() => {
-              try { w.setBounds(to.id === screen.getPrimaryDisplay().id ? b : to.bounds); if (to.id !== screen.getPrimaryDisplay().id) w.setFullScreen(true); front(); log('Ausgabe-Fenster umgesetzt auf', to.label || to.id); } catch (x) {}
-            }, 150));
-            w.setFullScreen(false);
-          } else front();
-        } catch (x) { log('Fenster umsetzen fehlgeschlagen', String(x)); }
-      }, 60);
-    });
   });
   wc.on('console-message', (e, level, msg, line, src) => { if (level >= 3) log('Seite-Fehler:', String(msg).slice(0, 500), src ? '(' + String(src).split('/').pop() + ':' + line + ')' : ''); });
   wc.on('did-fail-load', (e, code, desc, url) => log('Laden fehlgeschlagen', code, desc, url));
@@ -173,6 +155,25 @@ async function engCall(cmd) {
 ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; if (ENG.sock) await engCall({ c: 'quit' }); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
 ipcMain.handle('fz-eng-has', () => !!engExe());
 app.on('before-quit', () => { ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });
+/* Ausgabe-Fenster umsetzen: die Regie ruft moveTo/resizeTo/focus auf dem Fenster auf (über preload weitergereicht).
+   Ein Fenster im Vollbild ignoriert moveTo, und focus() holt es nicht nach vorn – das erledigen wir hier.
+   (Sonst blieb Program hinter Stage auf dem Fernseher bzw. ließ sich nicht mehr umsetzen.) */
+const OUTW = new Map(), PLACE = new Map();
+function placeOut(nm) {
+  const w = OUTW.get(nm), P = PLACE.get(nm); PLACE.delete(nm); if (!w || w.isDestroyed() || !P) return;
+  const front = () => { try { if (w.isMinimized()) w.restore(); w.show(); w.moveTop(); w.focus(); } catch (x) {} };
+  try {
+    const cur = w.getBounds();
+    if (P.x == null) { front(); return; }
+    const b = { x: Math.round(P.x), y: Math.round(P.y), width: Math.round(P.w || cur.width), height: Math.round(P.h || cur.height) };
+    const to = screen.getDisplayMatching(b), from = screen.getDisplayMatching(cur), prim = to.id === screen.getPrimaryDisplay().id;
+    const put = () => { try { w.setBounds(prim ? b : to.bounds); if (!prim) w.setFullScreen(true); front(); log('Ausgabe-Fenster', nm, '→', prim ? 'Hauptbildschirm (Fenster)' : 'Bildschirm ' + (to.label || to.id) + ' (Vollbild)'); } catch (x) {} };
+    if (w.isFullScreen() && to.id !== from.id) { w.once('leave-full-screen', () => setTimeout(put, 150)); w.setFullScreen(false); }
+    else if (to.id !== from.id || !w.isFullScreen()) put();
+    else front();
+  } catch (x) { log('Fenster umsetzen fehlgeschlagen', String(x)); }
+}
+ipcMain.on('fz-place', (e, m) => { if (!m || !m.name) return; const P = PLACE.get(m.name) || {}; Object.assign(P, m.pos || {}); PLACE.set(m.name, P); clearTimeout(P.t); P.t = setTimeout(() => placeOut(m.name), 120); });
 ipcMain.on('fz-log', (e, t) => log(String(t).slice(0, 4000)));
 
 const menu = Menu.buildFromTemplate([

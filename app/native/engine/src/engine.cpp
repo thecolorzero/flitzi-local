@@ -106,7 +106,7 @@ Tex pgm, pvw;
 const char* HLSL = R"(
 cbuffer P : register(b0) { float4 rect; float4 uvr; float alpha; float wipe; float srcW; float pad; };
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
-V vs_main(uint id : SV_VertexID) { float2 q = float2((id << 1) & 2, id & 2) * 0.5; V o; o.uv = uvr.xy + q * uvr.zw; float2 p = rect.xy + q * rect.zw; o.pos = float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1); return o; }
+V vs_main(uint id : SV_VertexID) { float2 q = float2(id & 1, id >> 1); V o; o.uv = uvr.xy + q * uvr.zw; float2 p = rect.xy + q * rect.zw; o.pos = float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1); return o; }
 Texture2D tx : register(t0); SamplerState sl : register(s0); SamplerState sp : register(s1);
 float4 ps_tex(V i) : SV_Target { if (wipe >= 0 && i.uv.x > wipe) discard; float4 c = tx.Sample(sl, i.uv); return float4(c.rgb, c.a * alpha); }
 float4 ps_yuv(V i) : SV_Target {
@@ -140,7 +140,7 @@ void draw(ID3D11RenderTargetView* rtv, int rw, int rh, ID3D11ShaderResourceView*
   CB c = {{x, y, w, h}, {0, 0, 1, 1}, alpha, wipe, srcW, 0}; ctx->UpdateSubresource(cbuf, 0, nullptr, &c, 0, 0);
   ctx->VSSetShader(vs, nullptr, 0); ctx->VSSetConstantBuffers(0, 1, &cbuf); ctx->PSSetShader(ps, nullptr, 0); ctx->PSSetConstantBuffers(0, 1, &cbuf);
   ID3D11SamplerState* ss[2] = {smpLin, smpPt}; ctx->PSSetSamplers(0, 2, ss); ctx->PSSetShaderResources(0, 1, &srv);
-  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); ctx->IASetInputLayout(nullptr); ctx->Draw(3, 0);
+  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); ctx->IASetInputLayout(nullptr); ctx->Draw(4, 0);
   ID3D11ShaderResourceView* none = nullptr; ctx->PSSetShaderResources(0, 1, &none);
 }
 // Seitenverhältnis erhalten (Balken statt verzerrt)

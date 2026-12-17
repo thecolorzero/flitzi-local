@@ -15,7 +15,7 @@ module.exports = {
       frame: () => new Promise(res => setTimeout(() => {
         if (stopped) return; n++;
         if (ok) { const off = (n * 8) % W; for (let y = 0; y < H; y++) for (let x = 0; x < W; x += 2) { const b = bars[Math.floor(((x + off) % W) / (W / 8))]; const p = y * row + x * 2; buf[p] = b[1]; buf[p + 1] = b[0]; buf[p + 2] = b[2]; buf[p + 3] = b[0]; } }
-        const sf = 1920, a = Buffer.alloc(sf * 2 * 2); for (let i = 0; i < sf; i++) { const v = Math.round(Math.sin((n * sf + i) * 2 * Math.PI * 440 / 48000) * 8000); a.writeInt16LE(v, i * 4); a.writeInt16LE(v, i * 4 + 2); }
+        const sf = 1920, C = o.channels || 2, k = C > 2 ? 2 : 0, a = Buffer.alloc(sf * C * 2); for (let i = 0; i < sf; i++) { const v = Math.round(Math.sin((n * sf + i) * 2 * Math.PI * 440 / 48000) * 8000); a.writeInt16LE(v, (i * C + k) * 2); a.writeInt16LE(v, (i * C + k + 1) * 2); } /* bei mehr als 2 Kanälen liegt der Ton auf 3/4 */
         res({ type: 'frame', video: { type: 'videoFrame', width: W, height: H, rowBytes: row, data: buf, hasNoInputSource: !ok, displayMode: ok ? HI50 : o.displayMode, fps: 25 }, audio: { type: 'audioPacket', sampleFrameCount: sf, data: a } });
       }, 40))
     };

@@ -81,13 +81,19 @@ function card(D, txt, sub) { /* Hinweisbild ohne WebGL-Text: kleines 2D-Canvas a
 
 /* ---------- Ton: 16-bit verschachtelt → Float32 je Kanal ---------- */
 function audio(D, f) {
-  const a = f.audio; if (!a || !a.data) return;
-  /* Pegel mitzählen (für Status/Protokoll), auch ohne Abnehmer */
-  if (++D.aN % 25 === 1) { const dv = new Int16Array(a.data.buffer, a.data.byteOffset, a.data.length >> 1); let m = 0; for (let k = 0; k < dv.length; k += 7) { const x = Math.abs(dv[k]); if (x > m) m = x; } D.aPk = Math.round(m / 327.68) / 100;
-    if (D.aN === 1 || D.aN % 1500 === 1) lg(D.name + ': Ton kommt an (' + D.ch + ' Kanäle), Pegel ' + D.aPk); }
-  if (!D.onAudio.size) return; const ch = D.ch, n = a.sampleFrameCount || (a.data.length / (2 * ch)); if (!n) return;
-  const L = new Float32Array(n), R = new Float32Array(n), dv = new Int16Array(a.data.buffer, a.data.byteOffset, n * ch);
-  for (let i = 0; i < n; i++) { L[i] = dv[i * ch] / 32768; R[i] = dv[i * ch + (ch > 1 ? 1 : 0)] / 32768; }
+  const a = f.audio; if (!a || !a.data) return; const ch = D.ch, n = a.sampleFrameCount || (a.data.length / (2 * ch)); if (!n) return;
+  const dv = new Int16Array(a.data.buffer, a.data.byteOffset, n * ch);
+  /* Pegel je Kanal mitzählen (Status/Protokoll). Ist das gewählte Paar stumm, aber ein anderes nicht → automatisch dorthin wechseln */
+  if (++D.aN % 25 === 1) {
+    const P = new Array(ch).fill(0); for (let i = 0; i < n; i += 3) for (let c = 0; c < ch; c++) { const x = Math.abs(dv[i * ch + c]); if (x > P[c]) P[c] = x; }
+    D.aCh = P.map(x => Math.round(x / 327.68) / 100); D.aPk = Math.max(D.aCh[D.pair] || 0, D.aCh[D.pair + 1] || 0);
+    let best = -1, bv = 0; for (let c = 0; c + 1 < ch; c += 2) { const v = Math.max(D.aCh[c], D.aCh[c + 1]); if (v > bv) { bv = v; best = c; } }
+    if (D.aPk < 0.003 && best >= 0 && best !== D.pair && bv > 0.02) { if (++D.aSw >= 3) { D.pair = best; D.aSw = 0; lg(D.name + ': Ton auf Kanal ' + (best + 1) + '/' + (best + 2) + ' gewechselt (1/2 stumm)'); } } else D.aSw = 0;
+    if (D.aN === 1 || D.aN % 1500 === 1) lg(D.name + ': Ton ' + ch + ' Kanäle, Pegel je Kanal ' + D.aCh.join(' ') + ', benutzt ' + (D.pair + 1) + '/' + (D.pair + 2));
+  }
+  if (!D.onAudio.size) return;
+  const L = new Float32Array(n), R = new Float32Array(n), l = D.pair, r = ch > l + 1 ? l + 1 : l;
+  for (let i = 0; i < n; i++) { L[i] = dv[i * ch + l] / 32768; R[i] = dv[i * ch + r] / 32768; }
   for (const cb of D.onAudio) try { cb(L, R, 48000); } catch (e) {}
 }
 
@@ -116,8 +122,14 @@ function noSignal(D) {
   D.status = 'kein Signal'; D.mode = ''; card(D, 'Kein Signal', D.name); lg(D.name + ': kein Signal');
   for (const cb of D.onInfo) try { cb(info(D)); } catch (e) {}
 }
-function openCap(D, code, detect) {
-  return native().capture({ deviceIndex: D.i, displayMode: bm(code), pixelFormat: bm('2vuy'), channels: D.ch, sampleRate: 48000, sampleType: 16, formatDetection: !!detect });
+async function openCap(D, code, detect) {
+  /* möglichst viele Tonkanäle (16 → 8 → 2), damit auch Ton auf höheren Kanälen ankommt */
+  const C = D.chOk ? [D.chOk] : [16, 8, 2]; let last = null;
+  for (const ch of C) {
+    try { const cap = await native().capture({ deviceIndex: D.i, displayMode: bm(code), pixelFormat: bm('2vuy'), channels: ch, sampleRate: 48000, sampleType: 16, formatDetection: !!detect }); D.ch = ch; D.chOk = ch; return cap; }
+    catch (e) { last = e; if (!/audio/i.test(String(e && e.message || e))) throw e; }
+  }
+  throw last;
 }
 async function run(D) {
   const n = native();
@@ -181,7 +193,7 @@ async function probe(i) {
   lg('Probe Eingang ' + i + ': ' + out.join(' | '));
   return out;
 }
-function info(D) { return { i: D.i, name: D.name, status: D.status, mode: D.mode, width: D.w, height: D.h, fps: D.fps, frames: D.frames, err: D.err || '', detect: !!D.detect, audioPackets: D.aN, audioPeak: D.aPk }; }
+function info(D) { return { i: D.i, name: D.name, status: D.status, mode: D.mode, width: D.w, height: D.h, fps: D.fps, frames: D.frames, err: D.err || '', detect: !!D.detect, audioPackets: D.aN, audioPeak: D.aPk, audioChannels: D.aCh, audioPair: D.pair + 1 }; }
 
 function open(i, opt) {
   i = +i; let D = DEV.get(i);
@@ -189,7 +201,7 @@ function open(i, opt) {
   const L = list().find(x => x.i === i); if (!L) throw new Error('DeckLink-Eingang ' + i + ' nicht gefunden');
   const cv = document.createElement('canvas'); cv.width = 1920; cv.height = 1080; cv.id = 'fzdl-' + i + '-' + Date.now().toString(36);
   cv.style.cssText = 'position:fixed;left:-10000px;top:0;width:16px;height:9px;pointer-events:none'; (document.body || document.documentElement).appendChild(cv);
-  D = { i, name: L.name, cv, cvId: cv.id, refs: 1, aPk: 0, aN: 0, closed: false, status: 'sucht', mode: '', w: 1920, h: 1080, fps: 50, frames: 0, ch: 2, onAudio: new Set(), onInfo: new Set() };
+  D = { i, name: L.name, cv, cvId: cv.id, refs: 1, aPk: 0, aN: 0, aCh: [], aSw: 0, pair: 0, closed: false, status: 'sucht', mode: '', w: 1920, h: 1080, fps: 50, frames: 0, ch: 2, onAudio: new Set(), onInfo: new Set() };
   DEV.set(i, D); card(D, 'Suche Signal …', L.name); run(D).catch(e => { D.err = String(e); });
   return { id: D.cvId, ...info(D) };
 }

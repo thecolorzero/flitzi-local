@@ -125,6 +125,35 @@ async function createMain() {
 
 /* Regie öffnen, sobald die Seite bereit ist (Hinweis aus dem Preload) */
 ipcMain.handle('fz-info', () => ({ version: app.getVersion(), port: PORT, test: TEST, gpu: GPU }));
+/* ===== Videomaschine (eigener Prozess, Direct3D 12) – Start, Steuerkanal, Wiederanlauf =====
+   Die Maschine läuft getrennt von der Oberfläche: hängt oder lädt die Oberfläche neu, läuft das Bild weiter.
+   Stürzt die Maschine ab, startet sie hier sofort neu; die Oberfläche bekommt 'restart' und schickt ihren Zustand neu. */
+const ENG = { proc: null, sock: null, buf: '', id: 0, wait: new Map(), starting: null, want: false, restarts: 0 };
+const ENG_PIPE = 'flitzi-engine-' + process.pid;
+function engExe() { const p = path.join(__dirname, 'engine', 'flitzi-engine.exe'); return fs.existsSync(p) ? p : null; }
+function engEvent(ev) { for (const w of BrowserWindow.getAllWindows()) try { w.webContents.send('fz-eng-event', ev); } catch (e) {} }
+function engConnect(tries) { return new Promise((ok, no) => { const net = require('net'); const go = n => { const s = net.connect('\\\\.\\pipe\\' + ENG_PIPE);
+  s.once('connect', () => { ENG.sock = s; ENG.buf = ''; s.setEncoding('utf8');
+    s.on('data', d => { ENG.buf += d; let i; while ((i = ENG.buf.indexOf('\n')) >= 0) { const line = ENG.buf.slice(0, i); ENG.buf = ENG.buf.slice(i + 1); let o; try { o = JSON.parse(line); } catch (e) { continue; } const w = ENG.wait.get(o.id); if (w) { ENG.wait.delete(o.id); clearTimeout(w.t); w.ok(o); } } });
+    s.on('close', () => { ENG.sock = null; for (const w of ENG.wait.values()) { clearTimeout(w.t); w.ok({ ok: false, error: 'Verbindung zur Maschine getrennt' }); } ENG.wait.clear(); }); ok(); });
+  s.once('error', () => { if (n <= 0) return no(new Error('Maschine antwortet nicht')); setTimeout(() => go(n - 1), 150); }); }; go(tries); }); }
+function engStart() {
+  if (ENG.starting) return ENG.starting; const exe = engExe(); if (!exe) return Promise.reject(new Error('Videomaschine fehlt in dieser App-Version'));
+  ENG.want = true; ENG.starting = new Promise((ok, no) => {
+    const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')], { windowsHide: true, stdio: 'ignore' });
+    ENG.proc = p; log('Videomaschine gestartet (pid ' + p.pid + ')');
+    p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
+      if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engEvent({ t: 'restart', n: ENG.restarts })).catch(() => {}), 500); } });
+    engConnect(60).then(ok, e => { ENG.starting = null; no(e); });
+  }); return ENG.starting;
+}
+async function engCall(cmd) {
+  if (!ENG.sock) await engStart(); if (!ENG.sock) throw new Error('Maschine nicht erreichbar');
+  const id = ++ENG.id; return new Promise(ok => { const t = setTimeout(() => { ENG.wait.delete(id); ok({ ok: false, error: 'Zeitüberschreitung' }); }, 15000); ENG.wait.set(id, { ok, t }); ENG.sock.write(JSON.stringify(Object.assign({}, cmd, { id })) + '\n'); });
+}
+ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; if (ENG.sock) await engCall({ c: 'quit' }); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
+ipcMain.handle('fz-eng-has', () => !!engExe());
+app.on('before-quit', () => { ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });
 ipcMain.on('fz-log', (e, t) => log(String(t).slice(0, 4000)));
 
 const menu = Menu.buildFromTemplate([

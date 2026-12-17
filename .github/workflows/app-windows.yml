@@ -58,7 +58,7 @@ jobs:
           cd ab && rm -rf node_modules server test native/macadam out
           echo "${GITHUB_SHA}" > BUILD.txt
           git init -q && git checkout -q -b app-build
-          git -c user.name=ci -c user.email=ci@local add -A && git -c user.name=ci -c user.email=ci@local commit -qm "Build ${GITHUB_SHA}"
+          rm -f .gitignore && git -c user.name=ci -c user.email=ci@local add -A -f && git -c user.name=ci -c user.email=ci@local commit -qm "Build ${GITHUB_SHA}"
           git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" app-build
       - uses: actions/upload-artifact@v4
         with:

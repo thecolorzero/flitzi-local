@@ -17,6 +17,7 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 
+if (process.env.FLITZI_USERDATA) app.setPath('userData', process.env.FLITZI_USERDATA);
 if (!app.requestSingleInstanceLock()) { app.quit(); }
 app.on('second-instance', () => { if (mainWin) { if (mainWin.isMinimized()) mainWin.restore(); mainWin.focus(); } });
 

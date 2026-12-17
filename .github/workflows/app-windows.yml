@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,7 +22,7 @@ jobs:
         shell: bash
         run: |
           EV=$(node -p "require('../../node_modules/electron/package.json').version")
-          npx --yes node-gyp@10 rebuild --target=$EV --arch=x64 --dist-url=https://electronjs.org/headers
+          npx --yes node-gyp@11 rebuild --target=$EV --arch=x64 --dist-url=https://electronjs.org/headers
           cp build/Release/macadam.node ../macadam.node
       - name: Flitzi-Server dazulegen
         shell: pwsh

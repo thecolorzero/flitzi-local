@@ -2,16 +2,16 @@
 const { _electron: electron } = require(process.env.PW || 'playwright');
 const path = require('path');
 (async () => {
-  const app = await electron.launch({ executablePath: process.env.ELECTRON, args: [path.join(__dirname, '..'), '--no-sandbox'], env: Object.assign({}, process.env, { FLITZI_TEST: '1', FLITZI_DECKLINK_MOCK: path.join(__dirname, 'mock-macadam.js') }) });
+  const app = await electron.launch({ executablePath: process.env.ELECTRON, args: [path.join(__dirname, '..'), '--no-sandbox'], env: Object.assign({}, process.env, { FLITZI_USERDATA: require('fs').mkdtempSync(require('os').tmpdir() + '/fzapp-'), FLITZI_TEST: '1', FLITZI_DECKLINK_MOCK: path.join(__dirname, 'mock-macadam.js') }) });
   const errs = []; let w = null;
   for (let i = 0; i < 60 && !w; i++) { for (const p of app.windows()) if (p.url().includes('localhost')) w = p; if (!w) await new Promise(r => setTimeout(r, 500)); }
   if (!w) { console.log('kein Hauptfenster', app.windows().map(p => p.url())); await app.close(); process.exit(1); }
-  w.on('pageerror', e => errs.push(String(e).slice(0, 300))); w.on('console', m => { if (m.type() === 'error') errs.push('console: ' + m.text().slice(0, 200)); });
+  w.on('pageerror', e => errs.push(String(e).slice(0, 300))); w.on('console', m => { if (m.type() === 'error') errs.push('console: ' + m.text().slice(0, 200)); }); w.on('requestfailed', r => errs.push('failed ' + r.url().slice(0, 120)));
   const L = process.env.LAB || '/home/claude/lab/';
   const R = [['**/three.min.js', L + 'three.min.js'], ['**/qrcode.js', L + 'node_modules/qrcode-generator/qrcode.js'], ['**/opentype.min.js', L + 'node_modules/opentype.js/dist/opentype.min.js'], ['**/jszip.min.js', L + 'node_modules/jszip/dist/jszip.min.js']];
   for (const [pat, f] of R) await w.context().route(pat, r => r.fulfill({ path: f, contentType: 'text/javascript' }));
   await w.reload(); await w.waitForTimeout(1500);
-  await w.waitForFunction(() => !!document.querySelector('.rg'), null, { timeout: 30000 });
+  try { await w.waitForFunction(() => !!document.querySelector('.rg'), null, { timeout: 30000 }); } catch (e) { await w.screenshot({ path: '/tmp/app_fail.png' }); console.log('URL', w.url(), await w.evaluate(() => [typeof FZREGIE, !!window.fzApp, document.title, [...document.scripts].map(x=>x.src).filter(Boolean).slice(0,8)]), errs.slice(0,8)); throw e; }
   console.log('Regie offen:', true);
   const sk = w.locator('button:has-text("Überspringen")'); if (await sk.count()) { await sk.first().click(); await w.waitForTimeout(400); }
   const devs = await w.evaluate(async () => (await navigator.mediaDevices.enumerateDevices()).filter(d => /decklink/.test(d.deviceId)).map(d => d.kind + ':' + d.label));

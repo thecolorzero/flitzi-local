@@ -1,0 +1,16 @@
+{
+  "id": "flitzi-live",
+  "name": "Flitzi Live",
+  "shortname": "flitzi",
+  "description": "Flitzi Live Regie: TAKE, OUT, Kacheln, Programmpunkte, Redezeit, Quiz – mit Tally und Redezeit auf den Tasten",
+  "version": "1.0.0",
+  "license": "MIT",
+  "repository": "git+https://github.com/thecolorzero/flitzi-local.git",
+  "bugs": "https://github.com/thecolorzero/flitzi-local/issues",
+  "maintainers": [{ "name": "diefarbenull", "email": "info@diefarbenull.de" }],
+  "legacyIds": [],
+  "runtime": { "type": "node18", "api": "nodejs-ipc", "apiVersion": "0.0.0", "entrypoint": "../main.js" },
+  "manufacturer": "Flitzi",
+  "products": ["Flitzi Live", "Flitzi Local"],
+  "keywords": ["Flitzi", "Regie", "Grafik", "Bauchbinde", "Redezeit", "Quiz"]
+}

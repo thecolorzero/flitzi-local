@@ -1,0 +1,13 @@
+{
+  "name": "companion-module-flitzi-live",
+  "version": "1.0.0",
+  "description": "Bitfocus Companion: Flitzi Live Regie steuern (TAKE, OUT, Kacheln, Redezeit, Quiz) mit Tally-Rückmeldung",
+  "main": "main.js",
+  "license": "MIT",
+  "dependencies": {
+    "@companion-module/base": "~1.12.0"
+  },
+  "devDependencies": {
+    "@companion-module/tools": "^2.9.1"
+  }
+}

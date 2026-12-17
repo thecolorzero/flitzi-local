@@ -72,6 +72,8 @@ struct captureCarrier : carrier {
   BMDAudioSampleRate requestedSampleRate = bmdAudioSampleRate48kHz;
   BMDAudioSampleType requestedSampleType = bmdAudioSampleType16bitInteger;
   uint32_t channels = 0; // Set to zero for no channels
+  bool formatDetection = false; // Flitzi: Format automatisch erkennen lassen
+  std::string supportNote;      // Flitzi: Ergebnis von DoesSupportVideoMode, falls es trotzdem versucht wurde
   IDeckLinkDisplayMode* selectedDisplayMode = nullptr;
   ~captureCarrier() {
     if (deckLinkInput != nullptr) { deckLinkInput->Release(); }
@@ -102,6 +104,11 @@ struct captureThreadsafe : IDeckLinkInputCallback {
   BMDAudioSampleType sampleType;
   uint32_t sampleByteFactor;
   uint32_t channels = 0; // Set to zero for no channels
+  bool formatDetection = false;            // Flitzi
+  volatile uint32_t currentMode = 0;       // Flitzi: aktuell eingestelltes Format (FourCC)
+  volatile double currentFps = 0;          // Flitzi
+  volatile uint32_t currentWidth = 0, currentHeight = 0;
+  volatile uint32_t formatChanges = 0;     // Flitzi: wie oft die Karte ein neues Format gemeldet hat
   std::queue<frameCarrier*> framePromises;
   ~captureThreadsafe() {
     if (deckLinkInput != nullptr) { deckLinkInput->Release(); }

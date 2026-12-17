@@ -33,6 +33,7 @@ function list() {
     if (!/\(\d+\)$/.test(name)) name = base + ' (' + seen[base] + ')';
     const inp = d.videoInputConnections || []; return { i, name, model: String(d.modelName || ''), inputs: inp, canIn: Array.isArray(inp) ? inp.length > 0 : true };
   }).filter(d => d.canIn);
+  lg('Treiber ' + version() + ' · ' + LIST.length + ' Eingänge: ' + LIST.map(d => d.name).join(', ') + (loadErr ? ' · Ladefehler: ' + loadErr : ''), true);
   return LIST;
 }
 
@@ -81,32 +82,95 @@ function audio(D, f) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function nextFrame(cap, ms) { return Promise.race([cap.frame(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]); }
+
+/* Protokoll: alles Wichtige landet in %APPDATA%\Flitzi Local\flitzi-local.log (über die App) */
+let ipc = null; try { ipc = require('electron').ipcRenderer; } catch (e) {}
+const seenLog = new Set();
+function lg(msg, once) { if (once) { if (seenLog.has(msg)) return; seenLog.add(msg); } try { ipc && ipc.send('fz-log', '[DeckLink] ' + msg); } catch (e) {} }
+const fourcc = n => { try { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0); return b.toString('latin1'); } catch (e) { return String(n); } };
+function modeOf(v) {
+  const M = MODES.find(m => bm(m[0]) === (v.displayMode >>> 0));
+  if (M) return { code: M[0], label: M[1], w: M[2], h: M[3], fps: M[4] };
+  const fps = v.fps ? Math.round(v.fps * 100) / 100 : 0;
+  return { code: fourcc(v.displayMode || 0), label: v.height + 'p' + (fps || ''), w: v.width, h: v.height, fps: fps || 25 };
+}
+function setOk(D, M) {
+  const ch = D.mode !== M.label || D.status !== 'ok';
+  D.mode = M.label; D.w = M.w; D.h = M.h; D.fps = M.fps; D.status = 'ok'; D.err = '';
+  if (MODES.some(x => x[0] === M.code)) saveMode(D.i, M.code);
+  if (ch) { lg(D.name + ': Signal ' + M.label); for (const cb of D.onInfo) try { cb(info(D)); } catch (e) {} }
+}
+function noSignal(D) {
+  if (D.status === 'kein Signal') return;
+  D.status = 'kein Signal'; D.mode = ''; card(D, 'Kein Signal', D.name); lg(D.name + ': kein Signal');
+  for (const cb of D.onInfo) try { cb(info(D)); } catch (e) {}
+}
+function openCap(D, code, detect) {
+  return native().capture({ deviceIndex: D.i, displayMode: bm(code), pixelFormat: bm('2vuy'), channels: D.ch, sampleRate: 48000, sampleType: 16, formatDetection: !!detect });
+}
 async function run(D) {
   const n = native();
   while (!D.closed) {
     const last = lastMode(D.i), order = [...MODES].sort((a, b) => (b[0] === last) - (a[0] === last));
-    let found = false;
+    const errs = []; let opened = false;
     for (const M of order) {
       if (D.closed) return;
       let cap = null;
-      try { cap = await n.capture({ deviceIndex: D.i, displayMode: bm(M[0]), pixelFormat: bm('2vuy'), channels: D.ch, sampleRate: 48000, sampleType: 16 }); }
-      catch (e) { D.err = String(e && e.message || e); if (/busy|in use|access|belegt/i.test(D.err)) { D.status = 'belegt'; card(D, 'Eingang belegt', 'läuft in einem anderen Programm (vMix, OBS, Media Express?)'); await sleep(2000); break; } continue; }
-      D.cap = cap; let good = 0, bad = 0;
+      try { cap = await openCap(D, M[0], true); }
+      catch (e) {
+        D.err = String(e && e.message || e).replace(/^.*found error:\s*/i, ''); errs.push(M[1] + ': ' + D.err);
+        if (/busy|in use|access|belegt|currently active/i.test(D.err)) { D.status = 'belegt'; card(D, 'Eingang belegt', 'läuft in einem anderen Programm (vMix, OBS, Media Express?)'); lg(D.name + ': belegt – ' + D.err, true); await sleep(2000); break; }
+        continue;
+      }
+      opened = true; D.cap = cap; D.detect = !!cap.formatDetection;
+      lg(D.name + ': geöffnet mit ' + M[1] + (D.detect ? ' + Formaterkennung' : ' (ohne Formaterkennung)') + (cap.supportNote ? ' [' + cap.supportNote + ']' : ''), true);
+      let good = 0, bad = 0, frames = 0;
       while (!D.closed) {
-        let f; try { f = await nextFrame(cap, good ? 1500 : 700); } catch (e) { break; }
-        if (!f || !f.video) continue;
-        if (f.video.hasNoInputSource) { bad++; if ((!good && bad >= 6) || (good && bad >= 25)) break; continue; }
-        if (!good) { D.mode = M[1]; D.w = M[2]; D.h = M[3]; D.fps = M[4]; D.status = 'ok'; saveMode(D.i, M[0]); for (const cb of D.onInfo) try { cb(info(D)); } catch (e) {} }
-        good++; bad = 0; D.frames++; paint(D, f); audio(D, f);
+        let f; try { f = await nextFrame(cap, frames ? 2000 : 3000); } catch (e) { lg(D.name + ': keine Bilder von der Karte (' + M[1] + ')', true); break; }
+        if (!f || !f.video) continue; frames++;
+        if (f.video.hasNoInputSource) {
+          bad++;
+          if (bad >= 6 || !good) { if (bad === 6 || (!good && bad === 1)) noSignal(D); }
+          /* mit Formaterkennung offen bleiben: die Karte meldet sich, sobald ein Signal kommt */
+          if (!D.detect && ((!good && bad >= 6) || (good && bad >= 25))) break;
+          continue;
+        }
+        bad = 0; good++;
+        setOk(D, f.video.displayMode != null ? modeOf(f.video) : { code: M[0], label: M[1], w: M[2], h: M[3], fps: M[4] });
+        D.frames++; paint(D, f); audio(D, f);
       }
       try { cap.stop(); } catch (e) {} D.cap = null;
-      if (good) { found = true; D.status = 'weg'; break; }   /* Signal weg/gewechselt → neu suchen */
+      if (D.detect && !D.closed) { await sleep(500); break; }   /* Bilder blieben aus → neu öffnen */
+      if (good) break;                                           /* Signal weg/gewechselt → neu suchen */
     }
     if (D.closed) return;
-    if (!found && D.status !== 'belegt') { D.status = 'kein Signal'; D.mode = ''; card(D, 'Kein Signal', D.name); for (const cb of D.onInfo) try { cb(info(D)); } catch (e) {} await sleep(1500); }
+    if (!opened && D.status !== 'belegt') {
+      D.status = 'Fehler'; D.mode = ''; card(D, 'Eingang lässt sich nicht öffnen', (errs[0] || '').slice(0, 70));
+      lg(D.name + ': lässt sich in keinem Format öffnen – ' + errs.join(' | '), true);
+      for (const cb of D.onInfo) try { cb(info(D)); } catch (e) {}
+      await sleep(3000);
+    } else if (!D.detect && D.status !== 'ok') { noSignal(D); await sleep(1500); }
   }
 }
-function info(D) { return { i: D.i, name: D.name, status: D.status, mode: D.mode, width: D.w, height: D.h, fps: D.fps, frames: D.frames, err: D.err || '' }; }
+/* Diagnose: jedes Format einzeln öffnen und schauen, was ankommt (nur für geschlossene Eingänge) */
+async function probe(i) {
+  i = +i; if (DEV.has(i)) return ['Eingang ' + i + ' ist gerade offen – erst schließen'];
+  const n = native(); if (!n) return ['DeckLink-Modul fehlt: ' + loadErr];
+  const out = [];
+  for (const M of MODES) {
+    let cap = null;
+    try { cap = await n.capture({ deviceIndex: i, displayMode: bm(M[0]), pixelFormat: bm('2vuy'), channels: 0, formatDetection: true }); }
+    catch (e) { out.push(M[1] + ' FEHLER ' + String(e && e.message || e).replace(/^.*found error:\s*/i, '')); continue; }
+    let r = 'keine Bilder';
+    try { const f = await nextFrame(cap, 2500); r = f && f.video ? (f.video.hasNoInputSource ? 'Bilder ohne Signal' : 'SIGNAL ' + modeOf(f.video).label) : 'leer'; } catch (e) {}
+    out.push(M[1] + ' offen' + (cap.formatDetection ? '+Erkennung' : '') + (cap.supportNote ? ' [' + cap.supportNote + ']' : '') + ' → ' + r);
+    try { cap.stop(); } catch (e) {}
+    await sleep(150);
+  }
+  lg('Probe Eingang ' + i + ': ' + out.join(' | '));
+  return out;
+}
+function info(D) { return { i: D.i, name: D.name, status: D.status, mode: D.mode, width: D.w, height: D.h, fps: D.fps, frames: D.frames, err: D.err || '', detect: !!D.detect }; }
 
 function open(i, opt) {
   i = +i; let D = DEV.get(i);
@@ -124,4 +188,4 @@ function onAudio(i, cb) { const D = DEV.get(+i); if (!D) return () => {}; D.onAu
 function onInfo(i, cb) { const D = DEV.get(+i); if (!D) return () => {}; D.onInfo.add(cb); return () => D.onInfo.delete(cb); }
 function version() { const n = native(); try { return n ? String(n.deckLinkVersion()) : ''; } catch (e) { return ''; } }
 
-module.exports = { list, open, close, status, onAudio, onInfo, version, error: () => loadErr, closeAll: () => { for (const D of DEV.values()) { D.refs = 1; close(D.i); } } };
+module.exports = { list, open, close, status, onAudio, onInfo, version, probe, error: () => loadErr, closeAll: () => { for (const D of DEV.values()) { D.refs = 1; close(D.i); } } };

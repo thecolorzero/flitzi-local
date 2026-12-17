@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('fzApp', {
     status: i => DL.status(i),
     onAudio: (i, cb) => { const off = DL.onAudio(i, (L, R, sr) => cb(L, R, sr)); return () => off(); },
     version: () => DL.version(),
+    probe: i => DL.probe(i),
     error: () => DL.error()
   },
   info: () => ipcRenderer.invoke('fz-info')

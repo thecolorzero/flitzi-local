@@ -78,8 +78,37 @@ HRESULT captureThreadsafe::VideoInputFormatChanged(
   BMDVideoInputFormatChangedEvents notificationEvents,
   IDeckLinkDisplayMode *newDisplayMode,
   BMDDetectedVideoInputFormatFlags detectedSignalFlags) {
+  /* Flitzi: Formaterkennung der Karte nutzen – bei neuem Format Eingang mit dem erkannten Format neu starten
+     (so wie im Blackmagic-SDK-Beispiel "CapturePreview"). */
+  if (!formatDetection || deckLinkInput == nullptr || newDisplayMode == nullptr) return S_OK;
+  if ((notificationEvents & bmdVideoInputDisplayModeChanged) == 0) return S_OK;
+  BMDDisplayMode m = newDisplayMode->GetDisplayMode();
+  if (m == currentMode) return S_OK;
+  deckLinkInput->PauseStreams();
+  HRESULT hr = deckLinkInput->EnableVideoInput(m, pixelFormat, bmdVideoInputEnableFormatDetection);
+  if (hr == S_OK) {
+    BMDTimeValue d = 0; BMDTimeScale sc = 0;
+    if (newDisplayMode->GetFrameRate(&d, &sc) == S_OK && d > 0) {
+      timeScale = sc; roughFps = (uint16_t) (sc / d); currentFps = (double) sc / (double) d;
+    }
+    currentWidth = (uint32_t) newDisplayMode->GetWidth(); currentHeight = (uint32_t) newDisplayMode->GetHeight();
+    currentMode = m; formatChanges++;
+  }
+  deckLinkInput->FlushStreams();
+  deckLinkInput->StartStreams();
+  return S_OK;
+}
 
-  return E_FAIL;
+/* Flitzi: Modus aus der Liste der Karte holen (falls DoesSupportVideoMode nichts liefert) */
+static IDeckLinkDisplayMode* findDisplayMode(IDeckLinkInput* in, BMDDisplayMode want) {
+  IDeckLinkDisplayModeIterator* it = nullptr; IDeckLinkDisplayMode* m = nullptr;
+  if (in->GetDisplayModeIterator(&it) != S_OK || it == nullptr) return nullptr;
+  while (it->Next(&m) == S_OK) {
+    if (m->GetDisplayMode() == want) { it->Release(); return m; }
+    m->Release();
+  }
+  it->Release();
+  return nullptr;
 }
 
 void finalizeCaptureCarrier(napi_env env, void* finalize_data, void* finalize_hint) {
@@ -210,38 +239,55 @@ void captureExecute(napi_env env, void* data) {
     return;
   }
 
+  /* Flitzi: kann die Karte das Format selbst erkennen? */
+  bool canDetect = false;
+  {
+    IDeckLinkAttributes* attr = nullptr;
+    if (deckLink->QueryInterface(IID_IDeckLinkAttributes, (void**) &attr) == S_OK && attr != nullptr) {
+      #ifdef WIN32
+      BOOL f = FALSE;
+      #else
+      bool f = false;
+      #endif
+      if (attr->GetFlag(BMDDeckLinkSupportsInputFormatDetection, &f) == S_OK && f) canDetect = true;
+      attr->Release();
+    }
+  }
+
   deckLink->Release();
   c->deckLinkInput = deckLinkInput;
 
-  BMDDisplayModeSupport supported;
+  BMDDisplayModeSupport supported = bmdDisplayModeNotSupported;
+  BMDVideoInputFlags inFlags = bmdVideoInputFlagDefault;
+  if (c->formatDetection) {
+    /* Nur einschalten, wenn die Karte es kann */
+    if (canDetect) inFlags = bmdVideoInputEnableFormatDetection; else c->formatDetection = false;
+  }
 
   hresult = deckLinkInput->DoesSupportVideoMode(c->requestedDisplayMode,
-    c->requestedPixelFormat, bmdVideoInputFlagDefault,
+    c->requestedPixelFormat, inFlags,
     &supported, &c->selectedDisplayMode);
-  if (hresult != S_OK) {
-    c->status = MACADAM_CALL_FAILURE;
-    c->errorMsg = "Unable to determine if video mode is supported by input device.";
-    return;
-  }
-  switch (supported) {
-    case bmdDisplayModeSupported:
-      break;
-    case bmdDisplayModeSupportedWithConversion:
-      c->status = MACADAM_NO_CONVERESION;
-      c->errorMsg = "Display mode is supported via conversion and not by macadam.";
-      return;
-    default:
+  if (hresult != S_OK || supported != bmdDisplayModeSupported) {
+    /* Flitzi: neuere Blackmagic-Treiber antworten auf die alte Abfrage teils falsch –
+       nicht abbrechen, sondern den Modus direkt einschalten und merken, was die Abfrage sagte. */
+    c->supportNote = (hresult != S_OK) ? "DoesSupportVideoMode-Fehler" :
+      (supported == bmdDisplayModeSupportedWithConversion ? "nur mit Wandlung" : "laut Treiber nicht unterstuetzt");
+    if (c->selectedDisplayMode != nullptr) { c->selectedDisplayMode->Release(); c->selectedDisplayMode = nullptr; }
+    c->selectedDisplayMode = findDisplayMode(deckLinkInput, c->requestedDisplayMode);
+    if (c->selectedDisplayMode == nullptr) {
       c->status = MACADAM_MODE_NOT_SUPPORTED;
-      c->errorMsg = "Requested display mode is not supported.";
+      c->errorMsg = "Requested display mode is not supported (" + c->supportNote + ", nicht in Modusliste).";
       return;
+    }
   }
 
   hresult = deckLinkInput->EnableVideoInput(c->requestedDisplayMode,
-    c->requestedPixelFormat, bmdVideoInputFlagDefault);
+    c->requestedPixelFormat, inFlags);
   switch (hresult) {
     case E_INVALIDARG: // Should have been picked up by DoesSupportVideoMode
       c->status = MACADAM_INVALID_ARGS;
       c->errorMsg = "Invalid arguments used to enable video input.";
+      if (!c->supportNote.empty()) c->errorMsg += " (" + c->supportNote + ")";
       return;
     case E_ACCESSDENIED:
       c->status = MACADAM_ACCESS_DENIED;
@@ -251,12 +297,13 @@ void captureExecute(napi_env env, void* data) {
       c->status = MACADAM_OUT_OF_MEMORY;
       c->errorMsg = "Unable to create a new video frame - out of memory.";
       return;
-    case E_FAIL:
-      c->status = MACADAM_CALL_FAILURE;
-      c->errorMsg = "Failed to enable video input.";
-      return;
     case S_OK:
       break;
+    default:
+      c->status = MACADAM_CALL_FAILURE;
+      c->errorMsg = "Failed to enable video input.";
+      if (!c->supportNote.empty()) c->errorMsg += " (" + c->supportNote + ")";
+      return;
   }
 
   if (c->channels > 0) {
@@ -436,6 +483,19 @@ void captureComplete(napi_env env, napi_status asyncStatus, void* data) {
   crts->pixelFormat = c->requestedPixelFormat;
   crts->roughFps = (uint16_t) (frameRateScale / frameRateDuration); // Used for timecode formatting
   crts->channels = c->channels;
+  crts->formatDetection = c->formatDetection;
+  crts->currentMode = c->requestedDisplayMode;
+  crts->currentFps = frameRateDuration > 0 ? (double) frameRateScale / (double) frameRateDuration : 0;
+  crts->currentWidth = (uint32_t) crts->displayMode->GetWidth();
+  crts->currentHeight = (uint32_t) crts->displayMode->GetHeight();
+  c->status = napi_get_boolean(env, c->formatDetection, &param);
+  REJECT_STATUS;
+  c->status = napi_set_named_property(env, result, "formatDetection", param);
+  REJECT_STATUS;
+  c->status = napi_create_string_utf8(env, c->supportNote.c_str(), NAPI_AUTO_LENGTH, &param);
+  REJECT_STATUS;
+  c->status = napi_set_named_property(env, result, "supportNote", param);
+  REJECT_STATUS;
   if (c->channels > 0) {
     crts->sampleRate = c->requestedSampleRate;
     crts->sampleType = c->requestedSampleType;
@@ -530,6 +590,15 @@ napi_value capture(napi_env env, napi_callback_info info) {
     if (type != napi_number) REJECT_ERROR_RETURN(
       "Pixel format must be an enumeration value.", MACADAM_INVALID_ARGS);
     c->status = napi_get_value_uint32(env, param, (uint32_t *) &c->requestedPixelFormat);
+    REJECT_RETURN;
+  }
+
+  c->status = napi_get_named_property(env, options, "formatDetection", &param);
+  REJECT_RETURN;
+  c->status = napi_typeof(env, param, &type);
+  REJECT_RETURN;
+  if (type == napi_boolean) {
+    c->status = napi_get_value_bool(env, param, &c->formatDetection);
     REJECT_RETURN;
   }
 
@@ -669,6 +738,19 @@ void frameResolver(napi_env env, napi_value jsCb, void* context, void* data) {
     c->status = napi_create_int32(env, height, &param);
     REJECT_BAIL;
     c->status = napi_set_named_property(env, obj, "height", param);
+    REJECT_BAIL;
+
+    c->status = napi_create_uint32(env, crts->currentMode, &param);
+    REJECT_BAIL;
+    c->status = napi_set_named_property(env, obj, "displayMode", param);
+    REJECT_BAIL;
+    c->status = napi_create_double(env, crts->currentFps, &param);
+    REJECT_BAIL;
+    c->status = napi_set_named_property(env, obj, "fps", param);
+    REJECT_BAIL;
+    c->status = napi_create_uint32(env, crts->formatChanges, &param);
+    REJECT_BAIL;
+    c->status = napi_set_named_property(env, obj, "formatChanges", param);
     REJECT_BAIL;
 
     rowBytes = frame->videoFrame->GetRowBytes();

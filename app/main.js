@@ -74,6 +74,8 @@ function wire(wc) {
     const fs_ = () => { try { const d = screen.getDisplayMatching(w.getBounds()); if (d.id !== screen.getPrimaryDisplay().id && !w.isFullScreen()) { w.setBounds(d.bounds); w.setFullScreen(true); } } catch (e) {} };
     setTimeout(fs_, 400); w.on('moved', () => setTimeout(fs_, 200));
   });
+  wc.on('console-message', (e, level, msg, line, src) => { if (level >= 3) log('Seite-Fehler:', String(msg).slice(0, 500), src ? '(' + String(src).split('/').pop() + ':' + line + ')' : ''); });
+  wc.on('did-fail-load', (e, code, desc, url) => log('Laden fehlgeschlagen', code, desc, url));
   wc.on('render-process-gone', (e, d) => { log('Fenster abgestürzt', d.reason, d.exitCode); if (d.reason !== 'clean-exit' && !quitting) setTimeout(() => { try { wc.reload(); } catch (x) {} }, 800); });
   wc.on('before-input-event', (e, i) => {
     if (i.type !== 'keyDown') return;
@@ -85,6 +87,7 @@ function wire(wc) {
 function errorPage(msg) { return 'data:text/html;charset=utf-8,' + encodeURIComponent(`<!doctype html><meta charset=utf-8><body style="margin:0;display:grid;place-items:center;height:100vh;background:#0a0a0c;color:#eee;font:16px system-ui"><div style="max-width:560px;text-align:center"><h1 style="font-size:22px">Flitzi Local startet nicht</h1><p style="color:#a1a1aa">${msg}</p><p style="color:#71717a;font-size:13px">Protokoll: ${app.getPath('userData').replace(/\\/g, '/')}/flitzi-local.log</p></div>`); }
 
 async function createMain() {
+  log('Start Flitzi Local', app.getVersion(), 'Electron', process.versions.electron, 'Port', PORT);
   setupSession(session.defaultSession);
   mainWin = new BrowserWindow(winOpts({ width: 1600, height: 960, minWidth: 1100, minHeight: 700, title: 'Flitzi Local', show: false }));
   wire(mainWin.webContents);
@@ -99,6 +102,7 @@ async function createMain() {
 
 /* Regie öffnen, sobald die Seite bereit ist (Hinweis aus dem Preload) */
 ipcMain.handle('fz-info', () => ({ version: app.getVersion(), port: PORT, test: TEST }));
+ipcMain.on('fz-log', (e, t) => log(String(t).slice(0, 4000)));
 
 const menu = Menu.buildFromTemplate([
   { label: 'Flitzi', submenu: [{ label: 'Neu laden', accelerator: 'Ctrl+R', click: (m, w) => w && w.webContents.reload() }, { label: 'Vollbild', accelerator: 'F11', click: (m, w) => w && w.setFullScreen(!w.isFullScreen()) }, { type: 'separator' }, { label: 'Status / Offline-Vorbereitung', click: () => shell.openExternal(ORIGIN + '/local') }, { label: 'Entwicklerwerkzeuge', accelerator: 'Ctrl+Shift+F12', click: (m, w) => w && w.webContents.openDevTools({ mode: 'detach' }) }, { type: 'separator' }, { role: 'quit', label: 'Beenden' }] },

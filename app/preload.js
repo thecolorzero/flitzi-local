@@ -20,7 +20,8 @@ contextBridge.exposeInMainWorld('fzApp', {
     open: (host, port) => PTZ.open(host, port),
     send: (id, bytes) => PTZ.send(id, Array.from(bytes || [])),
     onMsg: (id, cb) => { const off = PTZ.onMsg(id, u => cb(Array.from(u))); return () => off(); },
-    close: id => PTZ.close(id)
+    close: id => PTZ.close(id),
+    nets: () => PTZ.nets()
   },
   info: () => ipcRenderer.invoke('fz-info')
 });

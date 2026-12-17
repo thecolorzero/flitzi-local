@@ -24,7 +24,7 @@ cam.bind(52381, '127.0.0.1');
   console.log('Netz-Sperre (Internet-IP):', await w.evaluate(() => { try { fzApp.ptz.open('8.8.8.8', 52381); return 'offen!'; } catch (e) { return 'gesperrt: ' + e.message; } }));
   await w.click('.rg [data-a=m-ptz]'); await w.waitForTimeout(300);
   await w.click('.ptz [data-p=new]'); await w.fill('.ptz-set [data-k=ip]', '127.0.0.1'); await w.fill('.ptz-set [data-k=name]', 'Pult');
-  await w.click('.ptz-set [data-s=ok]'); await w.waitForTimeout(1200);
+  console.log('Netz-Zeile:', await w.textContent('.ptz-net')); await w.click('.ptz-set [data-s=ok]'); await w.waitForTimeout(300); if (await w.locator('.ptz-set').count()) { console.log('Warnung kam (127.0.0.1 nicht im eth0-Netz)'); await w.click('.ptz-set [data-s=ok]'); } await w.waitForTimeout(1200);
   console.log('Status:', await w.textContent('.ptz-st span'));
   await w.screenshot({ path: '/tmp/ptz1.png' });
   const pad = await w.locator('.ptz-pad').boundingBox();

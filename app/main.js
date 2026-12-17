@@ -30,7 +30,7 @@ function gpuPref() {
 let GPU = { name: '', vendor: '', integrated: false, all: [] };
 async function gpuCheck() {
   try {
-    const I = await app.getGPUInfo('basic'), D = (I && I.gpuDevice) || [];
+    let I = await app.getGPUInfo('basic'); try { const C = await app.getGPUInfo('complete'); if (C && C.gpuDevice && C.gpuDevice.some(d => d.deviceString)) I = C; } catch (e) {} const D = (I && I.gpuDevice) || [];
     const ven = v => ({ 0x10de: 'NVIDIA', 0x1002: 'AMD', 0x8086: 'Intel', 0x1414: 'Microsoft' }[v] || ('0x' + (v || 0).toString(16)));
     const act = D.find(d => d.active) || D[0] || {};
     GPU = { name: act.deviceString || ven(act.vendorId), vendor: ven(act.vendorId), integrated: act.vendorId === 0x8086, all: D.map(d => (d.deviceString || ven(d.vendorId)) + (d.active ? ' (aktiv)' : '')) };

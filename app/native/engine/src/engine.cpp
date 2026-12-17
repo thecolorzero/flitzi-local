@@ -118,8 +118,11 @@ float4 ps_yuv(V i) : SV_Target {
   return float4(saturate(rgb), 1);
 }
 float4 ps_bars(V i) : SV_Target {
-  float3 B[8] = { float3(.75,.75,.75), float3(.75,.75,0), float3(0,.75,.75), float3(0,.75,0), float3(.75,0,.75), float3(.75,0,0), float3(0,0,.75), float3(0,0,0) };
-  float3 c = B[min(7, (int)(i.uv.x * 7))]; if (i.uv.y > 0.75) c = (fmod(floor(i.uv.x * 16 + srcW), 2) < 1) ? float3(1,1,1) : float3(.1,.1,.1); return float4(c, 1);
+  int k = min(6, (int)(i.uv.x * 7)); float3 c = float3(.75, .75, .75);
+  if (k == 1) c = float3(.75, .75, 0); else if (k == 2) c = float3(0, .75, .75); else if (k == 3) c = float3(0, .75, 0);
+  else if (k == 4) c = float3(.75, 0, .75); else if (k == 5) c = float3(.75, 0, 0); else if (k == 6) c = float3(0, 0, .75);
+  if (i.uv.y > 0.75) c = (fmod(floor(i.uv.x * 16), 2) < 1) ? float3(1, 1, 1) : float3(.1, .1, .1);
+  return float4(c, 1);
 }
 )";
 struct CB { float rect[4]; float uvr[4]; float alpha, wipe, srcW, pad; };

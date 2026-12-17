@@ -36,7 +36,7 @@ jobs:
         run: |
           # nur die Dateien, die die App wirklich braucht (vorher landeten node_modules, Test und ein zweiter Server mit im Paket)
           rm -rf ../stage && mkdir -p ../stage/native
-          cp main.js preload.js decklink.js icon.ico icon.png LIESMICH.md ../stage/
+          cp main.js preload.js decklink.js ptz.js icon.ico icon.png LIESMICH.md ../stage/
           cp native/macadam.node ../stage/native/
           node -e "const p=require('./package.json'); delete p.devDependencies; delete p.scripts; require('fs').writeFileSync('../stage/package.json', JSON.stringify(p,null,2))"
           EV=$(node -p "require('./node_modules/electron/package.json').version")

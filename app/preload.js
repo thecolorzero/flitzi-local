@@ -1,6 +1,7 @@
 /* Brücke zwischen App und Flitzi-Seite: DeckLink-Eingänge erscheinen als ganz normale Kameras. */
 const { contextBridge, webFrame, ipcRenderer } = require('electron');
 const DL = require('./decklink');
+const PTZ = require('./ptz');
 
 contextBridge.exposeInMainWorld('fzApp', {
   app: true,
@@ -14,9 +15,16 @@ contextBridge.exposeInMainWorld('fzApp', {
     probe: i => DL.probe(i),
     error: () => DL.error()
   },
+  /* PTZ-Kameras: UDP im eigenen Netz, VISCA baut die Seite */
+  ptz: {
+    open: (host, port) => PTZ.open(host, port),
+    send: (id, bytes) => PTZ.send(id, Array.from(bytes || [])),
+    onMsg: (id, cb) => { const off = PTZ.onMsg(id, u => cb(Array.from(u))); return () => off(); },
+    close: id => PTZ.close(id)
+  },
   info: () => ipcRenderer.invoke('fz-info')
 });
-window.addEventListener('beforeunload', () => { try { DL.closeAll(); } catch (e) {} });
+window.addEventListener('beforeunload', () => { try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {} });
 
 /* In der Seite: enumerateDevices/getUserMedia um die DeckLink-Eingänge erweitern */
 const MAIN = `(() => {

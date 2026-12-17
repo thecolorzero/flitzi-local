@@ -37,9 +37,15 @@ napi_value Thumb(napi_env e, napi_callback_info i) { auto a = args(e, i, 3); std
   napi_value o = O(e); set(e, o, "w", N(e, w)); set(e, o, "h", N(e, h)); set(e, o, "data", ta); return o; }
 napi_value Stats(napi_env e, napi_callback_info) { auto s = fz::stats(); napi_value o = O(e); set(e, o, "fps", N(e, s.fps)); set(e, o, "renderMs", N(e, s.renderMs)); set(e, o, "renderMsMax", N(e, s.renderMsMax)); set(e, o, "late", N(e, (double)s.late)); set(e, o, "ticks", N(e, (double)s.ticks)); set(e, o, "gpu", S(e, s.gpu)); set(e, o, "windows", N(e, s.windows)); set(e, o, "width", N(e, s.width)); set(e, o, "height", N(e, s.height)); return o; }
 napi_value Err(napi_env e, napi_callback_info) { return S(e, fz::lastError()); }
+napi_value Mode(napi_env e, const fz::DispMode& m) { napi_value o = O(e); set(e, o, "w", N(e, m.w)); set(e, o, "h", N(e, m.h)); set(e, o, "hz", N(e, m.hz)); set(e, o, "interlaced", B(e, m.interlaced)); return o; }
+napi_value DModes(napi_env e, napi_callback_info i) { auto a = args(e, i, 1); auto L = fz::displayModes((int)num(e, a[0], 0)); napi_value r; napi_create_array_with_length(e, L.size(), &r); for (size_t k = 0; k < L.size(); k++) napi_set_element(e, r, (uint32_t)k, Mode(e, L[k])); return r; }
+napi_value DCur(napi_env e, napi_callback_info i) { auto a = args(e, i, 1); fz::DispMode m; if (!fz::displayCurrent((int)num(e, a[0], 0), m)) { napi_value n; napi_get_null(e, &n); return n; } return Mode(e, m); }
+napi_value DSet(napi_env e, napi_callback_info i) { auto a = args(e, i, 4); std::string err; bool ok = fz::setDisplayMode((int)num(e, a[0], 0), (int)num(e, a[1], 0), (int)num(e, a[2], 0), (int)num(e, a[3], 0), err); return okErr(e, ok, err); }
+napi_value DReset(napi_env e, napi_callback_info i) { auto a = args(e, i, 1); fz::resetDisplayMode((int)num(e, a[0], 0)); return U(e); }
+napi_value DResetAll(napi_env e, napi_callback_info) { fz::resetAllDisplayModes(); return U(e); }
 
 napi_value Init(napi_env e, napi_value exp) {
-  struct F { const char* n; napi_callback f; } L[] = {{"start", Start}, {"stop", Stop}, {"running", Running}, {"inputs", Inputs}, {"openInput", OpenInput}, {"closeInput", CloseInput}, {"status", Status}, {"setPreview", SetPreview}, {"take", Take}, {"cut", Cut}, {"state", State}, {"monitors", Monitors}, {"openWindow", OpenWindow}, {"closeWindow", CloseWindow}, {"thumb", Thumb}, {"stats", Stats}, {"error", Err}};
+  struct F { const char* n; napi_callback f; } L[] = {{"start", Start}, {"stop", Stop}, {"running", Running}, {"inputs", Inputs}, {"openInput", OpenInput}, {"closeInput", CloseInput}, {"status", Status}, {"setPreview", SetPreview}, {"take", Take}, {"cut", Cut}, {"state", State}, {"monitors", Monitors}, {"openWindow", OpenWindow}, {"closeWindow", CloseWindow}, {"thumb", Thumb}, {"stats", Stats}, {"error", Err}, {"displayModes", DModes}, {"displayCurrent", DCur}, {"setDisplayMode", DSet}, {"resetDisplayMode", DReset}, {"resetAllDisplayModes", DResetAll}};
   for (auto& x : L) { napi_value fn; napi_create_function(e, x.n, NAPI_AUTO_LENGTH, x.f, nullptr, &fn); napi_set_named_property(e, exp, x.n, fn); }
   set(e, exp, "SRC_BARS", N(e, fz::SRC_BARS)); set(e, exp, "SRC_BLACK", N(e, fz::SRC_BLACK));
   return exp;

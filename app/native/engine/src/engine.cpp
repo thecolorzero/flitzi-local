@@ -328,4 +328,35 @@ bool thumb(int which, int w, int h, std::vector<uint8_t>& out, int& ow, int& oh)
 Stats stats() { std::lock_guard<std::mutex> l(gStatM); return gStats; }
 std::string lastError() { std::lock_guard<std::mutex> l(gErrM); return gErr; }
 
+namespace { std::mutex gDispM; std::vector<std::wstring> gDispChanged; }
+static bool devName(int monitor, std::wstring& out) {
+  auto M = enumMon(); if (monitor < 0 || monitor >= (int)M.size()) return false;
+  int n = MultiByteToWideChar(CP_UTF8, 0, M[monitor].name.c_str(), -1, nullptr, 0); out.assign(n > 0 ? n - 1 : 0, L'\0'); if (n > 1) MultiByteToWideChar(CP_UTF8, 0, M[monitor].name.c_str(), -1, &out[0], n); return true;
+}
+std::vector<DispMode> displayModes(int monitor) {
+  std::vector<DispMode> o; std::wstring dn; if (!devName(monitor, dn)) return o;
+  DEVMODEW dm = {}; dm.dmSize = sizeof(dm);
+  for (DWORD i = 0; EnumDisplaySettingsW(dn.c_str(), i, &dm); i++) {
+    if (dm.dmBitsPerPel != 32) continue; DispMode m; m.w = dm.dmPelsWidth; m.h = dm.dmPelsHeight; m.hz = dm.dmDisplayFrequency; m.interlaced = (dm.dmDisplayFlags & DM_INTERLACED) != 0;
+    bool dup = false; for (auto& x : o) if (x.w == m.w && x.h == m.h && x.hz == m.hz && x.interlaced == m.interlaced) { dup = true; break; } if (!dup) o.push_back(m);
+  }
+  return o;
+}
+bool displayCurrent(int monitor, DispMode& m) {
+  std::wstring dn; if (!devName(monitor, dn)) return false; DEVMODEW dm = {}; dm.dmSize = sizeof(dm);
+  if (!EnumDisplaySettingsW(dn.c_str(), ENUM_CURRENT_SETTINGS, &dm)) return false; m.w = dm.dmPelsWidth; m.h = dm.dmPelsHeight; m.hz = dm.dmDisplayFrequency; m.interlaced = (dm.dmDisplayFlags & DM_INTERLACED) != 0; return true;
+}
+bool setDisplayMode(int monitor, int w, int h, int hz, std::string& err) {
+  std::wstring dn; if (!devName(monitor, dn)) { err = "Monitor gibt es nicht"; return false; }
+  DEVMODEW dm = {}; dm.dmSize = sizeof(dm); bool found = false;
+  for (DWORD i = 0; EnumDisplaySettingsW(dn.c_str(), i, &dm); i++) if ((int)dm.dmPelsWidth == w && (int)dm.dmPelsHeight == h && (int)dm.dmDisplayFrequency == hz && dm.dmBitsPerPel == 32) { found = true; break; }
+  if (!found) { err = "Dieses Format bietet der Monitor nicht an"; return false; }
+  dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL | DM_DISPLAYFLAGS;
+  LONG r = ChangeDisplaySettingsExW(dn.c_str(), &dm, nullptr, CDS_FULLSCREEN, nullptr);
+  if (r != DISP_CHANGE_SUCCESSFUL) { err = r == DISP_CHANGE_BADMODE ? "Format wird nicht unterstützt" : r == DISP_CHANGE_RESTART ? "Windows will dafür neu starten" : "Umstellen ging nicht"; return false; }
+  std::lock_guard<std::mutex> l(gDispM); bool have = false; for (auto& x : gDispChanged) if (x == dn) have = true; if (!have) gDispChanged.push_back(dn); return true;
+}
+void resetDisplayMode(int monitor) { std::wstring dn; if (!devName(monitor, dn)) return; ChangeDisplaySettingsExW(dn.c_str(), nullptr, nullptr, 0, nullptr); std::lock_guard<std::mutex> l(gDispM); for (size_t i = 0; i < gDispChanged.size(); i++) if (gDispChanged[i] == dn) { gDispChanged.erase(gDispChanged.begin() + i); break; } }
+void resetAllDisplayModes() { std::lock_guard<std::mutex> l(gDispM); for (auto& dn : gDispChanged) ChangeDisplaySettingsExW(dn.c_str(), nullptr, nullptr, 0, nullptr); gDispChanged.clear(); }
+
 }  // namespace fz

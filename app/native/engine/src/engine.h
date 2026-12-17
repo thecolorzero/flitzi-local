@@ -40,4 +40,12 @@ bool thumb(int which, int w, int h, std::vector<uint8_t>& out, int& ow, int& oh)
 Stats stats();
 std::string lastError();
 
+// Monitor-Format (Auflösung + Bildrate) direkt aus Flitzi – vorübergehend, beim Beenden zurück
+struct DispMode { int w = 0, h = 0, hz = 0; bool interlaced = false; };
+std::vector<DispMode> displayModes(int monitor);
+bool displayCurrent(int monitor, DispMode& out);
+bool setDisplayMode(int monitor, int w, int h, int hz, std::string& err);
+void resetDisplayMode(int monitor);
+void resetAllDisplayModes();
+
 }  // namespace fz

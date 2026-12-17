@@ -25,6 +25,11 @@ contextBridge.exposeInMainWorld('fzApp', {
     close: id => PTZ.close(id),
     nets: () => PTZ.nets()
   },
+  /* Monitor-Format aus Flitzi heraus (vorübergehend, beim Beenden zurück) */
+  display: ENG ? {
+    monitors: () => ENG.monitors(), modes: i => ENG.displayModes(i), current: i => ENG.displayCurrent(i),
+    set: (i, w, h, hz) => ENG.setDisplayMode(i, w, h, hz), reset: i => ENG.resetDisplayMode(i), resetAll: () => ENG.resetAllDisplayModes()
+  } : null,
   engine: ENG ? {
     start: (w, h, fn, fd) => ENG.start(w, h, fn, fd), stop: () => ENG.stop(), running: () => ENG.running(),
     inputs: () => ENG.inputs(), openInput: i => ENG.openInput(i), closeInput: i => ENG.closeInput(i), status: i => ENG.status(i),
@@ -34,7 +39,7 @@ contextBridge.exposeInMainWorld('fzApp', {
   } : null,
   info: () => ipcRenderer.invoke('fz-info')
 });
-window.addEventListener('beforeunload', () => { try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {} try { ENG && ENG.stop(); } catch (e) {} });
+window.addEventListener('beforeunload', () => { try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {} try { ENG && ENG.stop(); } catch (e) {} try { ENG && ENG.resetAllDisplayModes(); } catch (e) {} });
 
 /* In der Seite: enumerateDevices/getUserMedia um die DeckLink-Eingänge erweitern */
 const MAIN = `(() => {

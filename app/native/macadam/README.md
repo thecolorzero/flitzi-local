@@ -1,0 +1,1 @@
+Native Teil von [macadam](https://github.com/Streampunk/macadam) (Apache-2.0, Streampunk Media) mit den Headern des Blackmagic DeckLink SDK 10.11 (Lizenz siehe Header). Unverändert übernommen, nur `binding.gyp` gekürzt; die JS-Hülle steht in `../../decklink.js`.

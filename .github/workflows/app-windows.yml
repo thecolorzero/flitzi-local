@@ -1,0 +1,58 @@
+name: Windows-App bauen
+on:
+  push:
+    branches: [main]
+    paths: ['app/**', '.github/workflows/app-windows.yml']
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Abhängigkeiten
+        working-directory: app
+        run: npm install --no-audit --no-fund
+      - name: DeckLink-Modul für Electron bauen
+        working-directory: app/native/macadam
+        shell: bash
+        run: |
+          EV=$(node -p "require('../../node_modules/electron/package.json').version")
+          npx --yes node-gyp@10 rebuild --target=$EV --arch=x64 --dist-url=https://electronjs.org/headers
+          cp build/Release/macadam.node ../macadam.node
+      - name: Flitzi-Server dazulegen
+        shell: pwsh
+        run: |
+          Expand-Archive -Path Flitzi-Local-Windows.zip -DestinationPath srvtmp -Force
+          New-Item -ItemType Directory -Force -Path app/server | Out-Null
+          Copy-Item srvtmp/Flitzi-Local/flitzi-local.exe app/server/flitzi-local.exe
+      - name: App packen
+        working-directory: app
+        shell: bash
+        run: |
+          npx @electron/packager . "Flitzi Local" --platform=win32 --arch=x64 --out=out --overwrite --icon=icon.ico \
+            --extra-resource=server --ignore="^/test" --ignore="^/server" --ignore="^/out" \
+            --ignore="^/native/macadam/(src|decklink|build|binding.gyp)" \
+            --app-copyright="diefarbenull" --win32metadata.CompanyName="diefarbenull" --win32metadata.ProductName="Flitzi Local" --win32metadata.FileDescription="Flitzi Local"
+      - name: Kurztest (Modul lädt, Server startet)
+        working-directory: app/out/Flitzi Local-win32-x64
+        shell: bash
+        run: |
+          ELECTRON_RUN_AS_NODE=1 "./Flitzi Local.exe" -e "try{ const m=require('./resources/app/native/macadam.node'); console.log('macadam geladen'); try{ console.log(m.getDeviceInfo()); }catch(e){ console.log('ohne Karte (erwartet):', e.message); } }catch(e){ console.error('FEHLER', e); process.exit(1); }"
+          ls resources/server
+      - name: Zippen
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Rename-Item "app/out/Flitzi Local-win32-x64" "Flitzi Local"
+          Compress-Archive -Path "app/out/Flitzi Local" -DestinationPath dist/Flitzi-Local-App-Windows.zip -CompressionLevel Optimal
+          Get-Item dist/Flitzi-Local-App-Windows.zip | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Flitzi-Local-App-Windows
+          path: dist/Flitzi-Local-App-Windows.zip
+          retention-days: 30

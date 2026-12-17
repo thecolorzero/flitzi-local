@@ -28,7 +28,7 @@
 #include "DeckLinkAPI.h"
 #include "json.h"
 
-#define FZ_VERSION "0.2.3"
+#define FZ_VERSION "0.3.0"
 template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 static std::string narrow(const wchar_t* w) { if (!w) return ""; int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr); std::string s(n > 0 ? n - 1 : 0, '\0'); if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr); return s; }
 static std::string bstr(BSTR b) { std::string s = narrow(b); if (b) SysFreeString(b); return s; }
@@ -43,7 +43,7 @@ static const int FRAMES = 2;  // Bilder gleichzeitig in Arbeit
 static ID3D12Device* dev = nullptr; static ID3D12CommandQueue* queue = nullptr; static IDXGIFactory6* fac = nullptr;
 static ID3D12CommandAllocator* alloc[FRAMES] = {}; static ID3D12GraphicsCommandList* cl = nullptr; static ID3D12Fence* fence = nullptr; static HANDLE fenceEv = nullptr;
 static UINT64 fenceVal = 0, frameFence[FRAMES] = {}; static int fi = 0;
-static ID3D12RootSignature* rootSig = nullptr; static ID3D12PipelineState *psoTex = nullptr, *psoYuv = nullptr, *psoBars = nullptr, *psoTexNoBlend = nullptr;
+static ID3D12RootSignature* rootSig = nullptr; static ID3D12PipelineState *psoTex = nullptr, *psoYuv = nullptr, *psoBars = nullptr, *psoTexNoBlend = nullptr, *psoToUyvy = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr; static UINT srvInc = 0, rtvInc = 0;
 static ID3D12QueryHeap* tsHeap = nullptr; static ID3D12Resource* tsBuf = nullptr; static UINT64 tsFreq = 1;
 static std::string gGpuName; static bool gWarp = false;
@@ -80,6 +80,13 @@ float4 ps_yuv(V i) : SV_Target {
   float4 u = tx.Sample(sp, uv2); float y = (fmod(floor(x), 2) < 1 ? u.g : u.a);
   y = (y * 255 - 16) / 219; float cb = (u.r * 255 - 128) / 224; float cr = (u.b * 255 - 128) / 224;
   return float4(saturate(float3(y + 1.5748 * cr, y - 0.1873 * cb - 0.4681 * cr, y + 1.8556 * cb)), 1);
+}
+float4 ps_uyvy(V i) : SV_Target {
+  float W = c.srcW; float x0 = (floor(i.pos.x) * 2 + 0.5) / W, x1 = (floor(i.pos.x) * 2 + 1.5) / W;
+  float3 a = tx.Sample(sp, float2(x0, i.uv.y)).rgb, b = tx.Sample(sp, float2(x1, i.uv.y)).rgb, m = (a + b) * 0.5;
+  float y0 = 16 + 219 * dot(a, float3(0.2126, 0.7152, 0.0722)), y1 = 16 + 219 * dot(b, float3(0.2126, 0.7152, 0.0722));
+  float cb = 128 + 224 * dot(m, float3(-0.1146, -0.3854, 0.5)), cr = 128 + 224 * dot(m, float3(0.5, -0.4542, -0.0458));
+  return float4(cb, y0, cr, y1) / 255;
 }
 float4 ps_bars(V i) : SV_Target {
   int k = min(6, (int)(i.uv.x * 7)); float3 q = float3(.75, .75, .75);
@@ -130,9 +137,9 @@ static bool initGpu(std::string& err, bool forceWarp) {
   D3D12_ROOT_SIGNATURE_DESC rs = {}; rs.NumParameters = 2; rs.pParameters = rp; rs.NumStaticSamplers = 2; rs.pStaticSamplers = ss;
   ID3DBlob *sig = nullptr, *se = nullptr; if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &se))) { err = "Wurzel-Signatur"; rel(se); return false; }
   dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&rootSig); rel(sig); rel(se);
-  ID3DBlob *v = nullptr, *p1 = nullptr, *p2 = nullptr, *p3 = nullptr;
-  if (!compile("vs_main", "vs_5_1", &v, err) || !compile("ps_tex", "ps_5_1", &p1, err) || !compile("ps_yuv", "ps_5_1", &p2, err) || !compile("ps_bars", "ps_5_1", &p3, err)) return false;
-  psoTex = mkPso(v, p1, true); psoTexNoBlend = mkPso(v, p1, false); psoYuv = mkPso(v, p2, false); psoBars = mkPso(v, p3, false); rel(v); rel(p1); rel(p2); rel(p3);
+  ID3DBlob *v = nullptr, *p1 = nullptr, *p2 = nullptr, *p3 = nullptr, *p4 = nullptr;
+  if (!compile("vs_main", "vs_5_1", &v, err) || !compile("ps_tex", "ps_5_1", &p1, err) || !compile("ps_yuv", "ps_5_1", &p2, err) || !compile("ps_bars", "ps_5_1", &p3, err) || !compile("ps_uyvy", "ps_5_1", &p4, err)) return false;
+  psoTex = mkPso(v, p1, true); psoTexNoBlend = mkPso(v, p1, false); psoYuv = mkPso(v, p2, false); psoBars = mkPso(v, p3, false); psoToUyvy = mkPso(v, p4, false); rel(v); rel(p1); rel(p2); rel(p3); rel(p4);
   if (!psoTex || !psoYuv || !psoBars) { err = "Pipeline ließ sich nicht bauen"; return false; }
   D3D12_QUERY_HEAP_DESC qh = {}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2 * FRAMES; dev->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), (void**)&tsHeap);
   { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = 8 * 2 * FRAMES; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -220,7 +227,7 @@ static std::atomic<int> gPgm{SRC_BLACK}, gPvw{SRC_BLACK};
 static int tFrom = SRC_BLACK, tTo = SRC_BLACK, tKind = 0; static double tDur = 0, tT0 = 0; static bool tOn = false;
 struct Win { int id = 0, slot = 0, monitor = 0, which = 0; bool master = false, dead = false; HWND hwnd = nullptr; IDXGISwapChain3* sc = nullptr; IDXGIOutput* out = nullptr; HANDLE wait = nullptr; double lastVb = 0, period = 0; ID3D12Resource* bb[3] = {}; D3D12_RESOURCE_STATES st[3] = {}; int w = 0, h = 0; UINT lastPC = 0, lastRC = 0; uint64_t glitches = 0; };
 static std::map<int, Win*> gWins; static int gWinId = 0;
-struct Stats { double fps = 0, cpuMs = 0, cpuMsMax = 0, gpuMs = 0, gpuMsMax = 0, cpuProc = 0, cpuSys = 0; uint64_t frames = 0, late = 0, glitches = 0; std::string clock = "Uhr"; } gS; static std::mutex gSM;
+struct Stats { double fps = 0, cpuMs = 0, cpuMsMax = 0, gpuMs = 0, gpuMsMax = 0, cpuProc = 0, cpuSys = 0; uint64_t frames = 0, late = 0, glitches = 0; std::string clock = "Uhr"; bool free = false; int ref = -1; } gS; static std::mutex gSM;
 static std::mutex gCmdM; static std::deque<std::function<void()>> gCmds;
 static std::atomic<bool> gRun{true};
 static void post(std::function<void()> f) { std::lock_guard<std::mutex> l(gCmdM); gCmds.push_back(std::move(f)); }
@@ -254,6 +261,81 @@ static void closeInput(int i, bool sync = false) {
   if (sync) { flushGpu(); for (auto& f : I->inFlight) if (f) { f->Release(); f = nullptr; } teardown(I, in, cb, al); }
   else std::thread(teardown, I, in, cb, al).detach();   // der Takt läuft weiter; Bilder in Arbeit gibt die Schleife frei
 }
+
+/* ---------- DeckLink-Ausgang (SDI): geplante Ausgabe, die Karten-Uhr kann den Takt geben ---------- */
+struct DlOut;
+class OutCb : public IDeckLinkVideoOutputCallback {
+ public:
+  explicit OutCb(DlOut* o) : o_(o) {} virtual ~OutCb() {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, LPVOID* ppv) override { *ppv = nullptr; return E_NOINTERFACE; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; } ULONG STDMETHODCALLTYPE Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+  HRESULT STDMETHODCALLTYPE ScheduledFrameCompleted(IDeckLinkVideoFrame* f, BMDOutputFrameCompletionResult r) override;
+  HRESULT STDMETHODCALLTYPE ScheduledPlaybackHasStopped() override { return S_OK; }
+ private: DlOut* o_; std::atomic<ULONG> ref_{1};
+};
+struct DlOut {
+  int id = 0, dev = 0; bool master = false, dead = false; IDeckLinkOutput* out = nullptr; IDeckLinkStatus* st = nullptr; OutCb* cb = nullptr; std::string name, mode;
+  std::mutex m; std::vector<IDeckLinkMutableVideoFrame*> free; HANDLE tick = nullptr; BMDTimeValue dur = 1000, next = 0; BMDTimeScale scale = 50000;
+  std::atomic<uint64_t> late{0}, dropped{0}, done{0}; Tex uyvy; ID3D12Resource* rb[FRAMES] = {}; UINT pitch = 0; bool rbFull[FRAMES] = {}; int w = 0, h = 0;
+};
+HRESULT OutCb::ScheduledFrameCompleted(IDeckLinkVideoFrame* f, BMDOutputFrameCompletionResult r) {
+  if (r == bmdOutputFrameDisplayedLate) o_->late++; else if (r == bmdOutputFrameDropped) o_->dropped++; o_->done++;
+  { std::lock_guard<std::mutex> l(o_->m); o_->free.push_back((IDeckLinkMutableVideoFrame*)f); } if (o_->tick) ReleaseSemaphore(o_->tick, 1, nullptr); return S_OK;
+}
+static std::map<int, DlOut*> gDl;
+static BMDDisplayMode modeFor(int w, int h, int fpsN, int fpsD, bool inter) {
+  double f = (double)fpsN / fpsD;
+  if (w == 3840) return f > 49 ? bmdMode4K2160p50 : bmdMode4K2160p25;
+  if (w == 1280) return f > 59 ? bmdModeHD720p60 : bmdModeHD720p50;
+  if (inter) return f > 29.5 ? bmdModeHD1080i6000 : f > 29 ? bmdModeHD1080i5994 : bmdModeHD1080i50;
+  if (f > 59.5) return bmdModeHD1080p6000; if (f > 59) return bmdModeHD1080p5994; if (f > 49) return bmdModeHD1080p50; if (f > 29) return bmdModeHD1080p30; return bmdModeHD1080p25;
+}
+static bool gInter = false;
+static std::string dlOpen(DlOut* O) {
+  if (O->dev < 0 || O->dev >= (int)gIn.size()) return "Anschluss gibt es nicht";
+  if (gIn[O->dev]->open) return "Anschluss ist gerade als Eingang offen";
+  if (gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&O->out) != S_OK || !O->out) return "Anschluss kann nicht ausgeben (Desktop Video Setup: als Ausgang einstellen)";
+  gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkStatus, (void**)&O->st);
+  BMDDisplayMode md = modeFor(gW, gH, gFpsN, gFpsD, gInter);
+  if (O->out->EnableVideoOutput(md, bmdVideoOutputFlagDefault) != S_OK) { rel(O->out); rel(O->st); return "Format wird von diesem Ausgang nicht unterstützt"; }
+  O->w = gW; O->h = gH; O->scale = (BMDTimeScale)gFpsN * 1000; O->dur = (BMDTimeValue)gFpsD * 1000;
+  for (int k = 0; k < 6; k++) { IDeckLinkMutableVideoFrame* f = nullptr; if (O->out->CreateVideoFrame(gW, gH, gW * 2, bmdFormat8BitYUV, bmdFrameFlagDefault, &f) == S_OK) { void* p = nullptr; f->GetBytes(&p); for (int i = 0; i < gW * gH; i++) { ((uint8_t*)p)[i * 2] = 128; ((uint8_t*)p)[i * 2 + 1] = 16; } O->free.push_back(f); } }
+  O->tick = CreateSemaphoreW(nullptr, 0, 64, nullptr); O->cb = new OutCb(O); O->out->SetScheduledFrameCompletionCallback(O->cb);
+  // 3 Bilder Vorlauf (Puffer), dann Wiedergabe starten
+  for (int k = 0; k < 3 && !O->free.empty(); k++) { auto* f = O->free.back(); O->free.pop_back(); O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale); O->next += O->dur; }
+  if (O->out->StartScheduledPlayback(0, O->scale, 1.0) != S_OK) { O->out->DisableVideoOutput(); rel(O->out); rel(O->st); return "Ausgabe startet nicht"; }
+  mkTex(O->uyvy, gW / 2, gH, 200 + O->id % 40, 200 + O->id % 40, D3D12_RESOURCE_STATE_RENDER_TARGET); O->pitch = ((UINT)gW * 2 + 255) & ~255u;
+  for (int k = 0; k < FRAMES; k++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)O->pitch * gH; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&O->rb[k]); }
+  BSTR n = nullptr; gIn[O->dev]->dl->GetDisplayName(&n); O->name = bstr(n); O->mode = std::to_string(gH) + (gInter ? "i" : "p") + std::to_string((int)round((double)gFpsN / gFpsD * (gInter ? 2 : 1)));
+  logf("SDI-Ausgang %d auf %s (%s)%s", O->id, O->name.c_str(), O->mode.c_str(), O->master ? " – gibt den Takt vor" : ""); return "";
+}
+static void dlClose(DlOut* O) {
+  if (O->out) { BMDTimeValue t = 0; O->out->StopScheduledPlayback(0, &t, O->scale); O->out->SetScheduledFrameCompletionCallback(nullptr); O->out->DisableVideoOutput(); }
+  flushGpu(); { std::lock_guard<std::mutex> l(O->m); for (auto* f : O->free) f->Release(); O->free.clear(); }
+  for (auto& b : O->rb) rel(b); rel(O->uyvy.r); rel(O->st); rel(O->out); if (O->cb) { O->cb->Release(); O->cb = nullptr; } if (O->tick) CloseHandle(O->tick); O->tick = nullptr;
+}
+static bool dlRefLocked(DlOut* O) { if (!O || !O->st) return false; LONGLONG v = 0; return SUCCEEDED(O->st->GetFlag(bmdDeckLinkStatusReferenceSignalLocked, (BOOL*)&v)) && v; }
+// Programm → UYVY auf der GPU → Rücklesepuffer (Bild n), Bild n-1 an die Karte
+static void dlRecord() {
+  for (auto& kv : gDl) { DlOut* O = kv.second; if (O->dead || !O->out || O->w != pgm.w) continue;
+    barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_RENDER_TARGET); draw(rtv(O->uyvy.rtv), O->w / 2, O->h, pgm.srv, psoToUyvy, 0, 0, 1, 1, 1, -1, (float)O->w);
+    barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION src = {}; src.pResource = O->uyvy.r; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = O->rb[fi]; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)O->w / 2, (UINT)O->h, 1, O->pitch};
+    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); O->rbFull[fi] = true; }
+}
+static void dlSend() {   // läuft, nachdem der Puffer dieses Platzes fertig ist (Fence gewartet)
+  for (auto& kv : gDl) { DlOut* O = kv.second; if (O->dead || !O->out || !O->rbFull[fi]) continue; O->rbFull[fi] = false;
+    IDeckLinkMutableVideoFrame* f = nullptr; { std::lock_guard<std::mutex> l(O->m); if (!O->free.empty()) { f = O->free.back(); O->free.pop_back(); } }
+    if (!f) { O->dropped++; continue; }   // Karte hat alle Puffer: Bild auslassen
+    uint8_t* p = nullptr; D3D12_RANGE r = {0, (SIZE_T)O->pitch * O->h}; void* d = nullptr; f->GetBytes(&d);
+    if (SUCCEEDED(O->rb[fi]->Map(0, &r, (void**)&p))) { for (int y = 0; y < O->h; y++) memcpy((uint8_t*)d + (size_t)y * O->w * 2, p + (size_t)y * O->pitch, (size_t)O->w * 2); D3D12_RANGE none = {0, 0}; O->rb[fi]->Unmap(0, &none); }
+    // nicht zu weit vorlaufen: hängt die Karte hinterher, Zeitstempel nachziehen
+    unsigned int buf = 0; O->out->GetBufferedVideoFrameCount(&buf); if (buf == 0) { BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp); O->next = hw + O->dur * 2; }
+    O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale); O->next += O->dur; }
+}
+static DlOut* dlMaster() { for (auto& kv : gDl) if (kv.second->master && !kv.second->dead && kv.second->out) return kv.second; return nullptr; }
 
 /* ---------- Ausgabe-Fenster ---------- */
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -349,7 +431,7 @@ static void readbackCheck() {
 static void renderLoop() {
   DWORD taskIdx = 0; HANDLE av = AvSetMmThreadCharacteristicsW(L"Playback", &taskIdx); if (av) AvSetMmThreadPriority(av, AVRT_PRIORITY_HIGH); else SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS); if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-  double next = qnow(), lastStat = qnow(); uint64_t n = 0, late = 0; double sumC = 0, mxC = 0, sumG = 0, mxG = 0; int gN = 0;
+  double next = qnow(), lastStat = qnow(); uint64_t n = 0, late = 0, flyN = 0; double sumC = 0, mxC = 0, sumG = 0, mxG = 0; int gN = 0;
   FILETIME pk0, pu0, si0, sk0, su0, d; GetProcessTimes(GetCurrentProcess(), &d, &d, &pk0, &pu0); GetSystemTimes(&si0, &sk0, &su0);
   auto ft = [](FILETIME f) { return ((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime; };
   while (gRun) {
@@ -357,18 +439,22 @@ static void renderLoop() {
     std::deque<std::function<void()>> C; { std::lock_guard<std::mutex> l(gCmdM); C.swap(gCmds); } for (auto& f : C) f();
     for (auto it = gWins.begin(); it != gWins.end();) { if (it->second->dead) { winClose(it->second); delete it->second; it = gWins.erase(it); } else ++it; }
     // Takt: Monitor-Bildwechsel des Master-Ausgangs – sonst Präzisions-Uhr
-    Win* M = master(); const double per = (double)gFpsD / gFpsN;
-    if (M) { if (!M->out) M->sc->GetContainingOutput(&M->out);
-      if (M->out && SUCCEEDED(M->out->WaitForVBlank())) { double t = qnow(); if (M->lastVb > 0 && M->period > 0) { double gap = t - M->lastVb; if (gap > M->period * 1.5) M->glitches += (uint64_t)(gap / M->period + 0.5) - 1; } M->lastVb = t; next = t; }   // Takt = Bildwechsel genau dieses Monitors
-      else { WaitForSingleObjectEx(M->wait, 100, FALSE); next = qnow(); } }
+    DlOut* D = dlMaster(); Win* M = D ? nullptr : master(); const double per = (double)gFpsD / gFpsN; bool fly = false;   // bei Halbbildern (1080i50) ist gFpsN = 25 Vollbilder
+    if (D) {   // Takt = Ausgabe-Uhr der Karte (mit Referenz am Ref-In: genlocked)
+      if (WaitForSingleObject(D->tick, (DWORD)(per * 1500)) == WAIT_OBJECT_0) next = qnow();
+      else { fly = true; next += per; double w = next - qnow(); if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } else next = qnow(); } }
+    else if (M) { if (!M->out) M->sc->GetContainingOutput(&M->out);
+      if (M->out && SUCCEEDED(M->out->WaitForVBlank())) { double t = qnow(); if (M->lastVb > 0 && M->period > 0) { double gap = t - M->lastVb; if (gap > M->period * 1.5) M->glitches += (uint64_t)(gap / M->period + 0.5) - 1; if (gap > M->period * 4) fly = true; } M->lastVb = t; next = t; }   // Takt = Bildwechsel genau dieses Monitors
+      else { fly = true; next += per; double w = next - qnow(); if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } else next = qnow(); } }   // Flywheel: Monitor weg → Uhr im letzten Takt
     else { next += per; double w = next - qnow(); if (w < -per) { late++; next = qnow(); } else if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } }
+    if (fly) flyN++;
     double t0 = qnow();
     waitFence(frameFence[fi]);   // Puffer dieses Platzes ist frei
     { UINT64* ts = nullptr; D3D12_RANGE rr = {(SIZE_T)fi * 16, (SIZE_T)fi * 16 + 16}; if (frameFence[fi] && SUCCEEDED(tsBuf->Map(0, &rr, (void**)&ts))) { double g = (double)(ts[fi * 2 + 1] - ts[fi * 2]) / tsFreq * 1000; if (g >= 0 && g < 1000) { sumG += g; if (g > mxG) mxG = g; gN++; } D3D12_RANGE none = {0, 0}; tsBuf->Unmap(0, &none); } }
-    readbackCheck();
+    readbackCheck(); dlSend();
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
-    uploadInputs(); compose(); outputs(); readbackRecord();
+    uploadInputs(); compose(); outputs(); dlRecord(); readbackRecord();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);
@@ -379,9 +465,9 @@ static void renderLoop() {
       FILETIME pk, pu, si, sk, su; GetProcessTimes(GetCurrentProcess(), &d, &d, &pk, &pu); GetSystemTimes(&si, &sk, &su);
       double proc = (double)((ft(pk) - ft(pk0)) + (ft(pu) - ft(pu0))), sysT = (double)((ft(sk) - ft(sk0)) + (ft(su) - ft(su0))), idle = (double)(ft(si) - ft(si0));
       SYSTEM_INFO sinfo; GetSystemInfo(&sinfo); pk0 = pk; pu0 = pu; si0 = si; sk0 = sk; su0 = su;
-      uint64_t gl = 0; for (auto& kv : gWins) gl += kv.second->glitches;
+      uint64_t gl = 0; for (auto& kv : gWins) gl += kv.second->glitches; for (auto& kv : gDl) gl += kv.second->late + kv.second->dropped;
       std::lock_guard<std::mutex> l(gSM); gS.fps = n / dt; gS.cpuMs = n ? sumC / n : 0; gS.cpuMsMax = mxC; gS.gpuMs = gN ? sumG / gN : 0; gS.gpuMsMax = mxG; gS.frames += n; gS.late += late; gS.glitches = gl;
-      gS.cpuProc = sysT > 0 ? proc / sysT * 100 : 0; gS.cpuSys = sysT > 0 ? (sysT - idle) / sysT * 100 : 0; gS.clock = M ? "Monitor " + std::to_string(M->monitor + 1) : "Uhr";
+      gS.cpuProc = sysT > 0 ? proc / sysT * 100 : 0; gS.cpuSys = sysT > 0 ? (sysT - idle) / sysT * 100 : 0; gS.clock = D ? "SDI " + std::to_string(D->dev + 1) : M ? "Monitor " + std::to_string(M->monitor + 1) : "Uhr"; gS.free = flyN > 0; gS.ref = D ? (dlRefLocked(D) ? 1 : 0) : -1; flyN = 0;
       n = 0; sumC = mxC = sumG = mxG = 0; gN = 0; late = 0;
       std::lock_guard<std::mutex> l2(gInM); for (In* I : gIn) { uint64_t f = I->frames, dr = I->dropped; I->rate = (f - I->lf) / dt; I->dropRate = (dr - I->ld) / dt; I->lf = f; I->ld = dr; } }
   }
@@ -410,14 +496,23 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "monitors") { std::string a = "["; auto M = monitors(); for (size_t i = 0; i < M.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", M[i].name).n("x", M[i].r.left).n("y", M[i].r.top).n("w", M[i].r.right - M[i].r.left).n("h", M[i].r.bottom - M[i].r.top).b("primary", M[i].primary).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "win") { int mon = (int)jnum(o, "mon", 0), which = (int)jnum(o, "which", 0); bool ms = jnum(o, "master", 0) != 0; int id = ++gWinId;
     post([=] { Win* W = new Win(); W->id = id; W->monitor = mon; W->which = which; int slot = 0; for (bool f = true; f; ) { f = false; for (auto& kv : gWins) if (kv.second->slot == slot) { slot++; f = true; } } W->slot = slot;
-      if (ms) for (auto& kv : gWins) kv.second->master = false; W->master = ms; std::string e; if (!winOpen(W, e)) { logf("%s", e.c_str()); delete W; return; } gWins[id] = W; });
+      if (ms) { for (auto& kv : gWins) kv.second->master = false; for (auto& kv : gDl) kv.second->master = false; } W->master = ms; std::string e; if (!winOpen(W, e)) { logf("%s", e.c_str()); delete W; return; } gWins[id] = W; });
     return r.n("win", id).done(); }
+  if (c == "dlouts") { std::string a = "["; bool f = true; for (size_t i = 0; i < gIn.size(); i++) { IDeckLinkOutput* o = nullptr; if (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) == S_OK && o) { o->Release(); if (!f) a += ","; f = false; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("busyIn", gIn[i]->open).done(); } } return r.k("list").raw(a + "]").done(); }
+  if (c == "dlout") { int dv = (int)jnum(o, "dev", -1); bool ms = jnum(o, "master", 0) != 0; int id = ++gWinId; std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
+    post([&] { DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms; e = dlOpen(O); if (e.empty()) { if (ms) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; } gDl[id] = O; } else delete O; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
+    std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; }); if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.n("win", id).done(); }
+  if (c == "dlclose") { int id = (int)jnum(o, "id", 0); post([=] { auto it = gDl.find(id); if (it != gDl.end()) { dlClose(it->second); delete it->second; gDl.erase(it); } }); return r.done(); }
+  if (c == "outs") { std::string a = "["; bool f = true; for (auto& kv : gWins) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "monitor").n("mon", kv.second->monitor).b("sync", kv.second->master).n("hz", kv.second->period > 0 ? 1 / kv.second->period : 0).n("dropped", (double)kv.second->glitches).done(); }
+    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).done(); }
+    return r.k("list").raw(a + "]").done(); }
   if (c == "winclose") { int id = (int)jnum(o, "id", 0); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }
-  if (c == "master") { int id = (int)jnum(o, "id", 0); post([=] { for (auto& kv : gWins) kv.second->master = kv.first == id; }); return r.done(); }
-  if (c == "format") { int w = (int)jnum(o, "w", 1920), h = (int)jnum(o, "h", 1080), f = (int)jnum(o, "fps", 50), dd = (int)jnum(o, "den", 1);
-    post([=] { flushGpu(); gW = w; gH = h; gFpsN = f; gFpsD = dd; mkTex(pgm, w, h, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); mkTex(pvw, w, h, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }); return r.done(); }
+  if (c == "master") { int id = (int)jnum(o, "id", 0); post([=] { for (auto& kv : gWins) kv.second->master = kv.first == id; for (auto& kv : gDl) kv.second->master = kv.first == id; }); return r.done(); }
+  if (c == "format") { int w = (int)jnum(o, "w", 1920), h = (int)jnum(o, "h", 1080), f = (int)jnum(o, "fps", 50), dd = (int)jnum(o, "den", 1); bool in = jnum(o, "inter", 0) != 0;
+    post([=] { flushGpu(); bool ch = (w != gW || h != gH || f != gFpsN || dd != gFpsD || in != gInter); gW = w; gH = h; gFpsN = f; gFpsD = dd; gInter = in;
+      if (ch) for (auto& kv : gDl) { DlOut* O = kv.second; bool ms = O->master; int dv = O->dev; dlClose(O); O->master = ms; O->dev = dv; O->next = 0; std::string e = dlOpen(O); if (!e.empty()) { logf("SDI-Ausgang %d: %s", O->id, e.c_str()); O->dead = true; } } mkTex(pgm, w, h, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); mkTex(pvw, w, h, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }); return r.done(); }
   if (c == "stats") { std::lock_guard<std::mutex> l(gSM); return r.n("fps", gS.fps).n("target", (double)gFpsN / gFpsD).n("cpuMs", gS.cpuMs).n("cpuMsMax", gS.cpuMsMax).n("gpuMs", gS.gpuMs).n("gpuMsMax", gS.gpuMsMax)
-      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gWins.size()).n("bufMB", (double)(poolBytes() >> 20)).done(); }
+      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gWins.size()).n("bufMB", (double)(poolBytes() >> 20)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).done(); }
   if (c == "thumb" || c == "probe") { int which = (int)jnum(o, "which", -1), w = (int)jnum(o, "w", 320), h = (int)jnum(o, "h", 180); auto it = o.find("pts"); std::vector<double> pts = it != o.end() ? it->second.a : std::vector<double>();
     w = std::max(16, std::min(1920, w)); h = std::max(9, std::min(1080, h)); bool probe = c == "probe";
     post([=] { if (gRb.pending) { reply(JW().b("ok", false).t("error", "beschäftigt").done()); return; } gRb.pending = true; gRb.fv = 0; gRb.which = which; gRb.w = w; gRb.h = h;
@@ -475,7 +570,7 @@ int wmain(int argc, wchar_t** argv) {
   enumDeckLink();
   if (parent) std::thread([parent] { HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, parent); if (h) { WaitForSingleObject(h, INFINITE); CloseHandle(h); } logf("App beendet – Maschine geht aus"); gRun = false; }).detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
-  flushGpu(); for (size_t i = 0; i < gIn.size(); i++) closeInput((int)i, true);
+  flushGpu(); for (auto& kv : gDl) dlClose(kv.second); for (size_t i = 0; i < gIn.size(); i++) closeInput((int)i, true);
   { HANDLE h = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
   if (ipc.joinable()) ipc.join(); for (auto& kv : gWins) winClose(kv.second); timeEndPeriod(1); logf("Ende"); return 0;
 }

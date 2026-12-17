@@ -216,7 +216,7 @@ static std::mutex gCmdM; static std::deque<std::function<void()>> gCmds;
 static std::atomic<bool> gRun{true};
 static void post(std::function<void()> f) { std::lock_guard<std::mutex> l(gCmdM); gCmds.push_back(std::move(f)); }
 // Rücklesen für Vorschaubilder und Prüfpunkte
-struct Readback { ID3D12Resource* buf = nullptr; int w = 0, h = 0; UINT pitch = 0; Tex small; int which = 0; UINT64 fv = 0; bool pending = false; std::function<void(const uint8_t*, int, int, UINT)> done; };
+struct Readback { ID3D12Resource* buf = nullptr; int w = 0, h = 0; UINT pitch = 0; Tex smallTex; int which = 0; UINT64 fv = 0; bool pending = false; std::function<void(const uint8_t*, int, int, UINT)> done; };
 static Readback gRb;
 
 static void enumDeckLink() {
@@ -309,14 +309,14 @@ static void outputs() {
 }
 static void readbackRecord() {
   if (!gRb.pending || gRb.fv) return; Tex& s = gRb.which == -2 ? pvw : pgm;
-  if (gRb.small.w != gRb.w || gRb.small.h != gRb.h) { mkTex(gRb.small, gRb.w, gRb.h, 6, 3, D3D12_RESOURCE_STATE_RENDER_TARGET); rel(gRb.buf); gRb.pitch = ((UINT)gRb.w * 4 + 255) & ~255u;
+  if (gRb.smallTex.w != gRb.w || gRb.smallTex.h != gRb.h) { mkTex(gRb.smallTex, gRb.w, gRb.h, 6, 3, D3D12_RESOURCE_STATE_RENDER_TARGET); rel(gRb.buf); gRb.pitch = ((UINT)gRb.w * 4 + 255) & ~255u;
     D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)gRb.pitch * gRb.h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&gRb.buf); }
-  barrier(gRb.small.r, gRb.small.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
-  if (gRb.which >= 0) { const float bl[4] = {0, 0, 0, 1}; cl->ClearRenderTargetView(rtv(gRb.small.rtv), bl, 0, nullptr); drawSrc(gRb.small, gRb.which, 1, -1); }
-  else draw(rtv(gRb.small.rtv), gRb.w, gRb.h, s.srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0);
-  barrier(gRb.small.r, gRb.small.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  D3D12_TEXTURE_COPY_LOCATION src = {}; src.pResource = gRb.small.r; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  barrier(gRb.smallTex.r, gRb.smallTex.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  if (gRb.which >= 0) { const float bl[4] = {0, 0, 0, 1}; cl->ClearRenderTargetView(rtv(gRb.smallTex.rtv), bl, 0, nullptr); drawSrc(gRb.smallTex, gRb.which, 1, -1); }
+  else draw(rtv(gRb.smallTex.rtv), gRb.w, gRb.h, s.srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0);
+  barrier(gRb.smallTex.r, gRb.smallTex.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  D3D12_TEXTURE_COPY_LOCATION src = {}; src.pResource = gRb.smallTex.r; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = gRb.buf; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)gRb.w, (UINT)gRb.h, 1, gRb.pitch};
   cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); gRb.fv = UINT64_MAX;  // wird nach dem Absenden gesetzt
 }

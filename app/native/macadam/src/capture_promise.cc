@@ -776,13 +776,10 @@ void frameResolver(napi_env env, napi_value jsCb, void* context, void* data) {
       c->status = MACADAM_CALL_FAILURE;
       REJECT_BAIL;
     }
-    c->status = napi_create_external_buffer(env, rowBytes*height, bytes,
-      finalizeVideoBuffer, frame->videoFrame, &param);
+    /* Flitzi: Electron erlaubt keine externen Puffer (V8-Speicherkäfig) → Bild kopieren, Karte gibt Puffer sofort frei */
+    c->status = napi_create_buffer_copy(env, rowBytes*height, bytes, nullptr, &param);
     REJECT_BAIL;
     c->status = napi_set_named_property(env, obj, "data", param);
-    REJECT_BAIL;
-    c->status = napi_adjust_external_memory(env, rowBytes*height, &externalMemory);
-    // printf("External memory %li\n", externalMemory);
     REJECT_BAIL;
 
     c->status = napi_get_boolean(env, true, &param);
@@ -872,6 +869,7 @@ void frameResolver(napi_env env, napi_value jsCb, void* context, void* data) {
           c->status = napi_get_undefined(env, &param);
           REJECT_BAIL;
         }
+        timecode->Release(); // Flitzi
         c->status = napi_set_named_property(env, obj, "userbits", param);
         REJECT_BAIL;
         break;
@@ -926,17 +924,10 @@ void frameResolver(napi_env env, napi_value jsCb, void* context, void* data) {
         c->status = MACADAM_CALL_FAILURE;
         REJECT_BAIL;
       }
-      audioFinalizeData = (audioData*) malloc(sizeof(audioData));
-      audioFinalizeData->audioPacket = frame->audioPacket;
-      audioFinalizeData->dataSize = sampleFrameCount * crts->sampleByteFactor;
-      c->status = napi_create_external_buffer(env,
-        audioFinalizeData->dataSize, bytes, finalizeAudioPacket, audioFinalizeData, &param);
+      c->status = napi_create_buffer_copy(env,
+        sampleFrameCount * crts->sampleByteFactor, bytes, nullptr, &param);
       REJECT_BAIL;
       c->status = napi_set_named_property(env, obj, "data", param);
-      REJECT_BAIL;
-      c->status = napi_adjust_external_memory(env,
-        audioFinalizeData->dataSize, &externalMemory);
-      // printf("External memory %li\n", externalMemory);
       REJECT_BAIL;
     }
 
@@ -950,6 +941,9 @@ void frameResolver(napi_env env, napi_value jsCb, void* context, void* data) {
 
 bail:
   if (!crts->framePromises.empty()) crts->framePromises.pop();
+  /* Flitzi: Daten sind kopiert (oder das Bild wurde nicht abgeholt) → Karte bekommt die Puffer zurück */
+  if (frame->videoFrame != nullptr) frame->videoFrame->Release();
+  if (frame->audioPacket != nullptr) frame->audioPacket->Release();
   free(frame);
 
   return;

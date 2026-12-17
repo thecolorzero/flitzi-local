@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p ab && cp -r "app/out/Flitzi Local/resources/app/." ab/
-          cd ab && rm -rf node_modules
+          cd ab && rm -rf node_modules server test native/macadam out
           echo "${GITHUB_SHA}" > BUILD.txt
           git init -q && git checkout -q -b app-build
           git -c user.name=ci -c user.email=ci@local add -A && git -c user.name=ci -c user.email=ci@local commit -qm "Build ${GITHUB_SHA}"

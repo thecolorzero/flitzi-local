@@ -16,6 +16,29 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+/* Immer die starke Grafikkarte (RTX statt Onboard): Chromium-Schalter + Windows-Grafikeinstellung nur für diese App */
+app.commandLine.appendSwitch('force_high_performance_gpu');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+function gpuPref() {
+  if (process.platform !== 'win32' || TEST) return;
+  try {
+    const exe = process.execPath;
+    require('child_process').execFile('reg', ['add', 'HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences', '/v', exe, '/t', 'REG_SZ', '/d', 'GpuPreference=2;', '/f'], { windowsHide: true }, err => log(err ? 'Grafik-Vorgabe nicht gesetzt: ' + err.message : 'Grafik-Vorgabe: Hohe Leistung für ' + exe));
+  } catch (e) { log('Grafik-Vorgabe Fehler', e.message); }
+}
+let GPU = { name: '', vendor: '', integrated: false, all: [] };
+async function gpuCheck() {
+  try {
+    const I = await app.getGPUInfo('basic'), D = (I && I.gpuDevice) || [];
+    const ven = v => ({ 0x10de: 'NVIDIA', 0x1002: 'AMD', 0x8086: 'Intel', 0x1414: 'Microsoft' }[v] || ('0x' + (v || 0).toString(16)));
+    const act = D.find(d => d.active) || D[0] || {};
+    GPU = { name: act.deviceString || ven(act.vendorId), vendor: ven(act.vendorId), integrated: act.vendorId === 0x8086, all: D.map(d => (d.deviceString || ven(d.vendorId)) + (d.active ? ' (aktiv)' : '')) };
+    log('Grafikkarte:', GPU.name, '| alle:', GPU.all.join(', '));
+    const strong = D.find(d => d.vendorId === 0x10de || d.vendorId === 0x1002);
+    if (GPU.integrated && strong && mainWin) dialog.showMessageBox(mainWin, { type: 'warning', title: 'Falsche Grafikkarte', message: 'Flitzi läuft gerade auf der Onboard-Grafik.', detail: 'Die starke Karte (' + (strong.deviceString || ven(strong.vendorId)) + ') ist jetzt eingestellt und wird nach einem Neustart von Flitzi Local benutzt. Wichtig: alle Monitore an die Grafikkarte anschließen, nicht ans Mainboard.', buttons: ['OK'] });
+  } catch (e) { log('Grafik-Info Fehler', e.message); }
+}
 
 if (process.env.FLITZI_USERDATA) app.setPath('userData', process.env.FLITZI_USERDATA);
 if (!app.requestSingleInstanceLock()) { app.quit(); }
@@ -101,7 +124,7 @@ async function createMain() {
 }
 
 /* Regie öffnen, sobald die Seite bereit ist (Hinweis aus dem Preload) */
-ipcMain.handle('fz-info', () => ({ version: app.getVersion(), port: PORT, test: TEST }));
+ipcMain.handle('fz-info', () => ({ version: app.getVersion(), port: PORT, test: TEST, gpu: GPU }));
 ipcMain.on('fz-log', (e, t) => log(String(t).slice(0, 4000)));
 
 const menu = Menu.buildFromTemplate([
@@ -109,6 +132,6 @@ const menu = Menu.buildFromTemplate([
   { label: 'Bearbeiten', submenu: [{ role: 'undo', label: 'Rückgängig' }, { role: 'redo', label: 'Wiederholen' }, { type: 'separator' }, { role: 'cut', label: 'Ausschneiden' }, { role: 'copy', label: 'Kopieren' }, { role: 'paste', label: 'Einfügen' }, { role: 'selectAll', label: 'Alles auswählen' }] }
 ]);
 
-app.whenReady().then(() => { Menu.setApplicationMenu(menu); createMain(); });
+app.whenReady().then(() => { Menu.setApplicationMenu(menu); gpuPref(); createMain(); setTimeout(gpuCheck, 2500); });
 app.on('before-quit', () => { quitting = true; if (server) try { server.kill(); } catch (e) {} });
 app.on('window-all-closed', () => app.quit());

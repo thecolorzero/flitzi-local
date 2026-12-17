@@ -96,6 +96,25 @@ function wire(wc) {
     /* Ausgabe-Fenster auf einem anderen Monitor: gleich Vollbild, ohne Doppelklick */
     const fs_ = () => { try { const d = screen.getDisplayMatching(w.getBounds()); if (d.id !== screen.getPrimaryDisplay().id && !w.isFullScreen()) { w.setBounds(d.bounds); w.setFullScreen(true); } } catch (e) {} };
     setTimeout(fs_, 400); w.on('moved', () => setTimeout(fs_, 200));
+    /* Die Regie legt ein offenes Ausgabe-Fenster per moveTo/resizeTo auf einen anderen Bildschirm.
+       Ein Fenster im Vollbild ignoriert das – deshalb hier selbst umsetzen und das Fenster nach vorn holen
+       (sonst bleibt z. B. Program hinter Stage auf dem Fernseher bzw. lässt sich nicht mehr zurückholen). */
+    let placeT = null;
+    w.webContents.on('content-bounds-updated', (e, b) => {
+      clearTimeout(placeT);
+      placeT = setTimeout(() => {
+        try {
+          const to = screen.getDisplayMatching(b), from = screen.getDisplayMatching(w.getBounds());
+          const front = () => { try { w.show(); w.moveTop(); w.focus(); } catch (x) {} };
+          if (w.isFullScreen() && to.id !== from.id) {
+            w.once('leave-full-screen', () => setTimeout(() => {
+              try { w.setBounds(to.id === screen.getPrimaryDisplay().id ? b : to.bounds); if (to.id !== screen.getPrimaryDisplay().id) w.setFullScreen(true); front(); log('Ausgabe-Fenster umgesetzt auf', to.label || to.id); } catch (x) {}
+            }, 150));
+            w.setFullScreen(false);
+          } else front();
+        } catch (x) { log('Fenster umsetzen fehlgeschlagen', String(x)); }
+      }, 60);
+    });
   });
   wc.on('console-message', (e, level, msg, line, src) => { if (level >= 3) log('Seite-Fehler:', String(msg).slice(0, 500), src ? '(' + String(src).split('/').pop() + ':' + line + ')' : ''); });
   wc.on('did-fail-load', (e, code, desc, url) => log('Laden fehlgeschlagen', code, desc, url));

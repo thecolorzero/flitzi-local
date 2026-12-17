@@ -126,7 +126,7 @@ async function run(D) {
       lg(D.name + ': geöffnet mit ' + M[1] + (D.detect ? ' + Formaterkennung' : ' (ohne Formaterkennung)') + (cap.supportNote ? ' [' + cap.supportNote + ']' : ''), true);
       let good = 0, bad = 0, frames = 0;
       while (!D.closed) {
-        let f; try { f = await nextFrame(cap, frames ? 2000 : 3000); } catch (e) { lg(D.name + ': keine Bilder von der Karte (' + M[1] + ')', true); break; }
+        let f; try { f = await nextFrame(cap, frames ? 2000 : 3000); } catch (e) { const m = String(e && e.message || e).replace(/^.*found error:\s*/i, ''); D.err = m; lg(D.name + ': keine Bilder (' + M[1] + '): ' + m, true); break; }
         if (!f || !f.video) continue; frames++;
         if (f.video.hasNoInputSource) {
           bad++;
@@ -162,7 +162,7 @@ async function probe(i) {
     try { cap = await n.capture({ deviceIndex: i, displayMode: bm(M[0]), pixelFormat: bm('2vuy'), channels: 0, formatDetection: true }); }
     catch (e) { out.push(M[1] + ' FEHLER ' + String(e && e.message || e).replace(/^.*found error:\s*/i, '')); continue; }
     let r = 'keine Bilder';
-    try { const f = await nextFrame(cap, 2500); r = f && f.video ? (f.video.hasNoInputSource ? 'Bilder ohne Signal' : 'SIGNAL ' + modeOf(f.video).label) : 'leer'; } catch (e) {}
+    try { const f = await nextFrame(cap, 2500); r = f && f.video ? (f.video.hasNoInputSource ? 'Bilder ohne Signal' : 'SIGNAL ' + modeOf(f.video).label) : 'leer'; } catch (e) { r = 'Bildfehler: ' + String(e && e.message || e).replace(/^.*found error:\s*/i, ''); }
     out.push(M[1] + ' offen' + (cap.formatDetection ? '+Erkennung' : '') + (cap.supportNote ? ' [' + cap.supportNote + ']' : '') + ' → ' + r);
     try { cap.stop(); } catch (e) {}
     await sleep(150);

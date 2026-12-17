@@ -760,11 +760,7 @@ void frameResolver(napi_env env, napi_value jsCb, void* context, void* data) {
     REJECT_BAIL;
 
     hresult = frame->videoFrame->GetStreamTime(&frameTime, &frameDuration, crts->timeScale);
-    if (hresult != S_OK) {
-      c->errorMsg = "Failed to retrieve frame time for video frame.";
-      c->status = MACADAM_CALL_FAILURE;
-      REJECT_BAIL;
-    }
+    if (hresult != S_OK) { frameTime = 0; frameDuration = 0; } // Flitzi: ohne Signal kein Zeitstempel – kein Abbruch
     c->status = napi_create_int32(env, frameTime, &param);
     REJECT_BAIL;
     c->status = napi_set_named_property(env, obj, "frameTime", param);
@@ -807,16 +803,13 @@ void frameResolver(napi_env env, napi_value jsCb, void* context, void* data) {
 
     hresult = frame->videoFrame->GetTimecode(bmdTimecodeRP188Any, &timecode);
     switch (hresult) {
-      case E_FAIL:
-        c->errorMsg = "Unable to access timecode information for video frame.";
-        c->status = MACADAM_CALL_FAILURE;
-        REJECT_BAIL;
+      case S_OK:
         break;
-      case E_ACCESSDENIED:
-        c->errorMsg = "An invlid or unsupported timecode format was requested.";
-        c->status = MACADAM_ACCESS_DENIED;
-        REJECT_BAIL;
+      default: // Flitzi: fehlender/ungültiger Timecode ist kein Fehler
+        hresult = S_FALSE;
         break;
+    }
+    switch (hresult) {
       case S_FALSE:
         c->status = napi_get_boolean(env, false, &param);
         REJECT_BAIL;

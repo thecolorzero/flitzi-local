@@ -85,7 +85,8 @@ float4 ps_bars(V i) : SV_Target {
   int k = min(6, (int)(i.uv.x * 7)); float3 q = float3(.75, .75, .75);
   if (k == 1) q = float3(.75, .75, 0); else if (k == 2) q = float3(0, .75, .75); else if (k == 3) q = float3(0, .75, 0);
   else if (k == 4) q = float3(.75, 0, .75); else if (k == 5) q = float3(.75, 0, 0); else if (k == 6) q = float3(0, 0, .75);
-  if (i.uv.y > 0.75) q = (fmod(floor(i.uv.x * 16 + c.srcW), 2) < 1) ? float3(1, 1, 1) : float3(.1, .1, .1);
+  if (i.uv.y > 0.75) q = (fmod(floor(i.uv.x * 16), 2) < 1) ? float3(1, 1, 1) : float3(.1, .1, .1);
+  if (c.srcW > 0 && i.uv.y > 0.62 && i.uv.y < 0.74 && abs(i.uv.x - frac(c.srcW)) < 0.006) q = float3(1, 1, 1);   // Laufbalken: ruckelt er, kommen Bilder doppelt
   return float4(q, 1);
 }
 )";
@@ -278,7 +279,7 @@ static Win* master() { for (auto& kv : gWins) if (kv.second->master && !kv.secon
 
 /* ---------- ein Bild rechnen ---------- */
 static void drawSrc(Tex& dst, int src, float alpha, float wipe) {
-  if (src == SRC_BARS) { draw(rtv(dst.rtv), dst.w, dst.h, -1, psoBars, 0, 0, 1, 1, alpha, wipe, 0); return; }
+  if (src == SRC_BARS) { static uint64_t fc = 0; if (&dst == &pgm) fc++; draw(rtv(dst.rtv), dst.w, dst.h, -1, psoBars, 0, 0, 1, 1, alpha, wipe, &dst == &pgm ? 1.0f + (float)((fc % 250) / 250.0) : 0); return; }
   if (src < 0 || src >= (int)gIn.size()) return; In* I = gIn[src]; if (!I->hasImg) return;
   float x, y, w, h; fit(I->rgb.w, I->rgb.h, dst.w, dst.h, x, y, w, h); draw(rtv(dst.rtv), dst.w, dst.h, I->rgb.srv, alpha < 1 || wipe >= 0 ? psoTex : psoTexNoBlend, x, y, w, h, alpha, wipe, 0);
 }

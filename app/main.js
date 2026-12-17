@@ -74,6 +74,7 @@ function wire(wc) {
     const fs_ = () => { try { const d = screen.getDisplayMatching(w.getBounds()); if (d.id !== screen.getPrimaryDisplay().id && !w.isFullScreen()) { w.setBounds(d.bounds); w.setFullScreen(true); } } catch (e) {} };
     setTimeout(fs_, 400); w.on('moved', () => setTimeout(fs_, 200));
   });
+  wc.on('render-process-gone', (e, d) => { log('Fenster abgestürzt', d.reason, d.exitCode); if (d.reason !== 'clean-exit' && !quitting) setTimeout(() => { try { wc.reload(); } catch (x) {} }, 800); });
   wc.on('before-input-event', (e, i) => {
     if (i.type !== 'keyDown') return;
     if (i.key === 'F11') { const w = BrowserWindow.fromWebContents(wc); if (w) w.setFullScreen(!w.isFullScreen()); e.preventDefault(); }

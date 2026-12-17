@@ -11,4 +11,8 @@ Die Dateien liegen unter [Releases](https://github.com/thecolorzero/flitzi-local
 
 Entpacken, starten, im Browser `http://localhost:8080` öffnen. Einmal mit Internet starten und „Offline vorbereiten“ drücken, danach läuft alles ohne Internet.
 
+## Neu: Flitzi Local als App (Windows, Testversion)
+
+Eigenes Programmfenster statt Browser, DeckLink-Karten direkt über die Blackmagic-API, keine Nachfragen für Kamera und Bildschirme. Quellcode und Anleitung: [`app/`](app/LIESMICH.md). Die Windows-Datei baut GitHub automatisch (Reiter *Actions* → „Windows-App bauen“ → *Artifacts*).
+
 © diefarbenull · Alle Rechte vorbehalten.

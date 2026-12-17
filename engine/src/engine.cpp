@@ -87,10 +87,12 @@ float4 ps_bars(V i) : SV_Target {
   else if (k == 4) q = float3(.75, 0, .75); else if (k == 5) q = float3(.75, 0, 0); else if (k == 6) q = float3(0, 0, .75);
   if (i.uv.y > 0.75) q = (fmod(floor(i.uv.x * 16), 2) < 1) ? float3(1, 1, 1) : float3(.1, .1, .1);
   if (c.srcW > 0 && i.uv.y > 0.62 && i.uv.y < 0.74 && abs(i.uv.x - frac(c.srcW)) < 0.006) q = float3(1, 1, 1);   // Laufbalken: ruckelt er, kommen Bilder doppelt
+  if (c.pad > 0 && i.uv.y > 0.50 && i.uv.y < 0.60) { float p = frac(c.pad); float x = p < 0.5 ? p * 2 : 2 - p * 2; if (abs(i.uv.x - (0.02 + x * 0.96)) < 0.02) q = float3(1, 0.85, 0); }   // Pendel-Streifen: läuft gleichmäßig hin und her, jedes Hängen fällt sofort auf
   return float4(q, 1);
 }
 )";
 struct CB { float rect[4]; float uvr[4]; float alpha, wipe, srcW, pad; };
+static float gPad = 0;
 
 static bool compile(const char* entry, const char* prof, ID3DBlob** out, std::string& err) {
   ID3DBlob* e = nullptr; HRESULT hr = D3DCompile(HLSL, strlen(HLSL), "fz", nullptr, nullptr, entry, prof, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &e);
@@ -139,7 +141,7 @@ static bool initGpu(std::string& err, bool forceWarp) {
 }
 static void draw(D3D12_CPU_DESCRIPTOR_HANDLE target, int tw, int th, int srv, ID3D12PipelineState* pso, float x, float y, float w, float h, float alpha, float wipe, float srcW) {
   D3D12_VIEWPORT vp = {0, 0, (float)tw, (float)th, 0, 1}; D3D12_RECT sc = {0, 0, tw, th}; cl->RSSetViewports(1, &vp); cl->RSSetScissorRects(1, &sc); cl->OMSetRenderTargets(1, &target, FALSE, nullptr);
-  cl->SetPipelineState(pso); CB c = {{x, y, w, h}, {0, 0, 1, 1}, alpha, wipe, srcW, 0}; cl->SetGraphicsRoot32BitConstants(0, 12, &c, 0); cl->SetGraphicsRootDescriptorTable(1, srvGpu(srv < 0 ? SRV_NULL : srv));
+  cl->SetPipelineState(pso); CB c = {{x, y, w, h}, {0, 0, 1, 1}, alpha, wipe, srcW, gPad}; gPad = 0; cl->SetGraphicsRoot32BitConstants(0, 12, &c, 0); cl->SetGraphicsRootDescriptorTable(1, srvGpu(srv < 0 ? SRV_NULL : srv));
   cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); cl->DrawInstanced(4, 1, 0, 0);
 }
 static void fit(int sw, int sh, int dw, int dh, float& x, float& y, float& w, float& h) {
@@ -279,7 +281,7 @@ static Win* master() { for (auto& kv : gWins) if (kv.second->master && !kv.secon
 
 /* ---------- ein Bild rechnen ---------- */
 static void drawSrc(Tex& dst, int src, float alpha, float wipe) {
-  if (src == SRC_BARS) { static uint64_t fc = 0; if (&dst == &pgm) fc++; draw(rtv(dst.rtv), dst.w, dst.h, -1, psoBars, 0, 0, 1, 1, alpha, wipe, &dst == &pgm ? 1.0f + (float)((fc % 250) / 250.0) : 0); return; }
+  if (src == SRC_BARS) { static uint64_t fc = 0; if (&dst == &pgm) fc++; if (&dst == &pgm) gPad = 1.0f + (float)((fc % 100) / 100.0); draw(rtv(dst.rtv), dst.w, dst.h, -1, psoBars, 0, 0, 1, 1, alpha, wipe, &dst == &pgm ? 1.0f + (float)((fc % 250) / 250.0) : 0); return; }
   if (src < 0 || src >= (int)gIn.size()) return; In* I = gIn[src]; if (!I->hasImg) return;
   float x, y, w, h; fit(I->rgb.w, I->rgb.h, dst.w, dst.h, x, y, w, h); draw(rtv(dst.rtv), dst.w, dst.h, I->rgb.srv, alpha < 1 || wipe >= 0 ? psoTex : psoTexNoBlend, x, y, w, h, alpha, wipe, 0);
 }

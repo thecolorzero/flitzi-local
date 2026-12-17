@@ -44,7 +44,7 @@ void main(){ float x=t.x*sz.x; vec4 c=texture2D(s,vec2((floor(x*.5)+.5)/(sz.x*.5
  float Y=1.16438*(y-.0627451), U=c.r-.501961, V=c.b-.501961;
  gl_FragColor=vec4(clamp(vec3(Y+1.79274*V, Y-.21325*U-.53291*V, Y+2.11240*U),0.,1.),1.); }`;
 function glSetup(cv) {
-  const gl = cv.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: false, desynchronized: true, powerPreference: 'high-performance' });
+  const gl = cv.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true, desynchronized: true, powerPreference: 'high-performance' });
   if (!gl) return null;
   const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; };
   const pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(pr); gl.useProgram(pr);
@@ -55,13 +55,20 @@ function glSetup(cv) {
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
   return { gl, sz: gl.getUniformLocation(pr, 'sz'), tw: 0, th: 0 };
 }
+/* Ein gemeinsamer WebGL-Wandler für alle Eingänge (Chrome erlaubt nur ~16 WebGL-Kontexte; sonst verliert die Seite ihre 3D-Grafik).
+   Jeder Eingang bekommt das fertige Bild per drawImage in sein eigenes 2D-Canvas. */
+let SG = null;
+function shared() { if (SG !== null) return SG; const c = document.createElement('canvas'); c.width = 1920; c.height = 1080; SG = glSetup(c) || false; if (SG) SG.cv = c; return SG; }
 function paint(D, f) {
-  const v = f.video, W = v.width, H = v.height, G = D.g; if (!G) return;
+  const v = f.video, W = v.width, H = v.height, G = shared(); if (!G) return;
   const cv = D.cv; if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const sc = G.cv; if (sc.width !== W || sc.height !== H) { sc.width = W; sc.height = H; }
   const gl = G.gl, tw = (v.rowBytes || W * 2) / 4, data = new Uint8Array(v.data.buffer, v.data.byteOffset, tw * 4 * H);
   if (G.tw !== tw || G.th !== H) { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, tw, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, data); G.tw = tw; G.th = H; }
   else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, H, gl.RGBA, gl.UNSIGNED_BYTE, data);
   gl.viewport(0, 0, W, H); gl.uniform2f(G.sz, W, H); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  if (!D.x) D.x = cv.getContext('2d', { alpha: false, desynchronized: true });
+  D.x.drawImage(sc, 0, 0);
 }
 function card(D, txt, sub) { /* Hinweisbild ohne WebGL-Text: kleines 2D-Canvas als Textur */
   const c = document.createElement('canvas'); c.width = 1920; c.height = 1080; const x = c.getContext('2d');
@@ -74,7 +81,11 @@ function card(D, txt, sub) { /* Hinweisbild ohne WebGL-Text: kleines 2D-Canvas a
 
 /* ---------- Ton: 16-bit verschachtelt → Float32 je Kanal ---------- */
 function audio(D, f) {
-  const a = f.audio; if (!a || !a.data || !D.onAudio.size) return; const ch = D.ch, n = a.sampleFrameCount || (a.data.length / (2 * ch)); if (!n) return;
+  const a = f.audio; if (!a || !a.data) return;
+  /* Pegel mitzählen (für Status/Protokoll), auch ohne Abnehmer */
+  if (++D.aN % 25 === 1) { const dv = new Int16Array(a.data.buffer, a.data.byteOffset, a.data.length >> 1); let m = 0; for (let k = 0; k < dv.length; k += 7) { const x = Math.abs(dv[k]); if (x > m) m = x; } D.aPk = Math.round(m / 327.68) / 100;
+    if (D.aN === 1 || D.aN % 1500 === 1) lg(D.name + ': Ton kommt an (' + D.ch + ' Kanäle), Pegel ' + D.aPk); }
+  if (!D.onAudio.size) return; const ch = D.ch, n = a.sampleFrameCount || (a.data.length / (2 * ch)); if (!n) return;
   const L = new Float32Array(n), R = new Float32Array(n), dv = new Int16Array(a.data.buffer, a.data.byteOffset, n * ch);
   for (let i = 0; i < n; i++) { L[i] = dv[i * ch] / 32768; R[i] = dv[i * ch + (ch > 1 ? 1 : 0)] / 32768; }
   for (const cb of D.onAudio) try { cb(L, R, 48000); } catch (e) {}
@@ -170,7 +181,7 @@ async function probe(i) {
   lg('Probe Eingang ' + i + ': ' + out.join(' | '));
   return out;
 }
-function info(D) { return { i: D.i, name: D.name, status: D.status, mode: D.mode, width: D.w, height: D.h, fps: D.fps, frames: D.frames, err: D.err || '', detect: !!D.detect }; }
+function info(D) { return { i: D.i, name: D.name, status: D.status, mode: D.mode, width: D.w, height: D.h, fps: D.fps, frames: D.frames, err: D.err || '', detect: !!D.detect, audioPackets: D.aN, audioPeak: D.aPk }; }
 
 function open(i, opt) {
   i = +i; let D = DEV.get(i);
@@ -178,7 +189,7 @@ function open(i, opt) {
   const L = list().find(x => x.i === i); if (!L) throw new Error('DeckLink-Eingang ' + i + ' nicht gefunden');
   const cv = document.createElement('canvas'); cv.width = 1920; cv.height = 1080; cv.id = 'fzdl-' + i + '-' + Date.now().toString(36);
   cv.style.cssText = 'position:fixed;left:-10000px;top:0;width:16px;height:9px;pointer-events:none'; (document.body || document.documentElement).appendChild(cv);
-  D = { i, name: L.name, cv, cvId: cv.id, g: glSetup(cv), refs: 1, closed: false, status: 'sucht', mode: '', w: 1920, h: 1080, fps: 50, frames: 0, ch: 2, onAudio: new Set(), onInfo: new Set() };
+  D = { i, name: L.name, cv, cvId: cv.id, refs: 1, aPk: 0, aN: 0, closed: false, status: 'sucht', mode: '', w: 1920, h: 1080, fps: 50, frames: 0, ch: 2, onAudio: new Set(), onInfo: new Set() };
   DEV.set(i, D); card(D, 'Suche Signal …', L.name); run(D).catch(e => { D.err = String(e); });
   return { id: D.cvId, ...info(D) };
 }

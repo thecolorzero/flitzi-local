@@ -2,6 +2,7 @@
 const { contextBridge, webFrame, ipcRenderer } = require('electron');
 const DL = require('./decklink');
 const PTZ = require('./ptz');
+const OSC = require('./osc');
 /* Videomaschine (C++/Direct3D): DeckLink direkt auf die Grafikkarte, Mischer, Ausgabe-Fenster – nur Windows, optional */
 let ENG = null; try { if (process.platform === 'win32') ENG = require('./native/fzengine.node'); } catch (e) { ENG = null; }
 
@@ -25,6 +26,8 @@ contextBridge.exposeInMainWorld('fzApp', {
     close: id => PTZ.close(id),
     nets: () => PTZ.nets()
   },
+  /* OSC-Empfang (UDP, nur eigenes Netz): /flitzi/take, /flitzi/cut 3 … */
+  osc: { cfg: o => OSC.cfg(o), on: cb => { const off = OSC.on(m => cb({ addr: m.addr, args: m.args })); return () => off(); }, last: () => OSC.last() },
   /* Monitor-Format aus Flitzi heraus (vorübergehend, beim Beenden zurück) */
   display: ENG ? {
     monitors: () => ENG.monitors(), modes: i => ENG.displayModes(i), current: i => ENG.displayCurrent(i),

@@ -52,7 +52,7 @@ jobs:
         run: |
           # nur die Dateien, die die App wirklich braucht (vorher landeten node_modules, Test und ein zweiter Server mit im Paket)
           rm -rf ../stage && mkdir -p ../stage/native
-          cp main.js preload.js decklink.js ptz.js icon.ico icon.png LIESMICH.md ../stage/
+          cp main.js preload.js decklink.js ptz.js osc.js icon.ico icon.png LIESMICH.md ../stage/
           cp native/macadam.node native/fzengine.node ../stage/native/
           mkdir -p ../stage/engine && cp ../engine/flitzi-engine.exe ../stage/engine/
           node -e "const p=require('./package.json'); delete p.devDependencies; delete p.scripts; require('fs').writeFileSync('../stage/package.json', JSON.stringify(p,null,2))"

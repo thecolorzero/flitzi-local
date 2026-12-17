@@ -34,10 +34,16 @@ jobs:
         working-directory: app
         shell: bash
         run: |
-          npx @electron/packager . "Flitzi Local" --platform=win32 --arch=x64 --out=out --overwrite --icon=icon.ico \
-            --extra-resource=server --ignore="^/test" --ignore="^/server" --ignore="^/out" \
-            --ignore="^/native/macadam/(src|decklink|build|binding.gyp)" \
+          # nur die Dateien, die die App wirklich braucht (vorher landeten node_modules, Test und ein zweiter Server mit im Paket)
+          rm -rf ../stage && mkdir -p ../stage/native
+          cp main.js preload.js decklink.js icon.ico icon.png LIESMICH.md ../stage/
+          cp native/macadam.node ../stage/native/
+          node -e "const p=require('./package.json'); delete p.devDependencies; delete p.scripts; require('fs').writeFileSync('../stage/package.json', JSON.stringify(p,null,2))"
+          EV=$(node -p "require('./node_modules/electron/package.json').version")
+          npx @electron/packager ../stage "Flitzi Local" --platform=win32 --arch=x64 --out=out --overwrite --icon=icon.ico \
+            --electron-version=$EV --prune=false --extra-resource=server \
             --app-copyright="diefarbenull" --win32metadata.CompanyName="diefarbenull" --win32metadata.ProductName="Flitzi Local" --win32metadata.FileDescription="Flitzi Local"
+          ls "out/Flitzi Local-win32-x64/resources" "out/Flitzi Local-win32-x64/resources/app"
       - name: Kurztest (Modul lädt, Server startet)
         working-directory: app/out/Flitzi Local-win32-x64
         shell: bash

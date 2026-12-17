@@ -24,6 +24,13 @@ jobs:
           EV=$(node -p "require('../../node_modules/electron/package.json').version")
           npx --yes node-gyp@11 rebuild --target=$EV --arch=x64 --dist-url=https://electronjs.org/headers
           cp build/Release/macadam.node ../macadam.node
+      - name: Videomaschine bauen (C++/Direct3D)
+        working-directory: app/native/engine
+        shell: bash
+        run: |
+          EV=$(node -p "require('../../node_modules/electron/package.json').version")
+          npx --yes node-gyp@11 rebuild --target=$EV --arch=x64 --dist-url=https://electronjs.org/headers
+          cp build/Release/fzengine.node ../fzengine.node
       - name: Flitzi-Server dazulegen
         shell: pwsh
         run: |
@@ -37,7 +44,7 @@ jobs:
           # nur die Dateien, die die App wirklich braucht (vorher landeten node_modules, Test und ein zweiter Server mit im Paket)
           rm -rf ../stage && mkdir -p ../stage/native
           cp main.js preload.js decklink.js ptz.js icon.ico icon.png LIESMICH.md ../stage/
-          cp native/macadam.node ../stage/native/
+          cp native/macadam.node native/fzengine.node ../stage/native/
           node -e "const p=require('./package.json'); delete p.devDependencies; delete p.scripts; require('fs').writeFileSync('../stage/package.json', JSON.stringify(p,null,2))"
           EV=$(node -p "require('./node_modules/electron/package.json').version")
           npx @electron/packager ../stage "Flitzi Local" --platform=win32 --arch=x64 --out=out --overwrite --icon=icon.ico \
@@ -50,6 +57,8 @@ jobs:
         run: |
           ELECTRON_RUN_AS_NODE=1 "./Flitzi Local.exe" -e "try{ const m=require('./resources/app/native/macadam.node'); console.log('macadam geladen'); try{ console.log(m.getDeviceInfo()); }catch(e){ console.log('ohne Karte (erwartet):', e.message); } }catch(e){ console.error('FEHLER', e); process.exit(1); }"
           ls resources/server
+          # Videomaschine: starten, Farbbalken aufs Programm, Vorschaubild prüfen (läuft auf dem Build-Rechner ohne Grafikkarte über WARP)
+          ELECTRON_RUN_AS_NODE=1 "./Flitzi Local.exe" -e "const E=require('./resources/app/native/fzengine.node'); const r=E.start(1280,720,25,1); console.log('start',JSON.stringify(r),E.error()); if(!r.ok) process.exit(1); E.cut(E.SRC_BARS); let n=0; const t=setInterval(()=>{ const T=E.thumb(-1,64,36); if(T||++n>100){ clearInterval(t); if(!T){ console.error('kein Vorschaubild'); process.exit(1); } const px=i=>Array.from(T.data.slice(i*4,i*4+3)).join('/'); console.log('Balken',[2,11,20,29,38,47,56].map(x=>px(10*64+x)).join(' '),'stats',JSON.stringify(E.stats())); const ok=T.data[(10*64+2)*4]>150&&T.data[(10*64+2)*4+2]>150&&T.data[(10*64+47)*4+2]<60&&T.data[(10*64+47)*4]>150; E.stop(); process.exit(ok?0:1); } },50);"
       - name: Zippen
         shell: pwsh
         run: |

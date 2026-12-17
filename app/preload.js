@@ -2,6 +2,8 @@
 const { contextBridge, webFrame, ipcRenderer } = require('electron');
 const DL = require('./decklink');
 const PTZ = require('./ptz');
+/* Videomaschine (C++/Direct3D): DeckLink direkt auf die Grafikkarte, Mischer, Ausgabe-Fenster – nur Windows, optional */
+let ENG = null; try { if (process.platform === 'win32') ENG = require('./native/fzengine.node'); } catch (e) { ENG = null; }
 
 contextBridge.exposeInMainWorld('fzApp', {
   app: true,
@@ -23,9 +25,16 @@ contextBridge.exposeInMainWorld('fzApp', {
     close: id => PTZ.close(id),
     nets: () => PTZ.nets()
   },
+  engine: ENG ? {
+    start: (w, h, fn, fd) => ENG.start(w, h, fn, fd), stop: () => ENG.stop(), running: () => ENG.running(),
+    inputs: () => ENG.inputs(), openInput: i => ENG.openInput(i), closeInput: i => ENG.closeInput(i), status: i => ENG.status(i),
+    setPreview: s => ENG.setPreview(s), take: (t, sec) => ENG.take(t, sec), cut: s => ENG.cut(s), state: () => ENG.state(),
+    monitors: () => ENG.monitors(), openWindow: (m, which) => ENG.openWindow(m, which), closeWindow: id => ENG.closeWindow(id),
+    thumb: (which, w, h) => ENG.thumb(which, w, h), stats: () => ENG.stats(), error: () => ENG.error(), BARS: ENG.SRC_BARS, BLACK: ENG.SRC_BLACK
+  } : null,
   info: () => ipcRenderer.invoke('fz-info')
 });
-window.addEventListener('beforeunload', () => { try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {} });
+window.addEventListener('beforeunload', () => { try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {} try { ENG && ENG.stop(); } catch (e) {} });
 
 /* In der Seite: enumerateDevices/getUserMedia um die DeckLink-Eingänge erweitern */
 const MAIN = `(() => {

@@ -58,7 +58,10 @@ async function startServer() {
   if (await ping()) { log('Server läuft schon auf', PORT); return true; }
   const exe = serverExe(); if (!exe) { log('Server-Datei fehlt'); return false; }
   const dir = path.join(app.getPath('userData'), 'server'); fs.mkdirSync(dir, { recursive: true });
-  server = spawn(exe, process.env.FLITZI_VORSCHAU ? ['--vorschau'] : [], { env: Object.assign({}, process.env, { FLITZI_NOOPEN: '1', FLITZI_BOX_DIR: dir, FLITZI_PORT: String(PORT) }), windowsHide: true, stdio: 'ignore' });
+  /* Test-Builds von Feature-Branches: vorschau-quelle.txt (vom Build angelegt) zeigt auf die passende Vorschau der Seite – nur *-titler-core-Vorschauen erlaubt */
+  let up = null; try { const t = fs.readFileSync(path.join(__dirname, 'vorschau-quelle.txt'), 'utf8').trim(); if (/^https:\/\/[a-z0-9-]+-titler-core\.cihan-hazar\.workers\.dev$/.test(t)) up = t; } catch (e) {}
+  if (up) log('Seite kommt aus der Vorschau', up);
+  server = spawn(exe, process.env.FLITZI_VORSCHAU ? ['--vorschau'] : [], { env: Object.assign({}, process.env, { FLITZI_NOOPEN: '1', FLITZI_BOX_DIR: dir, FLITZI_PORT: String(PORT) }, up ? { FLITZI_UP: up } : {}), windowsHide: true, stdio: 'ignore' });
   server.on('exit', c => { log('Server beendet', c); server = null; if (!quitting && mainWin) mainWin.webContents.send('fz-server', 'weg'); });
   for (let i = 0; i < 60; i++) { if (await ping()) return true; await new Promise(r => setTimeout(r, 500)); }
   return false;

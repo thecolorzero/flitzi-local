@@ -9,6 +9,6 @@ Die Dateien liegen unter [Releases](https://github.com/thecolorzero/flitzi-local
 - `Flitzi-Local-Windows.zip` – Windows 10/11 (64 bit)
 - `Flitzi-Local-Mac.zip` – Mac mit Apple-Chip (M1 und neuer)
 
-Entpacken, starten, im Browser `http://localhost:8090` öffnen. Einmal mit Internet starten und „Offline vorbereiten“ drücken, danach läuft alles ohne Internet.
+Entpacken, starten, im Browser `http://localhost:8080` öffnen. Einmal mit Internet starten und „Offline vorbereiten“ drücken, danach läuft alles ohne Internet.
 
 © diefarbenull · Alle Rechte vorbehalten.

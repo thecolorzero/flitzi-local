@@ -661,7 +661,8 @@ static void renderLoop() {
     readbackCheck(); dlSend(); encSend();
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
-    uploadInputs(); inHist(); gfxUpload(); amixTick(); compose();   // Ton zuerst: Block gTick-1 gehört zu diesem Bild fillKey(); histRecord(); outputs(); dlRecord(); encRecord(); readbackRecord();
+    // Ton zuerst: Block gTick-1 gehört zu diesem Bild
+    uploadInputs(); inHist(); gfxUpload(); amixTick(); compose(); fillKey(); histRecord(); outputs(); dlRecord(); encRecord(); readbackRecord();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);

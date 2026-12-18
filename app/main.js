@@ -69,6 +69,7 @@ async function startServer() {
 
 /* ---------- Rechte: alles, was die Regie braucht, ohne Nachfrage – aber nur für die lokale Regie ---------- */
 const OK_PERM = new Set(['media', 'mediaKeySystem', 'window-management', 'fullscreen', 'clipboard-read', 'clipboard-sanitized-write', 'notifications', 'local-fonts', 'display-capture', 'pointerLock', 'keyboardLock', 'speaker-selection']);
+const isOwnLan = u => { try { const x = new URL(u); if (+x.port !== PORT || !/^https?:$/.test(x.protocol)) return false; const ips = Object.values(require('os').networkInterfaces()).flat().map(n => n && n.address); return ips.includes(x.hostname); } catch (e) { return false; } };
 const isLocal = u => { try { const x = new URL(u); return (x.hostname === 'localhost' || x.hostname === '127.0.0.1') && +x.port === PORT || u === 'about:blank' || u === ''; } catch (e) { return false; } };
 function setupSession(ses) {
   ses.setPermissionRequestHandler((wc, perm, cb, det) => cb(OK_PERM.has(perm) && isLocal((det && det.requestingUrl) || wc.getURL())));
@@ -91,7 +92,7 @@ const PRELOAD = path.join(__dirname, 'preload.js');
 function winOpts(extra) { return Object.assign({ backgroundColor: '#0a0a0c', autoHideMenuBar: true, icon: path.join(__dirname, 'icon.png'), webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: false, backgroundThrottling: false } }, extra || {}); }
 function wire(wc) {
   wc.setWindowOpenHandler(({ url }) => {
-    if (url && !url.startsWith('about:') && !isLocal(url)) { shell.openExternal(url); return { action: 'deny' }; }
+    if (url && !url.startsWith('about:') && !isLocal(url) && !isOwnLan(url)) { shell.openExternal(url); return { action: 'deny' }; }   // eigene Seiten über die LAN-Adresse (z. B. Moderator-Ansicht) bleiben in der App
     return { action: 'allow', overrideBrowserWindowOptions: winOpts({ backgroundColor: '#000000', title: 'Flitzi Ausgabe' }) };
   });
   wc.on('did-create-window', (w, det) => {

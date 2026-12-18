@@ -20,6 +20,7 @@
 #include <deque>
 #include <map>
 #include <vector>
+#include <array>
 #include <string>
 #include <functional>
 #include <cmath>
@@ -246,7 +247,9 @@ struct In {
   Ring ring; DOut dout; std::atomic<int> delay{0};
   // Ton: 48 kHz, 32 bit, 16 Kanäle von der Karte; genutzt wird ein Stereo-Paar (automatisch das erste mit Signal oder fest gewählt)
   std::mutex am; std::vector<float> aq; size_t ard = 0; int ach = 0; std::atomic<int> apair{-1}; int adet = 0; std::atomic<float> again{1}; std::atomic<bool> amute{false}, afv{true}; std::atomic<int> adelay{0};
-  std::vector<float> adl; size_t adw = 0; float pkL = 0, pkR = 0; float pairPk[8] = {};   // Delay je Eingang: Ring im Takt der Maschine, bis 3 s
+  std::vector<float> adl; size_t adw = 0; float pkL = 0, pkR = 0; float pairPk[8] = {};
+  // Blitz-Messung (Kamera gegen Kamera): je ankommendem Bild Ankunftszeit + Helligkeit von 8×8 Feldern
+  std::atomic<bool> fm{false}; std::mutex fmm; std::vector<std::pair<double, std::array<uint8_t, 64>>> fmv;   // Delay je Eingang: Ring im Takt der Maschine, bis 3 s
 };
 HRESULT Alloc::AllocateBuffer(unsigned int size, void** out) {
   std::lock_guard<std::mutex> l(in_->m); in_->allocs++;
@@ -282,6 +285,11 @@ HRESULT Cb::VideoInputFrameArrived(IDeckLinkVideoInputFrame* v, IDeckLinkAudioIn
       if (Q.size() - in_->ard > 48000 * 2) in_->ard = Q.size() - 48000 * 2;   // mehr als 1 s Vorrat: Älteres verwerfen
     } }
   if (!v) return S_OK; in_->frames++; bool sig = !(v->GetFlags() & bmdFrameHasNoInputSource); in_->signal = sig; if (!sig) return S_OK;
+  if (in_->fm) { void* bp = nullptr; v->GetBytes(&bp); int W = (int)v->GetWidth(), H = (int)v->GetHeight(); long rb = v->GetRowBytes();
+    if (bp && W >= 64 && H >= 64) { std::array<uint32_t, 64> sum{}; std::array<uint32_t, 64> cnt{}; const uint8_t* b = (const uint8_t*)bp;
+      for (int y = 4; y < H; y += 8) { const uint8_t* row = b + (size_t)y * rb; int ty = y * 8 / H; for (int x = 0; x < W; x += 16) { int tx = x * 8 / W; sum[ty * 8 + tx] += row[x * 2 + 1]; cnt[ty * 8 + tx]++; } }
+      std::array<uint8_t, 64> t{}; for (int k = 0; k < 64; k++) t[k] = (uint8_t)(cnt[k] ? sum[k] / cnt[k] : 0);
+      std::lock_guard<std::mutex> l(in_->fmm); if (in_->fmv.size() < 3000) in_->fmv.push_back({qnow(), t}); } }
   v->AddRef(); IDeckLinkVideoInputFrame* old = nullptr;
   { std::lock_guard<std::mutex> l(in_->m); old = in_->latest; in_->latest = v; in_->w = (int)v->GetWidth(); in_->h = (int)v->GetHeight(); in_->row = v->GetRowBytes(); }
   if (old) { old->Release(); in_->dropped++; }   // nicht abgeholt: der Takt ist langsamer als die Quelle (normal bei 50 → 25)
@@ -712,6 +720,13 @@ static void renderLoop() {
 }
 
 /* ---------- Steuerkanal ---------- */
+// Blitz-Kanten eines Eingangs: Feld mit dem größten Helligkeitsumfang, dann Sprünge nach oben (Zeitpunkte in s)
+static std::vector<double> flashEdges(const std::vector<std::pair<double, std::array<uint8_t, 64>>>& v, int& tile, int& range) {
+  std::vector<double> e; tile = -1; range = 0; if (v.size() < 10) return e;
+  for (int k = 0; k < 64; k++) { int mn = 255, mx = 0; for (auto& f : v) { mn = std::min(mn, (int)f.second[k]); mx = std::max(mx, (int)f.second[k]); } if (mx - mn > range) { range = mx - mn; tile = k; } }
+  if (range < 20) return e; int mid = 0; { int mn = 255, mx = 0; for (auto& f : v) { mn = std::min(mn, (int)f.second[tile]); mx = std::max(mx, (int)f.second[tile]); } mid = (mn + mx) / 2; }
+  double lastE = -10; for (size_t i = 1; i < v.size(); i++) { int a = v[i - 1].second[tile], b = v[i].second[tile]; if (a < mid && b >= mid && v[i].first - lastE > 0.5) { e.push_back(v[i].first); lastE = v[i].first; } }
+  return e; }
 static std::string handle(const JObj& o, std::function<void(std::string)> reply);
 static void b64(const uint8_t* p, size_t n, std::string& o) { static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; o.reserve(o.size() + (n + 2) / 3 * 4);
   for (size_t i = 0; i < n; i += 3) { uint32_t v = p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0); o += T[v >> 18 & 63]; o += T[v >> 12 & 63]; o += i + 1 < n ? T[v >> 6 & 63] : '='; o += i + 2 < n ? T[v & 63] : '='; } }
@@ -726,6 +741,22 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "status") { std::string a = "["; std::lock_guard<std::mutex> l(gInM); for (size_t i = 0; i < gIn.size(); i++) { In* I = gIn[i]; if (i) a += ",";
       a += JW().n("i", (double)i).t("status", !I->open ? I->status : (I->signal ? "ok" : "kein Signal")).t("mode", I->mode).n("w", I->w).n("h", I->h).n("rate", I->rate).n("drop", I->dropRate).n("copies", (double)I->copies).t("error", I->err).n("delay", (double)I->delay).done(); }
     return r.k("list").raw(a + "]").done(); }
+  if (c == "flashmeasure") {   // Kamera gegen Kamera: alle gewählten Eingänge sehen denselben Blitz (Flitzi-Vogel) → Unterschied der Ankunftszeit je Eingang
+    auto it = o.find("inputs"); std::vector<int> ins; if (it != o.end()) for (double d : it->second.a) if ((int)d >= 0 && (int)d < (int)gIn.size() && gIn[(int)d]->open) ins.push_back((int)d);
+    if (ins.size() < 2) return JW().b("ok", false).t("error", "mindestens zwei offene Eingänge wählen").done();
+    int ms = std::max(2000, std::min(15000, (int)jnum(o, "ms", 6000)));
+    for (int i : ins) { std::lock_guard<std::mutex> l(gIn[i]->fmm); gIn[i]->fmv.clear(); gIn[i]->fm = true; }
+    std::thread([ins, ms, reply] { Sleep(ms); std::vector<std::vector<double>> E; std::string rows = "["; int ref = -1;
+      for (size_t k = 0; k < ins.size(); k++) { In* I = gIn[ins[k]]; I->fm = false; std::vector<std::pair<double, std::array<uint8_t, 64>>> v; { std::lock_guard<std::mutex> l(I->fmm); v.swap(I->fmv); }
+        int tile, range; E.push_back(flashEdges(v, tile, range)); if (ref < 0 && E.back().size() >= 2) ref = (int)k;
+        if (k) rows += ","; rows += JW().n("i", ins[k]).n("frames", (double)v.size()).n("flashes", (double)E.back().size()).n("tile", tile).n("range", range).done(); }
+      rows += "]"; if (ref < 0) { reply(JW().b("ok", false).t("error", "Kein Blitz erkannt – Handy mit dem Flitzi-Vogel so halten, dass alle Kameras es groß sehen").k("inputs").raw(rows).done()); return; }
+      std::string res = "["; std::vector<double> off(ins.size(), NAN); double mx = -1e9, mn = 1e9;
+      for (size_t k = 0; k < ins.size(); k++) { std::vector<double> d; for (double t : E[k]) { double best = 1e9; for (double r : E[ref]) if (std::fabs(t - r) < std::fabs(best)) best = t - r; if (std::fabs(best) < 0.45) d.push_back(best); }
+        if (d.size() >= 2) { std::sort(d.begin(), d.end()); off[k] = d[d.size() / 2] * 1000; mx = std::max(mx, off[k]); mn = std::min(mn, off[k]); } }
+      for (size_t k = 0; k < ins.size(); k++) { if (k) res += ","; JW w; w.n("i", ins[k]); if (std::isnan(off[k])) w.b("ok", false); else w.b("ok", true).n("lateMs", std::lround(off[k] - mn)).n("needMs", std::lround(mx - off[k])); res += w.done(); }
+      reply(JW().b("ok", true).k("result").raw(res + "]").k("inputs").raw(rows).done()); }).detach();
+    return ""; }
   if (c == "hang") { gHangMs = std::max(0, std::min(20000, (int)jnum(o, "ms", 1000))); return r.done(); }   // Test: Takt-Schleife absichtlich anhalten
   if (c == "notbild") {   // Notbetrieb einstellen: mode 0 Standbild, 1 Notbild (Datei mit UYVY in Projektgröße), 2 Schwarz
     if (o.count("mode")) gNotMode = std::max(0, std::min(2, (int)jnum(o, "mode", 0)));

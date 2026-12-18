@@ -326,7 +326,8 @@ static const ABlk* aBlk(int64_t tick);
 /* ---------- Notbetrieb: hängt die Takt-Schleife (Treiber, Grafikkarte), füttert ein eigener Faden die SDI-Ausgänge weiter – Standbild oder Notbild, Ton still ---------- */
 static std::atomic<double> gBeat{0}; static std::atomic<bool> gNot{false}; static std::atomic<uint64_t> gNotN{0}, gNotFr{0}; static std::atomic<int> gNotMode{0};   // 0 Standbild, 1 Notbild, 2 Schwarz
 static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
-static Tex* srcTex(int which, int delay, DOut& dd) { if (which == 1) return &pvw; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
+static Tex* srcTex(int which, int delay, DOut& dd) { if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
+  if (which == 1) return &pvw; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
 
 static void enumDeckLink() {
   IDeckLinkIterator* it = nullptr; if (FAILED(CoCreateInstance(CLSID_CDeckLinkIterator, nullptr, CLSCTX_ALL, IID_IDeckLinkIterator, (void**)&it)) || !it) { logf("DeckLink-Treiber nicht gefunden"); return; }
@@ -817,7 +818,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     return r.k("list").raw(a + "]").done(); }
   if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }
   if (c == "enc") {   // Encoder-Ausgang anlegen → Antwort: Pipe-Name, aus der ffmpeg das Bild liest (UYVY, Projektformat)
-    int sr = std::max(0, std::min(3, (int)jnum(o, "src", 0))); int id = ++gWinId; std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
+    int sr0 = (int)jnum(o, "src", 0), sr = sr0 >= 100 && sr0 < 200 ? sr0 : std::max(0, std::min(3, sr0)); int id = ++gWinId; std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
     post([&] { EncOut* E = new EncOut(); E->id = id; E->src = sr == 1 ? 0 : sr; E->pipe = nm; encOpen(E); E->th = std::thread(encWriter, E); gEnc[id] = E; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; });
     return r.n("win", id).t("pipe", narrow(nm.c_str())).n("w", gW).n("h", gH).n("fps", (double)gFpsN / gFpsD).b("inter", gInter).done(); }
@@ -828,7 +829,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     return r.n("mode", gDlyMode).n("vramMB", (double)(gDlyV >> 20)).n("ramMB", (double)(gDlyR >> 20)).n("gpuUsedMB", (double)(vu >> 20)).n("gpuBudgetMB", (double)(vb >> 20)).n("ramFreeMB", (double)(ms.ullAvailPhys >> 20)).n("maxMs", dlyMaxFrames() * 1000.0 * gFpsD / gFpsN).done(); }
   if (c == "indelay") { int i = (int)jnum(o, "i", -1); double ms = jnum(o, "ms", 0), per = 1000.0 * gFpsD / gFpsN; int fr = std::max(0, std::min(dlyMaxFrames(), (int)std::lround(ms / per)));
     if (i < 0 || i >= (int)gIn.size() || i > 15) return JW().b("ok", false).t("error", "Eingang gibt es nicht").done(); gIn[i]->delay = fr; return r.n("frames", fr).n("ms", fr * per).n("max", dlyMaxFrames() * per).done(); }
-  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr = std::max(0, std::min(3, (int)jnum(o, "src", 0))); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
+  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = sr0 >= 100 && sr0 < 200 ? sr0 : std::max(0, std::min(3, sr0)); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
   if (c == "gfx") {   // Grafik-Ebene an/aus, Deckkraft; Antwort: Name der Grafik-Pipe
     if (o.count("on")) gG.on = jnum(o, "on", 0) != 0; if (o.count("alpha")) gG.alpha = (float)std::max(0.0, std::min(1.0, jnum(o, "alpha", 1)));
     if (o.count("clear")) gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true);

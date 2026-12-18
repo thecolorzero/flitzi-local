@@ -91,6 +91,9 @@ jobs:
           mkdir -p ab && cp -r "app/out/Flitzi Local/resources/app/." ab/
           cd ab && rm -rf node_modules server test native/macadam out
           echo "${GITHUB_SHA}" > BUILD.txt
+          # Lokaler Server (Flitzi Local) gepackt dazu – die exe selbst ist größer als 100 MB (GitHub-Grenze).
+          # Zum Tauschen: _server/Flitzi-Local-Windows.zip entpacken, Flitzi-Local/flitzi-local.exe nach resources/server/ kopieren.
+          mkdir -p _server && cp ../Flitzi-Local-Windows.zip _server/ && printf 'Server tauschen: Flitzi-Local-Windows.zip entpacken und Flitzi-Local/flitzi-local.exe nach "Flitzi Local/resources/server/flitzi-local.exe" kopieren (App vorher schließen).\n' > _server/LIESMICH.txt
           git init -q && git checkout -q -b app-build
           rm -f .gitignore && git -c user.name=ci -c user.email=ci@local add -A -f && git -c user.name=ci -c user.email=ci@local commit -qm "Build ${GITHUB_SHA}"
           T=app-build; if [ "$GITHUB_REF_NAME" != "main" ] && [ "$GITHUB_REF_NAME" != "bausteine" ]; then T="app-build-$GITHUB_REF_NAME"; fi   # andere Branches stören den laufenden Test nicht

@@ -29,7 +29,7 @@
 #include "DeckLinkAPI.h"
 #include "json.h"
 
-#define FZ_VERSION "0.11.0"
+#define FZ_VERSION "0.12.0"
 template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 static std::string narrow(const wchar_t* w) { if (!w) return ""; int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr); std::string s(n > 0 ? n - 1 : 0, '\0'); if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr); return s; }
 static std::string bstr(BSTR b) { std::string s = narrow(b); if (b) SysFreeString(b); return s; }
@@ -150,9 +150,10 @@ static bool initGpu(std::string& err, bool forceWarp) {
     dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&tsBuf); }
   return true;
 }
+static float gUvr[4] = {0, 0, 1, 1};   // Ausschnitt der Quelle für den nächsten draw (Bild-im-Bild füllt sein Fenster)
 static void draw(D3D12_CPU_DESCRIPTOR_HANDLE target, int tw, int th, int srv, ID3D12PipelineState* pso, float x, float y, float w, float h, float alpha, float wipe, float srcW) {
   D3D12_VIEWPORT vp = {0, 0, (float)tw, (float)th, 0, 1}; D3D12_RECT sc = {0, 0, tw, th}; cl->RSSetViewports(1, &vp); cl->RSSetScissorRects(1, &sc); cl->OMSetRenderTargets(1, &target, FALSE, nullptr);
-  cl->SetPipelineState(pso); CB c = {{x, y, w, h}, {0, 0, 1, 1}, alpha, wipe, srcW, gPad}; gPad = 0; cl->SetGraphicsRoot32BitConstants(0, 12, &c, 0); cl->SetGraphicsRootDescriptorTable(1, srvGpu(srv < 0 ? SRV_NULL : srv));
+  cl->SetPipelineState(pso); CB c = {{x, y, w, h}, {gUvr[0], gUvr[1], gUvr[2], gUvr[3]}, alpha, wipe, srcW, gPad}; gPad = 0; gUvr[0] = 0; gUvr[1] = 0; gUvr[2] = 1; gUvr[3] = 1; cl->SetGraphicsRoot32BitConstants(0, 12, &c, 0); cl->SetGraphicsRootDescriptorTable(1, srvGpu(srv < 0 ? SRV_NULL : srv));
   cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); cl->DrawInstanced(4, 1, 0, 0);
 }
 static void fit(int sw, int sh, int dw, int dh, float& x, float& y, float& w, float& h) {
@@ -624,6 +625,18 @@ static void inHist() {   // nach uploadInputs: Eingangsbild in den Ring, verzög
     if (!ringSize(I->ring, d + 1, I->rgb.w, I->rgb.h)) { I->dout.ok = false; continue; }
     ringHarvest(I->ring, fi); ringRecord(I->ring, I->rgb); I->dout.ok = ringFetch(I->ring, d, I->dout); }
 }
+/* Bild-im-Bild: bis zu 4 Fenster mit Live-Eingängen, liegen über Program und unter der Flitzi-Grafik (die Grafik kann sie also rahmen) */
+struct Pip { int src = -1; float x = 0, y = 0, w = 0, h = 0, a = 0, want = 0; };
+static Pip gPip[4]; static std::mutex gPipM;
+static void pipDraw(Tex& dst) {
+  static double last = 0; double now = qnow(), dt = last > 0 ? std::min(0.1, now - last) : 0; last = now;
+  std::lock_guard<std::mutex> l(gPipM);
+  for (Pip& P : gPip) { float st = (float)(dt / 0.25); P.a = P.want > P.a ? std::min(P.want, P.a + st) : std::max(P.want, P.a - st); if (P.a <= 0.001f || P.src < 0 || P.w <= 0 || P.h <= 0) continue;
+    if (P.src == SRC_BARS) { draw(rtv(dst.rtv), dst.w, dst.h, -1, psoBars, P.x, P.y, P.w, P.h, P.a, -1, 0); continue; }
+    Tex* T = nullptr; if (P.src < (int)gIn.size()) { In* I = gIn[P.src]; if (!I->hasImg) continue; T = &I->rgb; if (I->delay > 0) { if (!I->dout.ok) continue; T = &I->dout.t; } } if (!T || T->w <= 0) continue;
+    double ra = (double)P.w * dst.w / (P.h * dst.h), sa = (double)T->w / T->h;   // Quelle füllt das Fenster (Ränder werden abgeschnitten)
+    if (sa > ra) { float u = (float)(ra / sa); gUvr[0] = (1 - u) / 2; gUvr[1] = 0; gUvr[2] = u; gUvr[3] = 1; } else { float v = (float)(sa / ra); gUvr[0] = 0; gUvr[1] = (1 - v) / 2; gUvr[2] = 1; gUvr[3] = v; }
+    draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, P.x, P.y, P.w, P.h, P.a, -1, 0); } }
 static void compose() {
   const float black[4] = {0, 0, 0, 1};
   barrier(pgm.r, pgm.st, D3D12_RESOURCE_STATE_RENDER_TARGET); barrier(pvw.r, pvw.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -631,6 +644,7 @@ static void compose() {
   if (tOn) { double p = tDur > 0 ? (qnow() - tT0) / tDur : 1; if (p >= 1) { tOn = false; gPgm = tTo; }
     else { drawSrc(pgm, tFrom, 1, -1); if (tKind == 2) drawSrc(pgm, tTo, 1, (float)p); else drawSrc(pgm, tTo, (float)(p * p * (3 - 2 * p)), -1); } }
   if (!tOn) drawSrc(pgm, gPgm.load(), 1, -1);
+  pipDraw(pgm);
   if (gG.on && gG.has && gG.tex.w == pgm.w && gG.tex.h == pgm.h) draw(rtv(pgm.rtv), pgm.w, pgm.h, gG.tex.srv, psoGfx, 0, 0, 1, 1, gG.alpha, -1, 0);   // Grafik über Program
   drawSrc(pvw, gPvw.load(), 1, -1);
   barrier(pgm.r, pgm.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(pvw.r, pvw.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -757,6 +771,12 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       for (size_t k = 0; k < ins.size(); k++) { if (k) res += ","; JW w; w.n("i", ins[k]); if (std::isnan(off[k])) w.b("ok", false); else w.b("ok", true).n("lateMs", std::lround(off[k] - mn)).n("needMs", std::lround(mx - off[k])); res += w.done(); }
       reply(JW().b("ok", true).k("result").raw(res + "]").k("inputs").raw(rows).done()); }).detach();
     return ""; }
+  if (c == "pip") {   // Bild-im-Bild: slot 0–3, src (Eingang, -1 = aus), x/y/w/h (0–1 vom Bild); off = ausblenden
+    int k = (int)jnum(o, "slot", 0); if (k < 0 || k > 3) return JW().b("ok", false).t("error", "slot 0–3").done();
+    { std::lock_guard<std::mutex> l(gPipM); Pip& P = gPip[k]; if (jnum(o, "off", 0) || jnum(o, "src", -1) < 0) P.want = 0;
+      else { P.src = (int)jnum(o, "src", -1); P.x = (float)std::max(0.0, std::min(1.0, jnum(o, "x", 0.6))); P.y = (float)std::max(0.0, std::min(1.0, jnum(o, "y", 0.05))); P.w = (float)std::max(0.02, std::min(1.0, jnum(o, "w", 0.35))); P.h = (float)std::max(0.02, std::min(1.0, jnum(o, "h", 0.35))); P.want = 1; if (jnum(o, "cut", 0)) P.a = 1; } }
+    std::string a = "["; { std::lock_guard<std::mutex> l(gPipM); for (int q = 0; q < 4; q++) { if (q) a += ","; a += JW().n("slot", q).n("src", gPip[q].src).b("on", gPip[q].want > 0).n("a", std::lround(gPip[q].a * 100) / 100.0).done(); } }
+    return r.k("list").raw(a + "]").done(); }
   if (c == "hang") { gHangMs = std::max(0, std::min(20000, (int)jnum(o, "ms", 1000))); return r.done(); }   // Test: Takt-Schleife absichtlich anhalten
   if (c == "notbild") {   // Notbetrieb einstellen: mode 0 Standbild, 1 Notbild (Datei mit UYVY in Projektgröße), 2 Schwarz
     if (o.count("mode")) gNotMode = std::max(0, std::min(2, (int)jnum(o, "mode", 0)));

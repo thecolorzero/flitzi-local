@@ -38,6 +38,10 @@ Send '{"id":11,"c":"hang","ms":1500}' | Out-Null; Start-Sleep -Milliseconds 900
 $h1 = Send '{"id":12,"c":"stats"}' | ConvertFrom-Json; if (-not $h1.notbetrieb) { throw "Notbetrieb hat den Hänger nicht erkannt (beat $($h1.beatMs) ms)" }
 Start-Sleep -Milliseconds 1500; $h2 = Send '{"id":13,"c":"stats"}' | ConvertFrom-Json
 if ($h2.notbetrieb -or $h2.notCount -lt 1) { throw "Notbetrieb endet nicht sauber" }
+# Bild-im-Bild: Program schwarz, Balken in der rechten Hälfte → links schwarz, rechts Balken
+Send '{"id":14,"c":"cut","src":-1}' | Out-Null; Send '{"id":15,"c":"pip","slot":0,"src":1000,"x":0.5,"y":0,"w":0.5,"h":1,"cut":1}' | Out-Null; Start-Sleep -Milliseconds 400
+$pp = Send '{"id":16,"c":"probe","pts":[0.25,0.5,0.52,0.3]}' | ConvertFrom-Json; Write-Host "PiP: $($pp.px | ConvertTo-Json -Compress)"
+if ($pp.px[0][0] -gt 10 -or $pp.px[1][0] -lt 150) { throw "Bild-im-Bild falsch: $($pp.px | ConvertTo-Json -Compress)" }
 Send '{"id":5,"c":"quit"}' | Out-Null
 Start-Sleep -Seconds 1; if (-not $p.HasExited) { $p.Kill() }
 $size = (Get-Item $out).Length; Write-Host "Datei: $size Byte"

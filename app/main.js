@@ -153,6 +153,18 @@ function engStart() {
 }
 /* Zustand merken, damit die Maschine nach einem Absturz genau so weiterläuft (Format, Eingänge, Ausgänge mit Sync, Programm/Vorschau) */
 const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null };
+/* ---------- Langzeit-Protokoll (z. B. 8-h-Test): alle 10 s eine Zeile CSV mit Takt, Bildern, Drift, Last, Ton, Notbetrieb ---------- */
+const PROT = { on: false, file: '', t0: 0, f0: 0, n: 0, last: null, sum: null, tm: null };
+function protDir() { const d = path.join(app.getPath('userData'), 'protokolle'); try { fs.mkdirSync(d, { recursive: true }); } catch (e) {} return d; }
+async function protTick() { if (!PROT.on) return; const [S, O, A] = await Promise.all([engRaw({ c: 'stats' }, 2500), engRaw({ c: 'outs' }, 2500), engRaw({ c: 'audio' }, 2500)]); const now = Date.now(), up = (now - PROT.t0) / 1000;
+  const ok = S && S.ok; if (ok && !PROT.f0) { PROT.f0 = S.frames; PROT.t0f = now; }
+  const exp = ok && PROT.t0f ? (now - PROT.t0f) / 1000 * (S.target || 50) : 0, drift = ok && PROT.f0 ? Math.round((S.frames - PROT.f0) - exp) : '';
+  const od = ((O && O.list) || []).map(o => (o.kind === 'sdi' ? 'SDI' + (o.dev + 1) : o.kind === 'enc' ? 'Enc' + o.win : 'Mon' + ((o.mon | 0) + 1)) + ':' + ((o.dropped || 0) + (o.late || 0))).join(' ');
+  const row = [new Date(now).toISOString(), Math.round(up), ok ? 1 : 0, ok ? S.fps.toFixed(2) : '', ok ? S.frames : '', drift, ok ? (S.dropped || 0) + (S.late || 0) : '', ok ? Math.round(S.cpuSys || 0) : '', ok ? (S.cpuMs || 0).toFixed(2) : '', ok ? (S.cpuMsMax || 0).toFixed(2) : '', ok ? (S.gpuMs || 0).toFixed(2) : '', ok ? (S.gpuMsMax || 0).toFixed(2) : '', ok ? S.clock : '', ok ? (S.freerun ? 1 : 0) : '', ok ? (S.notbetrieb ? 1 : 0) : '', ok ? S.bufMB : '', Math.round(process.memoryUsage().rss / 1048576), A && A.ok ? Math.max(A.L, A.R) : '', NOT.hangs, NOT.kills, ENG.restarts || 0, '"' + od + '"'];
+  try { fs.appendFileSync(PROT.file, row.join(';') + '\r\n'); } catch (e) {} PROT.n++;
+  const Z = PROT.sum; if (ok) { Z.maxGpu = Math.max(Z.maxGpu, S.gpuMsMax || 0); Z.maxCpu = Math.max(Z.maxCpu, S.cpuMsMax || 0); Z.drop = (S.dropped || 0) + (S.late || 0) - Z.drop0; Z.drift = drift; Z.fpsMin = Math.min(Z.fpsMin, S.fps); if (S.freerun) Z.free++; } else Z.miss++;
+  PROT.last = { up, drift, fps: ok ? S.fps : 0 }; }
+function protState() { return { on: PROT.on, file: PROT.file, rows: PROT.n, sec: PROT.on ? Math.round((Date.now() - PROT.t0) / 1000) : 0, sum: PROT.sum, last: PROT.last }; }
 /* ---------- Ausfallschutz: Notbild für den Notbetrieb der Maschine + App-Wächter (startet eine hängende Maschine neu) ---------- */
 const NOT = { cfg: { mode: 0, has: false, restartSec: 10 }, since: 0, miss: 0, hangs: 0, kills: 0, last: false };
 try { Object.assign(NOT.cfg, JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'notbild.json'), 'utf8'))); } catch (e) {}
@@ -343,6 +355,14 @@ async function engCall(cmd) {
   if (cmd.c === 'audiodevs') { const exe = await ffGet().catch(() => null); if (!exe) return { ok: false, error: 'ffmpeg fehlt' };
     return new Promise(ok => { require('child_process').execFile(exe, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], { windowsHide: true, timeout: 15000 }, (err, so, se) => {
       const L = []; for (const l of String(se || '').split(/\r?\n/)) { const m = l.match(/"([^"]+)"\s*\(audio\)/); if (m) L.push(m[1]); } ok({ ok: true, list: L }); }); }); }
+  if (cmd.c === 'prot') {   // Langzeit-Protokoll: { start | stop | open }
+    if (cmd.start && !PROT.on) { const S = await engRaw({ c: 'stats' }, 2500); const d = new Date(); const nm = 'flitzi-protokoll-' + d.toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.csv';
+      PROT.file = path.join(protDir(), nm); fs.writeFileSync(PROT.file, '\ufeffZeit;Laufzeit s;Maschine;fps;Bilder;Drift Bilder;Dropped gesamt;CPU Rechner %;Bildzeit ms;Bildzeit max ms;GPU ms;GPU max ms;Takt;Freilauf;Notbetrieb;Puffer MB;App MB;Ton dBFS;Notbetrieb gesamt;Wächter-Neustarts;Neustarts gesamt;Ausgänge verloren\r\n');
+      PROT.on = true; PROT.t0 = Date.now(); PROT.f0 = 0; PROT.t0f = 0; PROT.n = 0; PROT.sum = { maxGpu: 0, maxCpu: 0, drop0: S && S.ok ? (S.dropped || 0) + (S.late || 0) : 0, drop: 0, drift: 0, fpsMin: 999, free: 0, miss: 0 };
+      clearInterval(PROT.tm); PROT.tm = setInterval(() => protTick().catch(() => {}), 10000); protTick().catch(() => {}); log('Langzeit-Protokoll gestartet: ' + PROT.file); }
+    if (cmd.stop && PROT.on) { await protTick().catch(() => {}); PROT.on = false; clearInterval(PROT.tm); log('Langzeit-Protokoll beendet (' + PROT.n + ' Zeilen)'); }
+    if (cmd.open && PROT.file) shell.showItemInFolder(PROT.file);
+    return Object.assign({ ok: true }, protState()); }
   if (cmd.c === 'notbild') {   // Ausfallschutz: { mode: 0 Standbild | 1 Notbild | 2 Schwarz, png: dataURL, restartSec }
     if ('mode' in cmd) NOT.cfg.mode = Math.max(0, Math.min(2, cmd.mode | 0)); if ('restartSec' in cmd) NOT.cfg.restartSec = Math.max(0, Math.min(120, +cmd.restartSec || 0));
     if (cmd.png) { const b = Buffer.from(String(cmd.png).replace(/^data:image\/\w+;base64,/, ''), 'base64'); if (b.length > 30e6) return { ok: false, error: 'Bild zu groß' }; fs.writeFileSync(path.join(app.getPath('userData'), 'notbild.png'), b); NOT.cfg.has = true; }

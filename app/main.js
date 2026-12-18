@@ -218,26 +218,40 @@ function ffGet() { if (ffExe()) return Promise.resolve(ffExe()); if (FF.busy) re
 const strMask = u => String(u || '').replace(/(\/\/[^/]+\/[^?]*\/)[^/?]+$/, '$1••••').replace(/(streamid|passphrase|key)=[^&]+/gi, '$1=••••');
 function strArgs(S, e, enc) {
   const C = S.cfg, fps = e.fps || 50, g = String(Math.round(fps * 2)), vb = Math.max(500, Math.min(80000, +C.vb || (C.kind === 'file' ? 40000 : 6000))), ab = String(Math.max(64, Math.min(320, +C.ab || 160))) + 'k';
-  const a = ['-hide_banner', '-loglevel', 'warning', '-nostats', '-progress', 'pipe:1', '-f', 'rawvideo', '-pix_fmt', 'uyvy422', '-video_size', `${e.w}x${e.h}`, '-framerate', String(fps), '-thread_queue_size', '64', '-i', e.pipe,
+  const a = ['-hide_banner', '-loglevel', 'warning', '-nostats', '-progress', 'pipe:1', '-f', 'rawvideo', '-pix_fmt', 'uyvy422', '-video_size', `${e.w}x${e.h}`, '-framerate', String(fps), '-thread_queue_size', '64', '-use_wallclock_as_timestamps', '1', '-i', e.pipe,
     ];
-  /* Ton: Regie (Musik/Videos, kommt als f32le über eine lokale TCP-Verbindung) und/oder Audio-Eingang des Rechners (DirectShow) */
-  const ins = []; if (C.regie && S.aport) { a.push('-f', 'f32le', '-ar', '48000', '-ac', '2', '-thread_queue_size', '512', '-i', `tcp://127.0.0.1:${S.aport}`); ins.push(ins.length + 1); }
-  if (C.audio) { a.push('-f', 'dshow', '-audio_buffer_size', '40', '-thread_queue_size', '512', '-i', 'audio=' + C.audio); ins.push(ins.length + 1); }
-  if (!ins.length) { a.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'); ins.push(1); }
-  const ad = Math.max(0, Math.min(2000, +C.adelay || 0)), pre = (ad ? `adelay=${ad}|${ad},` : '') + 'aresample=async=1000';
-  if (ins.length > 1) a.push('-filter_complex', `${ins.map((n, i) => `[${n}:a]aresample=async=1000,aformat=channel_layouts=stereo[a${i}]`).join(';')};${ins.map((n, i) => `[a${i}]`).join('')}amix=inputs=${ins.length}:duration=longest:dropout_transition=0:normalize=0${ad ? `,adelay=${ad}|${ad}` : ''}[aout]`, '-map', '0:v', '-map', '[aout]');
-  else { a.push('-map', '0:v', '-map', ins[0] + ':a'); if (C.regie || C.audio) a.push('-af', pre); } a.push('-ac', '2');
+  /* Ton kommt immer vom Ton-Bus (Regie + Audio-Eingang, gemischt und verzögert in der App) über eine lokale TCP-Verbindung */
+  a.push('-f', 'f32le', '-ar', '48000', '-ac', '2', '-thread_queue_size', '1024', '-use_wallclock_as_timestamps', '1', '-i', `tcp://127.0.0.1:${AB.port}`, '-map', '0:v', '-map', '1:a', '-af', 'aresample=async=1000', '-ac', '2', '-fps_mode', 'cfr', '-r', String(fps));
   if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', '-preset', C.kind === 'file' ? 'p5' : 'p4', '-tune', C.kind === 'file' ? 'hq' : 'll', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-bf', '2', '-profile:v', 'high', '-pix_fmt', 'yuv420p');
   else a.push('-c:v', 'h264_mf', '-rate_control', 'cbr', '-b:v', vb + 'k', '-g', g, '-pix_fmt', 'nv12');
   a.push('-c:a', 'aac', '-b:a', ab, '-ar', '48000');
   if (C.kind === 'file') a.push('-f', 'matroska', S.file); else if (C.kind === 'srt') a.push('-f', 'mpegts', C.url); else a.push('-flvflags', 'no_duration_filesize', '-f', 'flv', String(C.url || '').replace(/\/+$/, '') + (C.key ? '/' + C.key : ''));
   return a; }
-function strAudioSrv(S) { if (S.asrv) return Promise.resolve(); return new Promise(ok => { const net = require('net'); const srv = net.createServer(sock => { try { S.asock && S.asock.destroy(); } catch (e) {} S.asock = sock; sock.on('error', () => {}); sock.on('close', () => { if (S.asock === sock) S.asock = null; }); });
-  srv.listen(0, '127.0.0.1', () => { S.asrv = srv; S.aport = srv.address().port; ok(); }); srv.on('error', () => ok()); }); }
-ipcMain.on('fz-pcm', (e, f32) => { try { const b = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength); for (const S of STR.values()) if (S.cfg.regie && S.asock && !S.asock.destroyed && S.asock.writableLength < 2e6) { S.asock.write(b); S.alast = Date.now(); } } catch (err) {} });
-setInterval(() => { for (const S of STR.values()) if (S.cfg.regie && S.asock && !S.asock.destroyed && Date.now() - (S.alast || 0) > 120) { S.asock.write(Buffer.alloc(48000 * 0.02 * 2 * 4)); } }, 20);   // Regie still: Stille nachschieben, sonst hängt ffmpeg
+/* ---------- Ton-Bus: Regie-Ton (aus dem Browser) + Audio-Eingang (DirectShow über ffmpeg) → mischen → Delay (bis 20 s, live einstellbar) → alle Encoder ----------
+   Takt: Uhr des Rechners (48 kHz). Hängt eine Quelle hinterher oder läuft voraus, wird nachgefüllt bzw. gekürzt (höchstens 250 ms Vorrat). */
+const AB = { cfg: { dev: '', regie: true, delay: 0, gain: 1 }, port: 0, srv: null, clients: new Set(), q: { regie: [], dev: [] }, qn: { regie: 0, dev: 0 }, dl: new Float32Array(48000 * 2 * 21), wp: 0, t0: 0, made: 0, level: 0, lvlR: 0, lvlD: 0, devProc: null, devErr: '', listenT: 0 };
+try { Object.assign(AB.cfg, JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'tonbus.json'), 'utf8'))); } catch (e) {}
+function abSave() { try { fs.writeFileSync(path.join(app.getPath('userData'), 'tonbus.json'), JSON.stringify(AB.cfg)); } catch (e) {} }
+function abStart() { if (AB.srv) return Promise.resolve(); return new Promise(ok => { const net = require('net'); const srv = net.createServer(sock => { sock.setNoDelay(true); AB.clients.add(sock); sock.on('error', () => {}); sock.on('close', () => AB.clients.delete(sock)); });
+  srv.listen(0, '127.0.0.1', () => { AB.srv = srv; AB.port = srv.address().port; AB.t0 = process.hrtime.bigint(); AB.made = 0; ok(); }); srv.on('error', () => ok()); }); }
+function abPush(k, f32) { AB.q[k].push(f32); AB.qn[k] += f32.length; while (AB.qn[k] > 48000 * 2 * 0.25) { const x = AB.q[k].shift(); AB.qn[k] -= x.length; } }   // Vorrat begrenzen (Uhrenabweichung)
+function abPull(k, n, out) { let i = 0; const Q = AB.q[k]; while (i < n && Q.length) { const x = Q[0]; const m = Math.min(n - i, x.length); for (let j = 0; j < m; j++) out[i + j] += x[j] * AB.cfg.gain; if (m === x.length) Q.shift(); else Q[0] = x.subarray(m); AB.qn[k] -= m; i += m; } return i; }
+ipcMain.on('fz-pcm', (e, f32) => { if (AB.cfg.regie && (AB.clients.size || Date.now() < AB.listenT)) abPush('regie', f32 instanceof Float32Array ? f32 : new Float32Array(f32)); });
+function abDev() { const want = !!AB.cfg.dev && (AB.clients.size > 0 || Date.now() < AB.listenT); const exe = ffExe();
+  if (!want || !exe) { if (AB.devProc) { try { AB.devProc.kill(); } catch (e) {} AB.devProc = null; } return; }
+  if (AB.devProc && AB.devProc._dev === AB.cfg.dev) return; if (AB.devProc) { try { AB.devProc.kill(); } catch (e) {} }
+  const p = spawn(exe, ['-hide_banner', '-loglevel', 'error', '-f', 'dshow', '-audio_buffer_size', '20', '-i', 'audio=' + AB.cfg.dev, '-f', 'f32le', '-ar', '48000', '-ac', '2', 'pipe:1'], { windowsHide: true }); p._dev = AB.cfg.dev; AB.devProc = p; AB.devErr = ''; AB.q.dev = []; AB.qn.dev = 0;
+  let rest = Buffer.alloc(0); p.stdout.on('data', d => { const b = rest.length ? Buffer.concat([rest, d]) : d; const n = Math.floor(b.length / 8) * 8; if (n) { const c = Buffer.from(b.subarray(0, n)); abPush('dev', new Float32Array(c.buffer, c.byteOffset, n / 4)); } rest = b.subarray(n); });
+  p.stderr.on('data', d => { AB.devErr = String(d).trim().split(/\r?\n/).pop().slice(0, 160); }); p.on('exit', () => { if (AB.devProc === p) { AB.devProc = null; } }); log('Ton-Bus: Audio-Eingang', AB.cfg.dev); }
+setInterval(abDev, 1000);
+setInterval(() => { if (!AB.srv) return; const due = Number((process.hrtime.bigint() - AB.t0) / 1000n) * 48 / 1000 | 0; let n = due - AB.made; if (n <= 0) return; if (n > 4800) { AB.made = due - 480; n = 480; }   // 48 Proben je ms
+  const fr = new Float32Array(n * 2); let pr = 0, pd = 0; if (AB.cfg.regie) pr = abPull('regie', n * 2, fr); if (AB.cfg.dev) pd = abPull('dev', n * 2, fr);
+  const D = AB.dl, L = D.length, dS = Math.max(0, Math.min(20000, +AB.cfg.delay || 0)) * 96 | 0, out = new Float32Array(n * 2); let pk = 0;
+  for (let i = 0; i < n * 2; i++) { D[AB.wp] = fr[i]; let rp = AB.wp - (dS & ~1); if (rp < 0) rp += L; const v = D[rp]; out[i] = v; const a = v < 0 ? -v : v; if (a > pk) pk = a; AB.wp = (AB.wp + 1) % L; }
+  AB.made += n; AB.level = Math.max(pk, AB.level * 0.9); AB.lvlR = pr ? Math.max(AB.lvlR * 0.9, 0.01) : AB.lvlR * 0.9; AB.lvlD = pd ? Math.max(AB.lvlD * 0.9, 0.01) : AB.lvlD * 0.9;
+  if (AB.clients.size) { const b = Buffer.from(out.buffer); for (const c of AB.clients) if (!c.destroyed && c.writableLength < 4e6) c.write(b); } }, 5);
 async function strRun(S) {
-  if (S.cfg.regie) await strAudioSrv(S);
+  await abStart();
   if (S.stop) return; const exe = await ffGet().catch(e => { S.state = 'error'; S.err = 'ffmpeg ließ sich nicht laden: ' + e.message; return null; }); if (!exe || S.stop) return;
   if (!S.encId) { const e = await engRaw({ c: 'enc', src: S.cfg.src | 0 }); if (!e || !e.ok) { S.state = 'error'; S.err = (e && e.error) || 'Encoder-Ausgang ging nicht'; return; } S.e = e; S.encId = e.win; }
   const args = strArgs(S, S.e, S.enc); S.state = 'start'; S.t0 = Date.now(); S.err = ''; S.prog = {}; log('Stream/Aufnahme', S.id, S.cfg.kind, S.enc, S.cfg.kind === 'file' ? S.file : strMask(S.cfg.url));
@@ -249,7 +263,39 @@ async function strRun(S) {
     S.state = 'retry'; S.restarts = (S.restarts || 0) + 1; setTimeout(() => strRun(S), S.cfg.kind === 'file' ? 1000 : 2000); });
   p.on('error', e => { S.err = e.message; }); }
 function strStop(S) { S.stop = true; S.state = 'stop'; const p = S.proc; if (p) { try { p.stdin.write('q'); } catch (e) {} setTimeout(() => { try { if (p.exitCode === null) p.kill(); } catch (e) {} }, 4000); }
-  if (S.encId && ENG.sock) setTimeout(() => engRaw({ c: 'encclose', id: S.encId }).catch(() => {}), 1500); setTimeout(() => { try { S.asock && S.asock.destroy(); S.asrv && S.asrv.close(); } catch (e) {} }, 5000); STR.delete(S.id); }
+  if (S.encId && ENG.sock) setTimeout(() => engRaw({ c: 'encclose', id: S.encId }).catch(() => {}), 1500); STR.delete(S.id); }
+/* Auto-Sync: Testsignal (Blitz + Piep, z. B. Flitzi-Vogel am Handy) vor Kamera und Mikro. Gemessen wird am Ende der Kette –
+   genau so, wie Stream und Aufnahme es bekommen: Bild aus der Maschine, Ton vom Ton-Bus (mit dem eingestellten Ton-Delay). */
+let SYNC_BUSY = false;
+async function syncMeasure(sec, src) {
+  if (SYNC_BUSY) return { ok: false, error: 'Messung läuft schon' }; if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht' };
+  SYNC_BUSY = true; let encId = 0;
+  try { const exe = await ffGet(); await abStart(); AB.listenT = Date.now() + (sec + 4) * 1000; abDev();
+    const e = await engRaw({ c: 'enc', src }); if (!e || !e.ok) return { ok: false, error: (e && e.error) || 'Encoder-Ausgang ging nicht' }; encId = e.win;
+    const tmp = app.getPath('temp'), vf = path.join(tmp, 'fz-sync-v.txt'), af = path.join(tmp, 'fz-sync-a.txt'); for (const f of [vf, af]) try { fs.rmSync(f); } catch (x) {}
+    const esc = f => f.replace(/\\/g, '/').replace(/:/g, '\\:');
+    const args = ['-hide_banner', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'uyvy422', '-video_size', `${e.w}x${e.h}`, '-framerate', String(e.fps || 50), '-use_wallclock_as_timestamps', '1', '-i', e.pipe,
+      '-f', 'f32le', '-ar', '48000', '-ac', '2', '-use_wallclock_as_timestamps', '1', '-i', `tcp://127.0.0.1:${AB.port}`,
+      '-filter_complex', `[0:v]scale=64:36,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file='${esc(vf)}'[v];[1:a]asetnsamples=n=96:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.Peak_level:file='${esc(af)}'[a]`,
+      '-map', '[v]', '-map', '[a]', '-t', String(sec), '-f', 'null', '-'];
+    const err = await new Promise(ok => { const p = spawn(exe, args, { windowsHide: true }); let t = ''; p.stderr.on('data', d => t += d); const k = setTimeout(() => { try { p.kill(); } catch (x) {} }, (sec + 15) * 1000); p.on('exit', () => { clearTimeout(k); ok(t); }); });
+    const parse = (f, key) => { const out = []; let tm = null; try { for (const l of fs.readFileSync(f, 'utf8').split(/\r?\n/)) { const m = l.match(/pts_time:([\d.]+)/); if (m) tm = +m[1]; const v = l.match(new RegExp(key.replace(/\./g, '\\.') + '=(.+)$')); if (v && tm != null) out.push([tm, parseFloat(v[1])]); } } catch (x) {} return out; };
+    const V = parse(vf, 'lavfi.signalstats.YAVG'), A = parse(af, 'lavfi.astats.Overall.Peak_level').map(([t, v]) => [t, isFinite(v) ? v : -120]);
+    if (V.length < 20 || A.length < 50) return { ok: false, error: 'Zu wenig Daten (' + (err.trim().split(/\r?\n/).pop() || 'kein Bild oder Ton') + ')' };
+    const ed = (L, thr, gap) => { const o = []; let last = -9, hi = false; for (const [t, v] of L) { if (!hi && v > thr && t - last > gap) { o.push(t); last = t; } hi = v > thr; } return o; };
+    const vmin = Math.min(...V.map(x => x[1])), vmax = Math.max(...V.map(x => x[1])), amax = Math.max(...A.map(x => x[1]));
+    if (vmax - vmin < 40) return { ok: false, error: 'Kein Blitz im Bild erkannt – Testseite (Vogel) groß vor die Kamera halten' };
+    if (amax < -45) return { ok: false, error: 'Kein Piep im Ton erkannt – Mikro bzw. Audio-Eingang prüfen, Handy lauter stellen' };
+    const F = ed(V, (vmin + vmax) / 2, 0.5), B = ed(A, Math.max(-35, amax - 18), 0.5), D = [];
+    for (const f of F) { let best = null; for (const b of B) { const d = b - f; if (Math.abs(d) < 0.45 && (best == null || Math.abs(d) < Math.abs(best))) best = d; } if (best != null) D.push(best * 1000); }
+    if (D.length < 2) return { ok: false, error: `Blitz und Piep passen nicht zusammen (${F.length} Blitze, ${B.length} Pieps erkannt)` };
+    D.sort((a, b) => a - b); const med = D[D.length >> 1], spread = D[D.length - 1] - D[0], per = 1000 / (e.fps || 50);
+    const late = Math.round(med), want = Math.max(0, Math.round((AB.cfg.delay || 0) - late));
+    log('Auto-Sync:', D.length, 'Paare, Ton', late > 0 ? late + ' ms zu spät' : -late + ' ms zu früh', 'Streuung', Math.round(spread), 'ms');
+    return { ok: true, lateMs: late, pairs: D.length, spreadMs: Math.round(spread), curDelay: AB.cfg.delay || 0, suggestDelay: want, videoNeedMs: late > (AB.cfg.delay || 0) ? Math.round(late - (AB.cfg.delay || 0)) : 0, frameMs: per };
+  } catch (x) { return { ok: false, error: String(x.message || x) } }
+  finally { SYNC_BUSY = false; if (encId && ENG.sock) engRaw({ c: 'encclose', id: encId }).catch(() => {}); }
+}
 async function engCall(cmd) {
   if (cmd.c === 'strstart') { if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; const C = cmd.cfg || {}; if (!['rtmp', 'srt', 'file'].includes(C.kind)) return { ok: false, error: 'Ziel fehlt' };
     if (C.kind !== 'file' && !/^(rtmps?|srt):\/\//i.test(String(C.url || ''))) return { ok: false, error: 'Adresse muss mit rtmp://, rtmps:// oder srt:// beginnen' };
@@ -257,10 +303,15 @@ async function engCall(cmd) {
     if (C.kind === 'file') { const dir = path.join(app.getPath('videos'), 'Flitzi'); fs.mkdirSync(dir, { recursive: true }); const d = new Date(), z = n => String(n).padStart(2, '0'); S.file = path.join(dir, `Aufnahme ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}-${z(d.getMinutes())}-${z(d.getSeconds())}.mkv`); }
     STR.set(S.id, S); strRun(S); return { ok: true, id: S.id, file: S.file || null }; }
   if (cmd.c === 'strstop') { const S = STR.get(cmd.id); if (S) strStop(S); return { ok: true }; }
-  if (cmd.c === 'strlist') return { ok: true, regie: [...STR.values()].some(S => S.cfg.regie), ff: !!ffExe(), loading: !!FF.busy, list: [...STR.values()].map(S => ({ id: S.id, kind: S.cfg.kind, name: S.cfg.name, url: S.cfg.kind === 'file' ? S.file : strMask(S.cfg.url), state: S.state, err: S.err || '', enc: S.enc, t0: S.t0 || 0, restarts: S.restarts || 0, fps: +(S.prog && S.prog.fps) || 0, kbps: parseFloat((S.prog && S.prog.bitrate) || 0) || 0, size: +(S.prog && S.prog.total_size) || 0, speed: (S.prog && S.prog.speed) || '' })) };
+  if (cmd.c === 'strlist') return { ok: true, regie: AB.cfg.regie && (STR.size > 0 || Date.now() < AB.listenT), ff: !!ffExe(), loading: !!FF.busy, list: [...STR.values()].map(S => ({ id: S.id, kind: S.cfg.kind, name: S.cfg.name, url: S.cfg.kind === 'file' ? S.file : strMask(S.cfg.url), state: S.state, err: S.err || '', enc: S.enc, t0: S.t0 || 0, restarts: S.restarts || 0, fps: +(S.prog && S.prog.fps) || 0, kbps: parseFloat((S.prog && S.prog.bitrate) || 0) || 0, size: +(S.prog && S.prog.total_size) || 0, speed: (S.prog && S.prog.speed) || '' })) };
   if (cmd.c === 'audiodevs') { const exe = await ffGet().catch(() => null); if (!exe) return { ok: false, error: 'ffmpeg fehlt' };
     return new Promise(ok => { require('child_process').execFile(exe, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], { windowsHide: true, timeout: 15000 }, (err, so, se) => {
       const L = []; for (const l of String(se || '').split(/\r?\n/)) { const m = l.match(/"([^"]+)"\s*\(audio\)/); if (m) L.push(m[1]); } ok({ ok: true, list: L }); }); }); }
+  if (cmd.c === 'abus') {   // Ton-Bus lesen/setzen: { dev, regie, delay(ms), gain, listen }
+    if (cmd.set) { const x = cmd.set; if ('dev' in x) AB.cfg.dev = String(x.dev || '').replace(/["\r\n]/g, '').slice(0, 200); if ('regie' in x) AB.cfg.regie = !!x.regie; if ('delay' in x) AB.cfg.delay = Math.max(0, Math.min(20000, Math.round(+x.delay || 0))); if ('gain' in x) AB.cfg.gain = Math.max(0, Math.min(4, +x.gain || 0)); abSave(); }
+    if (cmd.listen) { AB.listenT = Date.now() + 6000; await abStart(); abDev(); if (cmd.listen && AB.cfg.dev && !ffExe()) ffGet().catch(() => {}); }
+    return { ok: true, cfg: AB.cfg, level: AB.level, regie: AB.lvlR > 0.005, dev: AB.lvlD > 0.005, devErr: AB.devErr, encoders: AB.clients.size, ff: !!ffExe() }; }
+  if (cmd.c === 'syncmeasure') return syncMeasure(+cmd.sec || 6, cmd.src | 0);
   if (cmd.c === 'strshow') { if (cmd.file) shell.showItemInFolder(String(cmd.file)); return { ok: true }; }
 
   if (cmd.c === 'gfxwin') {   // { on, url } – url muss auf den lokalen Flitzi-Server zeigen

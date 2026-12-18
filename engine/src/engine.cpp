@@ -28,7 +28,7 @@
 #include "DeckLinkAPI.h"
 #include "json.h"
 
-#define FZ_VERSION "0.9.0"
+#define FZ_VERSION "0.10.0"
 template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 static std::string narrow(const wchar_t* w) { if (!w) return ""; int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr); std::string s(n > 0 ? n - 1 : 0, '\0'); if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr); return s; }
 static std::string bstr(BSTR b) { std::string s = narrow(b); if (b) SysFreeString(b); return s; }
@@ -243,7 +243,10 @@ struct In {
   // nur Render-Faden
   Tex yuv, rgb; bool hasImg = false; std::vector<uint8_t> fallback; ID3D12Resource* fbBuf = nullptr; uint8_t* fbMap = nullptr; size_t fbSize = 0;
   IDeckLinkVideoInputFrame* inFlight[FRAMES] = {};
-  Ring ring; DOut dout; std::atomic<int> delay{0};   // Delay je Eingang: Ring im Takt der Maschine, bis 3 s
+  Ring ring; DOut dout; std::atomic<int> delay{0};
+  // Ton: 48 kHz, 32 bit, 16 Kanäle von der Karte; genutzt wird ein Stereo-Paar (automatisch das erste mit Signal oder fest gewählt)
+  std::mutex am; std::vector<float> aq; size_t ard = 0; int ach = 0; std::atomic<int> apair{-1}; int adet = 0; std::atomic<float> again{1}; std::atomic<bool> amute{false}, afv{true}; std::atomic<int> adelay{0};
+  std::vector<float> adl; size_t adw = 0; float pkL = 0, pkR = 0; float pairPk[8] = {};   // Delay je Eingang: Ring im Takt der Maschine, bis 3 s
 };
 HRESULT Alloc::AllocateBuffer(unsigned int size, void** out) {
   std::lock_guard<std::mutex> l(in_->m); in_->allocs++;
@@ -269,7 +272,15 @@ HRESULT Cb::VideoInputFormatChanged(BMDVideoInputFormatChangedEvents ev, IDeckLi
     std::lock_guard<std::mutex> l(in_->m); in_->cur = m; in_->fps = d > 0 ? (double)sc / d : 0; in_->mode = bstr(n); logf("Eingang %d: Format %s", in_->idx, in_->mode.c_str()); }
   in_->in->FlushStreams(); in_->in->StartStreams(); return S_OK;
 }
-HRESULT Cb::VideoInputFrameArrived(IDeckLinkVideoInputFrame* v, IDeckLinkAudioInputPacket*) {
+HRESULT Cb::VideoInputFrameArrived(IDeckLinkVideoInputFrame* v, IDeckLinkAudioInputPacket* a) {
+  if (a && in_->ach >= 2) { void* p = nullptr; a->GetBytes(&p); long n = a->GetSampleFrameCount(); const int32_t* s = (const int32_t*)p; const int C = in_->ach, np = C / 2;
+    if (p && n > 0) { float pk[8] = {}; for (long k = 0; k < n; k++) for (int q = 0; q < np && q < 8; q++) { float L = std::fabs(s[k * C + 2 * q] / 2147483648.0f); if (L > pk[q]) pk[q] = L; }
+      for (int q = 0; q < np && q < 8; q++) in_->pairPk[q] = std::max(pk[q], in_->pairPk[q] * 0.95f);
+      int pr = in_->apair; if (pr < 0) { if (pk[in_->adet] < 0.001f) for (int q = 0; q < np && q < 8; q++) if (pk[q] > 0.003f) { in_->adet = q; break; } pr = in_->adet; } pr = std::min(pr, np - 1);
+      std::lock_guard<std::mutex> l(in_->am); auto& Q = in_->aq; if (in_->ard > 48000) { Q.erase(Q.begin(), Q.begin() + in_->ard); in_->ard = 0; }
+      for (long k = 0; k < n; k++) { Q.push_back(s[k * C + 2 * pr] / 2147483648.0f); Q.push_back(s[k * C + 2 * pr + 1] / 2147483648.0f); }
+      if (Q.size() - in_->ard > 48000 * 2) in_->ard = Q.size() - 48000 * 2;   // mehr als 1 s Vorrat: Älteres verwerfen
+    } }
   if (!v) return S_OK; in_->frames++; bool sig = !(v->GetFlags() & bmdFrameHasNoInputSource); in_->signal = sig; if (!sig) return S_OK;
   v->AddRef(); IDeckLinkVideoInputFrame* old = nullptr;
   { std::lock_guard<std::mutex> l(in_->m); old = in_->latest; in_->latest = v; in_->w = (int)v->GetWidth(); in_->h = (int)v->GetHeight(); in_->row = v->GetRowBytes(); }
@@ -298,6 +309,11 @@ static const int SRV_GFX = 5;
 struct Gfx { std::mutex m; std::vector<uint8_t> cpu; int w = 0, h = 0, dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0; bool dirty = false, has = false; std::atomic<bool> on{false}; std::atomic<uint64_t> frames{0}; Tex tex; ID3D12Resource* up[FRAMES] = {}; UINT pitch = 0; float alpha = 1; } gG;
 static std::wstring gGfxPipe, gPipeName;
 static Tex gFill, gKey; static bool gFKUsed = false;   // nur gerechnet, wenn ein Ausgang Fill oder Key zeigt
+/* ---------- Ton-Mischer der Maschine: je Takt ein Block (bei 50p 960 Proben), Ton folgt Bild (AFV), Delay je Eingang, Testton bei Farbbalken ---------- */
+struct ABlk { int64_t tick = -1; std::vector<float> s; };
+static const int AH_N = 256; static ABlk gAH[AH_N]; static int64_t gTick = 0; static double gAacc = 0; static std::atomic<float> gAMaster{1}; static std::atomic<bool> gTone{true};
+static float gMpkL = 0, gMpkR = 0; static double gTonePh = 0; static std::mutex gAudM; static std::deque<std::vector<float>> gAudQ; static std::condition_variable gAudCv; static std::atomic<bool> gAudConn{false};
+static const ABlk* aBlk(int64_t tick);
 static Tex* srcTex(int which, int delay, DOut& dd) { if (which == 1) return &pvw; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
 
 static void enumDeckLink() {
@@ -310,6 +326,7 @@ static std::string openInput(int i) {
   I->al = new Alloc(I); I->in->SetVideoInputFrameMemoryAllocator(I->al); I->cb = new Cb(I); I->in->SetCallback(I->cb);
   BMDDisplayMode modes[] = {bmdModeHD1080i50, bmdModeHD1080p50, bmdModeHD1080p25, bmdModeHD720p50, bmdModeHD1080p5994, bmdModeHD1080i5994, bmdMode4K2160p50, bmdMode4K2160p25};
   HRESULT hr = E_FAIL; for (BMDDisplayMode m : modes) { hr = I->in->EnableVideoInput(m, bmdFormat8BitYUV, bmdVideoInputEnableFormatDetection); if (hr == S_OK) { I->cur = m; break; } }
+  if (hr == S_OK) { I->ach = 0; for (int c : {16, 8, 2}) if (I->in->EnableAudioInput(bmdAudioSampleRate48kHz, bmdAudioSampleType32bitInteger, c) == S_OK) { I->ach = c; break; } { std::lock_guard<std::mutex> l(I->am); I->aq.clear(); I->ard = 0; } }
   if (hr != S_OK || I->in->StartStreams() != S_OK) { I->in->DisableVideoInput(); I->in->SetCallback(nullptr); rel(I->in); I->cb->Release(); I->cb = nullptr; I->al->Release(); I->al = nullptr; I->status = "belegt"; return I->err = "Eingang lässt sich nicht öffnen (belegt von vMix/OBS oder als Ausgang eingestellt?)"; }
   I->open = true; I->status = "offen"; I->err = ""; logf("Eingang %d offen", i); return "";
 }
@@ -339,7 +356,7 @@ class OutCb : public IDeckLinkVideoOutputCallback {
  private: DlOut* o_; std::atomic<ULONG> ref_{1};
 };
 struct DlOut {
-  DOut dly; int id = 0, dev = 0, delay = 0, src = 0; bool master = false, dead = false; IDeckLinkOutput* out = nullptr; IDeckLinkStatus* st = nullptr; OutCb* cb = nullptr; std::string name, mode;
+  DOut dly; bool aOn = false; int64_t rbTick[FRAMES] = {}; std::vector<int32_t> abuf; int id = 0, dev = 0, delay = 0, src = 0; bool master = false, dead = false; IDeckLinkOutput* out = nullptr; IDeckLinkStatus* st = nullptr; OutCb* cb = nullptr; std::string name, mode;
   std::mutex m; std::vector<IDeckLinkMutableVideoFrame*> free; HANDLE tick = nullptr; BMDTimeValue dur = 1000, next = 0; BMDTimeScale scale = 50000;
   std::atomic<uint64_t> late{0}, dropped{0}, done{0}; Tex uyvy; ID3D12Resource* rb[FRAMES] = {}; UINT pitch = 0; bool rbFull[FRAMES] = {}; int w = 0, h = 0;
 };
@@ -367,7 +384,10 @@ static std::string dlOpen(DlOut* O) {
   for (int k = 0; k < 6; k++) { IDeckLinkMutableVideoFrame* f = nullptr; if (O->out->CreateVideoFrame(gW, gH, gW * 2, bmdFormat8BitYUV, bmdFrameFlagDefault, &f) == S_OK) { void* p = nullptr; f->GetBytes(&p); for (int i = 0; i < gW * gH; i++) { ((uint8_t*)p)[i * 2] = 128; ((uint8_t*)p)[i * 2 + 1] = 16; } O->free.push_back(f); } }
   O->tick = CreateSemaphoreW(nullptr, 0, 64, nullptr); O->cb = new OutCb(O); O->out->SetScheduledFrameCompletionCallback(O->cb);
   // 3 Bilder Vorlauf (Puffer), dann Wiedergabe starten
-  for (int k = 0; k < 3 && !O->free.empty(); k++) { auto* f = O->free.back(); O->free.pop_back(); O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale); O->next += O->dur; }
+  O->aOn = O->out->EnableAudioOutput(bmdAudioSampleRate48kHz, bmdAudioSampleType32bitInteger, 2, bmdAudioOutputStreamTimestamped) == S_OK;   // Ton eingebettet (Kanal 1/2)
+  for (int k = 0; k < 3 && !O->free.empty(); k++) { auto* f = O->free.back(); O->free.pop_back(); O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
+    if (O->aOn) { unsigned n = (unsigned)std::lround(48000.0 * O->dur / O->scale); O->abuf.assign((size_t)n * 2, 0); unsigned wr = 0; O->out->ScheduleAudioSamples(O->abuf.data(), n, O->next, O->scale, &wr); }
+    O->next += O->dur; }
   if (O->out->StartScheduledPlayback(0, O->scale, 1.0) != S_OK) { O->out->DisableVideoOutput(); rel(O->out); rel(O->st); return "Ausgabe startet nicht"; }
   mkTex(O->uyvy, gW / 2, gH, 200 + O->id % 40, 200 + O->id % 40, D3D12_RESOURCE_STATE_RENDER_TARGET); O->pitch = ((UINT)gW * 2 + 255) & ~255u;
   for (int k = 0; k < FRAMES; k++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)O->pitch * gH; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -375,7 +395,7 @@ static std::string dlOpen(DlOut* O) {
   BSTR n = nullptr; gIn[O->dev]->dl->GetDisplayName(&n); O->name = bstr(n); O->mode = std::to_string(gH) + (gInter ? "i" : "p") + std::to_string((int)round((double)gFpsN / gFpsD * (gInter ? 2 : 1)));
   logf("SDI-Ausgang %d auf %s (%s)%s", O->id, O->name.c_str(), O->mode.c_str(), O->master ? " – gibt den Takt vor" : ""); return "";
 }
-static void dlClose(DlOut* O) { doutFree(O->dly);
+static void dlClose(DlOut* O) { doutFree(O->dly); if (O->out && O->aOn) { O->out->DisableAudioOutput(); O->aOn = false; }
   if (O->out) { BMDTimeValue t = 0; O->out->StopScheduledPlayback(0, &t, O->scale); O->out->SetScheduledFrameCompletionCallback(nullptr); O->out->DisableVideoOutput(); }
   flushGpu(); { std::lock_guard<std::mutex> l(O->m); for (auto* f : O->free) f->Release(); O->free.clear(); }
   for (auto& b : O->rb) rel(b); rel(O->uyvy.r); rel(O->st); rel(O->out); if (O->cb) { O->cb->Release(); O->cb = nullptr; } if (O->tick) CloseHandle(O->tick); O->tick = nullptr;
@@ -389,7 +409,7 @@ static void dlRecord() {
     barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION src = {}; src.pResource = O->uyvy.r; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = O->rb[fi]; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)O->w / 2, (UINT)O->h, 1, O->pitch};
-    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); O->rbFull[fi] = true; }
+    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); O->rbFull[fi] = true; O->rbTick[fi] = gTick - 1; }
 }
 static void dlSend() {   // läuft, nachdem der Puffer dieses Platzes fertig ist (Fence gewartet)
   for (auto& kv : gDl) { DlOut* O = kv.second; if (O->dead || !O->out || !O->rbFull[fi]) continue; O->rbFull[fi] = false;
@@ -399,7 +419,11 @@ static void dlSend() {   // läuft, nachdem der Puffer dieses Platzes fertig ist
     if (SUCCEEDED(O->rb[fi]->Map(0, &r, (void**)&p))) { for (int y = 0; y < O->h; y++) memcpy((uint8_t*)d + (size_t)y * O->w * 2, p + (size_t)y * O->pitch, (size_t)O->w * 2); D3D12_RANGE none = {0, 0}; O->rb[fi]->Unmap(0, &none); }
     // nicht zu weit vorlaufen: hängt die Karte hinterher, Zeitstempel nachziehen
     unsigned int buf = 0; O->out->GetBufferedVideoFrameCount(&buf); if (buf == 0) { BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp); O->next = hw + O->dur * 2; }
-    O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale); O->next += O->dur; }
+    O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
+    if (O->aOn) { const ABlk* B = O->src == 3 ? nullptr : aBlk(O->rbTick[fi] - (O->src == 0 ? O->delay : 0)); unsigned n = B ? (unsigned)(B->s.size() / 2) : (unsigned)std::lround(48000.0 * O->dur / O->scale);
+      O->abuf.resize((size_t)n * 2); for (size_t k = 0; k < (size_t)n * 2; k++) O->abuf[k] = B ? (int32_t)std::lround(std::max(-1.f, std::min(1.f, B->s[k])) * 2147483520.0) : 0;
+      unsigned wr = 0; O->out->ScheduleAudioSamples(O->abuf.data(), n, O->next, O->scale, &wr); }
+    O->next += O->dur; }
 }
 static DlOut* dlMaster() { for (auto& kv : gDl) if (kv.second->master && !kv.second->dead && kv.second->out) return kv.second; return nullptr; }
 
@@ -538,6 +562,27 @@ static void fillKey() {
   if (g) { draw(rtv(gFill.rtv), pgm.w, pgm.h, gG.tex.srv, psoGfxFill, 0, 0, 1, 1, 1, -1, 0); draw(rtv(gKey.rtv), pgm.w, pgm.h, gG.tex.srv, psoGfxKey, 0, 0, 1, 1, 1, -1, 0); }
   barrier(gFill.r, gFill.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(gKey.r, gKey.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
+static float afvGain(int src) {   // Ton folgt Bild: hörbar, wenn der Eingang auf Program ist; im Übergang überblendet
+  if (tOn) { double p = tDur > 0 ? std::min(1.0, (qnow() - tT0) / tDur) : 1; return (float)((tTo == src ? p : 0) + (tFrom == src ? 1 - p : 0)); } return gPgm.load() == src ? 1.f : 0.f; }
+static void amixTick() {
+  double exact = 48000.0 * gFpsD / gFpsN + gAacc; int N = (int)exact; gAacc = exact - N; ABlk& B = gAH[gTick % AH_N]; B.tick = gTick; B.s.assign((size_t)N * 2, 0.f); float* M = B.s.data();
+  std::vector<float> tmp((size_t)N * 2);
+  for (In* I : gIn) { if (!I->open || I->ach < 2) { I->pkL *= 0.8f; I->pkR *= 0.8f; continue; }
+    size_t have; { std::lock_guard<std::mutex> l(I->am); have = I->aq.size() - I->ard; size_t want = (size_t)N * 2;
+      if (have > want * 8) { I->ard = I->aq.size() - want * 3; have = want * 3; }   // zu viel Vorrat (Uhren laufen auseinander): kürzen
+      size_t take = std::min(have, want); std::copy(I->aq.begin() + I->ard, I->aq.begin() + I->ard + take, tmp.begin()); std::fill(tmp.begin() + take, tmp.end(), 0.f); I->ard += take; }
+    int dms = I->adelay; if (dms > 0) { size_t L = (size_t)48000 * 2 * 21; if (I->adl.size() != L) { I->adl.assign(L, 0.f); I->adw = 0; } size_t ds = (size_t)dms * 96;
+      for (size_t k = 0; k < tmp.size(); k++) { I->adl[I->adw] = tmp[k]; size_t rp = (I->adw + L - (ds & ~(size_t)1)) % L; tmp[k] = I->adl[rp]; I->adw = (I->adw + 1) % L; } } else if (!I->adl.empty()) std::vector<float>().swap(I->adl);
+    float g = I->amute ? 0.f : I->again.load(), pl = 0, pr = 0; for (int k = 0; k < N; k++) { pl = std::max(pl, std::fabs(tmp[2 * k] * g)); pr = std::max(pr, std::fabs(tmp[2 * k + 1] * g)); }
+    I->pkL = std::max(pl, I->pkL * 0.85f); I->pkR = std::max(pr, I->pkR * 0.85f);
+    float f = g * (I->afv ? afvGain(I->idx) : 1.f); if (f > 0) for (size_t k = 0; k < tmp.size(); k++) M[k] += tmp[k] * f; }
+  if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) for (int k = 0; k < N; k++) { float v = 0.1f * f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * 1000 / 48000; M[2 * k] += v; M[2 * k + 1] += v; } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
+  float mg = gAMaster, pl = 0, pr = 0; for (int k = 0; k < N; k++) { float a = std::max(-1.f, std::min(1.f, M[2 * k] * mg)), b = std::max(-1.f, std::min(1.f, M[2 * k + 1] * mg)); M[2 * k] = a; M[2 * k + 1] = b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
+  gMpkL = std::max(pl, gMpkL * 0.85f); gMpkR = std::max(pr, gMpkR * 0.85f);
+  if (gAudConn) { std::lock_guard<std::mutex> l(gAudM); if (gAudQ.size() < 50) { gAudQ.push_back(B.s); gAudCv.notify_one(); } }
+  gTick++;
+}
+static const ABlk* aBlk(int64_t tick) { if (tick < 0) return nullptr; const ABlk& b = gAH[tick % AH_N]; return b.tick == tick ? &b : nullptr; }
 static void inHist() {   // nach uploadInputs: Eingangsbild in den Ring, verzögertes Bild heraus (nur Eingänge mit Delay)
   for (In* I : gIn) { int d = I->delay;
     if (d <= 0 || !I->open || !I->hasImg) { if (I->ring.n) { ringFree(I->ring); doutFree(I->dout); } I->dout.ok = false; continue; }
@@ -616,7 +661,7 @@ static void renderLoop() {
     readbackCheck(); dlSend(); encSend();
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
-    uploadInputs(); inHist(); gfxUpload(); compose(); fillKey(); histRecord(); outputs(); dlRecord(); encRecord(); readbackRecord();
+    uploadInputs(); inHist(); gfxUpload(); amixTick(); compose();   // Ton zuerst: Block gTick-1 gehört zu diesem Bild fillKey(); histRecord(); outputs(); dlRecord(); encRecord(); readbackRecord();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);
@@ -651,6 +696,19 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "status") { std::string a = "["; std::lock_guard<std::mutex> l(gInM); for (size_t i = 0; i < gIn.size(); i++) { In* I = gIn[i]; if (i) a += ",";
       a += JW().n("i", (double)i).t("status", !I->open ? I->status : (I->signal ? "ok" : "kein Signal")).t("mode", I->mode).n("w", I->w).n("h", I->h).n("rate", I->rate).n("drop", I->dropRate).n("copies", (double)I->copies).t("error", I->err).n("delay", (double)I->delay).done(); }
     return r.k("list").raw(a + "]").done(); }
+  if (c == "audio") {   // Ton je Eingang: gain (dB), mute, afv, pair (-1 automatisch, 0 = Kanal 1/2 …), delay (ms); master (dB), tone (Testton bei Farbbalken)
+    int i = (int)jnum(o, "i", -1);
+    if (i >= 0 && i < (int)gIn.size()) { In* I = gIn[i];
+      if (o.count("gain")) I->again = (float)std::pow(10.0, std::max(-90.0, std::min(12.0, jnum(o, "gain", 0))) / 20);
+      if (o.count("mute")) I->amute = jnum(o, "mute", 0) != 0; if (o.count("afv")) I->afv = jnum(o, "afv", 1) != 0;
+      if (o.count("pair")) I->apair = std::max(-1, std::min(7, (int)jnum(o, "pair", -1)));
+      if (o.count("delay")) I->adelay = std::max(0, std::min(20000, (int)jnum(o, "delay", 0))); }
+    if (o.count("master")) gAMaster = (float)std::pow(10.0, std::max(-90.0, std::min(12.0, jnum(o, "master", 0))) / 20);
+    if (o.count("tone")) gTone = jnum(o, "tone", 1) != 0;
+    auto db = [](float v) { return v > 1e-5f ? 20 * std::log10(v) : -100.0f; };
+    std::string a = "["; for (size_t k = 0; k < gIn.size(); k++) { In* I = gIn[k]; if (k) a += ","; std::string pp = "["; for (int q = 0; q < std::min(8, I->ach / 2); q++) { if (q) pp += ","; pp += jn(std::lround(db(I->pairPk[q]))); } pp += "]";
+      a += JW().n("i", (double)k).n("ch", I->ach).n("pair", I->apair).n("det", I->adet).n("gain", std::lround(db(I->again) * 10) / 10.0).b("mute", I->amute).b("afv", I->afv).n("delay", I->adelay).n("L", std::lround(db(I->pkL))).n("R", std::lround(db(I->pkR))).k("pairs").raw(pp).done(); }
+    return r.k("list").raw(a + "]").n("master", std::lround(db(gAMaster) * 10) / 10.0).b("tone", gTone).n("L", std::lround(db(gMpkL))).n("R", std::lround(db(gMpkR))).b("pipe", gAudConn).done(); }
   if (c == "pvw") { gPvw = (int)jnum(o, "src", -1); return r.done(); }
   if (c == "cut") { int s = (int)jnum(o, "src", -1); post([=] { tOn = false; gPgm = s; }); return r.done(); }
   if (c == "take") { int tr = (int)jnum(o, "tr", 0); double sec = jnum(o, "sec", 0); post([=] { int from = gPgm, to = gPvw; if (!tr || sec <= 0) { tOn = false; gPgm = to; } else { tFrom = from; tTo = to; tKind = tr; tDur = sec; tT0 = qnow(); tOn = true; } gPvw = from; }); return r.done(); }
@@ -715,6 +773,17 @@ static bool readAll(HANDLE p, OVERLAPPED& ov, uint8_t* d, size_t n) {
   while (n) { DWORD rd = 0; ResetEvent(ov.hEvent); BOOL ok = ReadFile(p, d, (DWORD)std::min<size_t>(n, 1 << 24), &rd, &ov);
     if (!ok && GetLastError() == ERROR_IO_PENDING) { while (gRun && WaitForSingleObject(ov.hEvent, 200) == WAIT_TIMEOUT) {} if (!gRun) return false; ok = GetOverlappedResult(p, &ov, &rd, FALSE); }
     if (!ok || rd == 0) return false; d += rd; n -= rd; } return true; }
+static void audPipe(std::wstring name) {   // Programm-Ton der Maschine als f32le Stereo 48 kHz (für Streams/Aufnahme über den Ton-Bus der App)
+  while (gRun) {
+    HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 20, 0, 0, nullptr);
+    if (p == INVALID_HANDLE_VALUE) { Sleep(200); continue; }
+    if (!ConnectNamedPipe(p, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) { CloseHandle(p); Sleep(100); continue; }
+    { std::lock_guard<std::mutex> l(gAudM); gAudQ.clear(); } gAudConn = true; logf("Ton-Pipe verbunden");
+    while (gRun) { std::vector<float> b; { std::unique_lock<std::mutex> l(gAudM); gAudCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gAudQ.empty() || !gRun; }); if (gAudQ.empty()) continue; b = std::move(gAudQ.front()); gAudQ.pop_front(); }
+      DWORD wr = 0; if (!WriteFile(p, b.data(), (DWORD)(b.size() * 4), &wr, nullptr)) break; }
+    gAudConn = false; logf("Ton-Pipe getrennt"); DisconnectNamedPipe(p); CloseHandle(p);
+  }
+}
 static void gfxPipe(std::wstring name) {
   std::vector<uint8_t> buf;
   while (gRun) {
@@ -778,7 +847,7 @@ int wmain(int argc, wchar_t** argv) {
   if (test) { int r = selfTest(); printf(r == 0 ? "Selbsttest OK\n" : "Selbsttest FEHLER\n"); return r; }
   enumDeckLink();
   if (parent) std::thread([parent] { HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, parent); if (h) { WaitForSingleObject(h, INFINITE); CloseHandle(h); } logf("App beendet – Maschine geht aus"); gRun = false; }).detach();
-  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach();
+  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
   flushGpu(); for (auto& kv : gEnc) encClose(kv.second); for (auto& kv : gDl) dlClose(kv.second); for (size_t i = 0; i < gIn.size(); i++) closeInput((int)i, true);
   { HANDLE h = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }

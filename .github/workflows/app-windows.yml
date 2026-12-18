@@ -89,7 +89,8 @@ jobs:
           echo "${GITHUB_SHA}" > BUILD.txt
           git init -q && git checkout -q -b app-build
           rm -f .gitignore && git -c user.name=ci -c user.email=ci@local add -A -f && git -c user.name=ci -c user.email=ci@local commit -qm "Build ${GITHUB_SHA}"
-          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" app-build
+          T=app-build; if [ "$GITHUB_REF_NAME" != "main" ] && [ "$GITHUB_REF_NAME" != "bausteine" ]; then T="app-build-$GITHUB_REF_NAME"; fi   # andere Branches stören den laufenden Test nicht
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" HEAD:$T
       - uses: actions/upload-artifact@v4
         with:
           name: Flitzi-Local-App-Windows

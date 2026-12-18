@@ -23,6 +23,16 @@ $o = Send '{"id":4,"c":"outs"}'
 $dm = Send '{"id":8,"c":"dlymode"}' | ConvertFrom-Json
 if ($dm.ramMB -lt 1) { throw "Delay-Puffer im Arbeitsspeicher wurde nicht angelegt" }
 $ol = ($o | ConvertFrom-Json).list[0]; if ($ol.sent -lt 50) { throw "Encoder mit Delay: zu wenige Bilder ($($ol.sent))" }
+# Ton der Maschine: Farbbalken auf Program → 1-kHz-Testton muss aus der Ton-Pipe kommen (Pegel um -20 dBFS)
+$au = Send '{"id":9,"c":"audio","tone":true}' | ConvertFrom-Json
+$ap = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'fztest-aud', [System.IO.Pipes.PipeDirection]::In); $ap.Connect(5000)
+$buf = New-Object byte[] 384000; $got = 0; $sw = [Diagnostics.Stopwatch]::StartNew()
+while ($got -lt $buf.Length -and $sw.ElapsedMilliseconds -lt 5000) { $n = $ap.Read($buf, $got, $buf.Length - $got); if ($n -le 0) { break }; $got += $n }
+$ap.Dispose(); $pk = 0.0; for ($k = 0; $k -lt $got - 3; $k += 4) { $v = [Math]::Abs([BitConverter]::ToSingle($buf, $k)); if ($v -gt $pk) { $pk = $v } }
+Write-Host "Ton-Pipe: $got Byte, Spitze $pk"
+if ($got -lt 96000) { throw "Ton-Pipe liefert zu wenig ($got Byte in 5 s)" }
+if ($pk -lt 0.05 -or $pk -gt 0.2) { throw "Testton falsch: Spitze $pk (erwartet ~0.1)" }
+$am = Send '{"id":10,"c":"audio"}' | ConvertFrom-Json; if ($am.L -lt -30) { throw "Summen-Pegel fehlt ($($am.L) dB)" }
 Send '{"id":5,"c":"quit"}' | Out-Null
 Start-Sleep -Seconds 1; if (-not $p.HasExited) { $p.Kill() }
 $size = (Get-Item $out).Length; Write-Host "Datei: $size Byte"

@@ -153,6 +153,22 @@ function engStart() {
 }
 /* Zustand merken, damit die Maschine nach einem Absturz genau so weiterläuft (Format, Eingänge, Ausgänge mit Sync, Programm/Vorschau) */
 const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null };
+/* ---------- Ausfallschutz: Notbild für den Notbetrieb der Maschine + App-Wächter (startet eine hängende Maschine neu) ---------- */
+const NOT = { cfg: { mode: 0, has: false, restartSec: 10 }, since: 0, miss: 0, hangs: 0, kills: 0, last: false };
+try { Object.assign(NOT.cfg, JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'notbild.json'), 'utf8'))); } catch (e) {}
+function notSave() { try { fs.writeFileSync(path.join(app.getPath('userData'), 'notbild.json'), JSON.stringify(NOT.cfg)); } catch (e) {} }
+function uyvyFrom(bgra, W, H) { const o = Buffer.alloc(W * H * 2); for (let i = 0, j = 0; i < W * H; i += 2, j += 4) { const a = i * 4, b = a + 4;   // BT.709, begrenzter Bereich
+    const y = (B, G, R) => 16 + (0.1826 * R + 0.6142 * G + 0.0620 * B), r1 = bgra[a + 2], g1 = bgra[a + 1], b1 = bgra[a], r2 = bgra[b + 2], g2 = bgra[b + 1], b2 = bgra[b], R = (r1 + r2) / 2, G = (g1 + g2) / 2, B = (b1 + b2) / 2;
+    o[j] = Math.round(128 - 0.1006 * R - 0.3386 * G + 0.4392 * B); o[j + 1] = Math.round(y(b1, g1, r1)); o[j + 2] = Math.round(128 + 0.4392 * R - 0.3989 * G - 0.0403 * B); o[j + 3] = Math.round(y(b2, g2, r2)); } return o; }
+async function notPush() { if (!ENG.sock) return null; const o = { c: 'notbild', mode: NOT.cfg.mode };
+  const png = path.join(app.getPath('userData'), 'notbild.png');
+  if (NOT.cfg.has && ENGS.fmt && fs.existsSync(png)) { try { const { nativeImage } = require('electron'); const W = ENGS.fmt.w, H = ENGS.fmt.h; const im = nativeImage.createFromPath(png).resize({ width: W, height: H, quality: 'best' }); const bm = im.toBitmap();
+      if (bm.length === W * H * 4) { const f = path.join(app.getPath('userData'), 'notbild.uyvy'); fs.writeFileSync(f, uyvyFrom(bm, W, H)); Object.assign(o, { file: f, w: W, h: H }); } } catch (e) { log('Notbild: ' + e.message); } }
+  return engRaw(o); }
+setInterval(async () => { if (!ENG.sock || !ENG.proc) { NOT.miss = 0; NOT.since = 0; return; } const r = await engRaw({ c: 'stats' }, 2500);
+  if (!r || !r.ok) { if (++NOT.miss >= 4 && ENG.proc) { NOT.kills++; log('Wächter: Maschine antwortet nicht mehr – Neustart'); engEvent({ t: 'notkill', why: 'antwortet nicht' }); try { ENG.proc.kill(); } catch (e) {} NOT.miss = 0; } return; }
+  NOT.miss = 0; const on = !!r.notbetrieb; if (on !== NOT.last) { NOT.last = on; if (on) { NOT.hangs++; NOT.since = Date.now(); } engEvent({ t: 'not', on, ms: r.beatMs }); }
+  if (on && NOT.cfg.restartSec > 0 && Date.now() - NOT.since > NOT.cfg.restartSec * 1000 && ENG.proc) { NOT.kills++; log('Wächter: Takt hängt seit ' + NOT.cfg.restartSec + ' s – Maschine wird neu gestartet'); engEvent({ t: 'notkill', why: 'Takt hängt' }); NOT.since = Date.now(); try { ENG.proc.kill(); } catch (e) {} } }, 1000);
 // Ton-Einstellungen der Maschine (je Eingang Pegel/Stumm/Ton-folgt-Bild/Kanalpaar/Delay, Summe, Testton) bleiben auch über App-Neustarts erhalten
 const ATON = { in: {}, g: {} }; try { Object.assign(ATON, JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'maschinenton.json'), 'utf8'))); } catch (e) {}
 function atonSave() { try { fs.writeFileSync(path.join(app.getPath('userData'), 'maschinenton.json'), JSON.stringify(ATON)); } catch (e) {} }
@@ -162,6 +178,7 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
     if (cmd.i != null && cmd.i >= 0) { const x = ATON.in[cmd.i] || (ATON.in[cmd.i] = {}); for (const k of K) if (k in cmd) { x[k] = cmd[k]; ch = true; } }
     for (const k of ['master', 'tone']) if (k in cmd) { ATON.g[k] = cmd[k]; ch = true; } if (ch) atonSave(); return; }
   if (c === 'open') setTimeout(() => atonApply(cmd.i), 50);
+  if (c === 'format') setTimeout(() => notPush().catch(() => {}), 80);
   if (c === 'format' && Object.keys(ATON.g).length) setTimeout(() => engRaw(Object.assign({ c: 'audio' }, ATON.g)).catch(() => {}), 50);
   if (c === 'format') { ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter }; if (GFX.cfg && (GFX.w !== cmd.w || GFX.h !== cmd.h)) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 300); }
   else if (c === 'dlout') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.dls.set(res.win, { dev: cmd.dev, master: !!cmd.master, src: cmd.src | 0 }); ENGS.map.set(res.win, res.win); }
@@ -176,14 +193,15 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
   else if (c === 'state') { ENGS.pgm = res.program; ENGS.pvw = res.preview; }
   else if (c === 'cut') ENGS.pgm = cmd.src; else if (c === 'pvw') ENGS.pvw = cmd.src; }
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
-  await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); }
+  await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }
+  if (Object.keys(ATON.g).length) await engRaw(Object.assign({ c: 'audio' }, ATON.g)); await notPush().catch(() => {});
   for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); } }
   for (const [orig, d] of ENGS.dls) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0 }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); } }
   if (ENGS.pgm != null) await engRaw({ c: 'cut', src: ENGS.pgm }); if (ENGS.pvw != null) await engRaw({ c: 'pvw', src: ENGS.pvw });
   if (GFX.cfg) await gfxOpen(GFX.cfg).catch(() => {});
   for (const S of STR.values()) { S.encId = 0; try { S.proc && S.proc.kill(); } catch (e) {} if (!S.proc) strRun(S); } }
-function engRaw(cmd) { if (!ENG.sock) return Promise.resolve({ ok: false, error: 'Maschine läuft nicht' });
-  const id = ++ENG.id; return new Promise(ok => { const t = setTimeout(() => { ENG.wait.delete(id); ok({ ok: false, error: 'Zeitüberschreitung' }); }, 15000); ENG.wait.set(id, { ok, t }); const body = Object.assign({}, cmd); if (body.id != null) body.out = body.id; body.id = id; ENG.sock.write(JSON.stringify(body) + '\n'); }); }   // id = Anfrage-Nummer, out = Ausgang
+function engRaw(cmd, tmo) { if (!ENG.sock) return Promise.resolve({ ok: false, error: 'Maschine läuft nicht' });
+  const id = ++ENG.id; return new Promise(ok => { const t = setTimeout(() => { ENG.wait.delete(id); ok({ ok: false, error: 'Zeitüberschreitung' }); }, tmo || 15000); ENG.wait.set(id, { ok, t }); const body = Object.assign({}, cmd); if (body.id != null) body.out = body.id; body.id = id; ENG.sock.write(JSON.stringify(body) + '\n'); }); }   // id = Anfrage-Nummer, out = Ausgang
 setInterval(() => { if (ENG.sock && ENGS.fmt) engRaw({ c: 'state' }).then(r => engTrack({ c: 'state' }, r)).catch(() => {}); }, 1000);
 /* ---------- Flitzi-Grafik als Ebene in der Videomaschine ----------
    Unsichtbare Grafik-Seite (#out=…, transparent) rendert offscreen; jeder geänderte Bereich geht als BGRA über die Grafik-Pipe in die Maschine. */
@@ -324,6 +342,11 @@ async function engCall(cmd) {
   if (cmd.c === 'audiodevs') { const exe = await ffGet().catch(() => null); if (!exe) return { ok: false, error: 'ffmpeg fehlt' };
     return new Promise(ok => { require('child_process').execFile(exe, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], { windowsHide: true, timeout: 15000 }, (err, so, se) => {
       const L = []; for (const l of String(se || '').split(/\r?\n/)) { const m = l.match(/"([^"]+)"\s*\(audio\)/); if (m) L.push(m[1]); } ok({ ok: true, list: L }); }); }); }
+  if (cmd.c === 'notbild') {   // Ausfallschutz: { mode: 0 Standbild | 1 Notbild | 2 Schwarz, png: dataURL, restartSec }
+    if ('mode' in cmd) NOT.cfg.mode = Math.max(0, Math.min(2, cmd.mode | 0)); if ('restartSec' in cmd) NOT.cfg.restartSec = Math.max(0, Math.min(120, +cmd.restartSec || 0));
+    if (cmd.png) { const b = Buffer.from(String(cmd.png).replace(/^data:image\/\w+;base64,/, ''), 'base64'); if (b.length > 30e6) return { ok: false, error: 'Bild zu groß' }; fs.writeFileSync(path.join(app.getPath('userData'), 'notbild.png'), b); NOT.cfg.has = true; }
+    if (cmd.clear) { try { fs.unlinkSync(path.join(app.getPath('userData'), 'notbild.png')); } catch (e) {} NOT.cfg.has = false; }
+    notSave(); const r = await notPush(); return Object.assign({ ok: true, cfg: NOT.cfg, hangs: NOT.hangs, restarts: NOT.kills, png: NOT.cfg.has ? 'data:image/png;base64,' + fs.readFileSync(path.join(app.getPath('userData'), 'notbild.png')).toString('base64') : null }, r && r.ok === false ? { warn: r.error } : {}); }
   if (cmd.c === 'abus') {   // Ton-Bus lesen/setzen: { dev, regie, delay(ms), gain, listen }
     if (cmd.set) { const x = cmd.set; if ('dev' in x) AB.cfg.dev = String(x.dev || '').replace(/["\r\n]/g, '').slice(0, 200); if ('regie' in x) AB.cfg.regie = !!x.regie; if ('eng' in x) AB.cfg.eng = !!x.eng; if ('delay' in x) AB.cfg.delay = Math.max(0, Math.min(20000, Math.round(+x.delay || 0))); if ('gain' in x) AB.cfg.gain = Math.max(0, Math.min(4, +x.gain || 0)); abSave(); }
     if (cmd.listen) { AB.listenT = Date.now() + 6000; await abStart(); abDev(); abEng(); if (cmd.listen && AB.cfg.dev && !ffExe()) ffGet().catch(() => {}); }

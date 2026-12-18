@@ -28,7 +28,7 @@
 #include "DeckLinkAPI.h"
 #include "json.h"
 
-#define FZ_VERSION "0.10.0"
+#define FZ_VERSION "0.11.0"
 template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 static std::string narrow(const wchar_t* w) { if (!w) return ""; int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr); std::string s(n > 0 ? n - 1 : 0, '\0'); if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr); return s; }
 static std::string bstr(BSTR b) { std::string s = narrow(b); if (b) SysFreeString(b); return s; }
@@ -314,6 +314,9 @@ struct ABlk { int64_t tick = -1; std::vector<float> s; };
 static const int AH_N = 256; static ABlk gAH[AH_N]; static int64_t gTick = 0; static double gAacc = 0; static std::atomic<float> gAMaster{1}; static std::atomic<bool> gTone{true};
 static float gMpkL = 0, gMpkR = 0; static double gTonePh = 0; static std::mutex gAudM; static std::deque<std::vector<float>> gAudQ; static std::condition_variable gAudCv; static std::atomic<bool> gAudConn{false};
 static const ABlk* aBlk(int64_t tick);
+/* ---------- Notbetrieb: hängt die Takt-Schleife (Treiber, Grafikkarte), füttert ein eigener Faden die SDI-Ausgänge weiter – Standbild oder Notbild, Ton still ---------- */
+static std::atomic<double> gBeat{0}; static std::atomic<bool> gNot{false}; static std::atomic<uint64_t> gNotN{0}, gNotFr{0}; static std::atomic<int> gNotMode{0};   // 0 Standbild, 1 Notbild, 2 Schwarz
+static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
 static Tex* srcTex(int which, int delay, DOut& dd) { if (which == 1) return &pvw; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
 
 static void enumDeckLink() {
@@ -359,6 +362,7 @@ struct DlOut {
   DOut dly; bool aOn = false; int64_t rbTick[FRAMES] = {}; std::vector<int32_t> abuf; int id = 0, dev = 0, delay = 0, src = 0; bool master = false, dead = false; IDeckLinkOutput* out = nullptr; IDeckLinkStatus* st = nullptr; OutCb* cb = nullptr; std::string name, mode;
   std::mutex m; std::vector<IDeckLinkMutableVideoFrame*> free; HANDLE tick = nullptr; BMDTimeValue dur = 1000, next = 0; BMDTimeScale scale = 50000;
   std::atomic<uint64_t> late{0}, dropped{0}, done{0}; Tex uyvy; ID3D12Resource* rb[FRAMES] = {}; UINT pitch = 0; bool rbFull[FRAMES] = {}; int w = 0, h = 0;
+  std::mutex sm; std::vector<uint8_t> last; int lastN = 0;   // sm: Planen bei der Karte (Takt-Schleife oder Notbetrieb); last: letztes Bild für den Notbetrieb
 };
 HRESULT OutCb::ScheduledFrameCompleted(IDeckLinkVideoFrame* f, BMDOutputFrameCompletionResult r) {
   if (r == bmdOutputFrameDisplayedLate) o_->late++; else if (r == bmdOutputFrameDropped) o_->dropped++; o_->done++;
@@ -417,6 +421,8 @@ static void dlSend() {   // läuft, nachdem der Puffer dieses Platzes fertig ist
     if (!f) { O->dropped++; continue; }   // Karte hat alle Puffer: Bild auslassen
     uint8_t* p = nullptr; D3D12_RANGE r = {0, (SIZE_T)O->pitch * O->h}; void* d = nullptr; f->GetBytes(&d);
     if (SUCCEEDED(O->rb[fi]->Map(0, &r, (void**)&p))) { for (int y = 0; y < O->h; y++) memcpy((uint8_t*)d + (size_t)y * O->w * 2, p + (size_t)y * O->pitch, (size_t)O->w * 2); D3D12_RANGE none = {0, 0}; O->rb[fi]->Unmap(0, &none); }
+    if (++O->lastN % 5 == 0) { std::lock_guard<std::mutex> l(O->sm); O->last.assign((uint8_t*)d, (uint8_t*)d + (size_t)O->w * O->h * 2); }   // Standbild für den Notbetrieb (alle 5 Bilder)
+    std::lock_guard<std::mutex> sl(O->sm);
     // nicht zu weit vorlaufen: hängt die Karte hinterher, Zeitstempel nachziehen
     unsigned int buf = 0; O->out->GetBufferedVideoFrameCount(&buf); if (buf == 0) { BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp); O->next = hw + O->dur * 2; }
     O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
@@ -424,6 +430,27 @@ static void dlSend() {   // läuft, nachdem der Puffer dieses Platzes fertig ist
       O->abuf.resize((size_t)n * 2); for (size_t k = 0; k < (size_t)n * 2; k++) O->abuf[k] = B ? (int32_t)std::lround(std::max(-1.f, std::min(1.f, B->s[k])) * 2147483520.0) : 0;
       unsigned wr = 0; O->out->ScheduleAudioSamples(O->abuf.data(), n, O->next, O->scale, &wr); }
     O->next += O->dur; }
+}
+static void notFill(DlOut* O, uint8_t* d) {   // Bild für den Notbetrieb: Notbild (passende Größe), sonst letztes Bild, sonst Schwarz
+  size_t n = (size_t)O->w * O->h * 2; int md = gNotMode;
+  if (md == 1) { std::lock_guard<std::mutex> l(gNotM); if (gNotW == O->w && gNotH == O->h && gNotImg.size() == n) { memcpy(d, gNotImg.data(), n); return; } }
+  if (md != 2) { std::lock_guard<std::mutex> l(O->sm); if (O->last.size() == n) { memcpy(d, O->last.data(), n); return; } }
+  for (size_t i = 0; i < n; i += 2) { d[i] = 128; d[i + 1] = 16; } }
+static void notThread() {
+  while (gRun) { Sleep(10); double b = gBeat; if (b <= 0) continue; double per = (double)gFpsD / gFpsN, late = qnow() - b;
+    bool hang = late > std::max(0.25, per * 8);
+    if (hang != gNot) { gNot = hang; if (hang) { gNotN++; logf("NOTBETRIEB: Takt-Schleife steht seit %.0f ms – SDI-Ausgänge bekommen %s", late * 1000, gNotMode == 1 ? "das Notbild" : gNotMode == 2 ? "Schwarz" : "das Standbild"); } else logf("Notbetrieb beendet (Takt läuft wieder)"); }
+    if (!hang) continue;
+    gNotBusy = true; if (qnow() - gBeat < 0.05) { gNotBusy = false; continue; }   // Schleife ist gerade wieder losgelaufen
+    for (auto& kv : gDl) { DlOut* O = kv.second; if (O->dead || !O->out) continue; std::lock_guard<std::mutex> sl(O->sm);
+      unsigned buf = 0; O->out->GetBufferedVideoFrameCount(&buf); if (buf >= 3) continue;
+      IDeckLinkMutableVideoFrame* f = nullptr; { std::lock_guard<std::mutex> l(O->m); if (!O->free.empty()) { f = O->free.back(); O->free.pop_back(); } } if (!f) continue;
+      void* d = nullptr; f->GetBytes(&d); notFill(O, (uint8_t*)d);
+      if (buf == 0) { BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp); O->next = hw + O->dur * 2; }
+      O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
+      if (O->aOn) { unsigned n = (unsigned)std::lround(48000.0 * O->dur / O->scale); O->abuf.assign((size_t)n * 2, 0); unsigned wr = 0; O->out->ScheduleAudioSamples(O->abuf.data(), n, O->next, O->scale, &wr); }
+      O->next += O->dur; gNotFr++; }
+    gNotBusy = false; }
 }
 static DlOut* dlMaster() { for (auto& kv : gDl) if (kv.second->master && !kv.second->dead && kv.second->out) return kv.second; return nullptr; }
 
@@ -642,6 +669,8 @@ static void renderLoop() {
   FILETIME pk0, pu0, si0, sk0, su0, d; GetProcessTimes(GetCurrentProcess(), &d, &d, &pk0, &pu0); GetSystemTimes(&si0, &sk0, &su0);
   auto ft = [](FILETIME f) { return ((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime; };
   while (gRun) {
+    while (gNotBusy) Sleep(0);   // Notbetrieb-Faden ist gerade an den Ausgängen: erst fertig werden lassen
+    gBeat = qnow(); if (int hm = gHangMs.exchange(0)) { logf("Hängertest: %d ms", hm); Sleep(hm); }
     MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     std::deque<std::function<void()>> C; { std::lock_guard<std::mutex> l(gCmdM); C.swap(gCmds); } for (auto& f : C) f();
     for (auto it = gWins.begin(); it != gWins.end();) { if (it->second->dead) { winClose(it->second); delete it->second; it = gWins.erase(it); } else ++it; }
@@ -697,6 +726,13 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "status") { std::string a = "["; std::lock_guard<std::mutex> l(gInM); for (size_t i = 0; i < gIn.size(); i++) { In* I = gIn[i]; if (i) a += ",";
       a += JW().n("i", (double)i).t("status", !I->open ? I->status : (I->signal ? "ok" : "kein Signal")).t("mode", I->mode).n("w", I->w).n("h", I->h).n("rate", I->rate).n("drop", I->dropRate).n("copies", (double)I->copies).t("error", I->err).n("delay", (double)I->delay).done(); }
     return r.k("list").raw(a + "]").done(); }
+  if (c == "hang") { gHangMs = std::max(0, std::min(20000, (int)jnum(o, "ms", 1000))); return r.done(); }   // Test: Takt-Schleife absichtlich anhalten
+  if (c == "notbild") {   // Notbetrieb einstellen: mode 0 Standbild, 1 Notbild (Datei mit UYVY in Projektgröße), 2 Schwarz
+    if (o.count("mode")) gNotMode = std::max(0, std::min(2, (int)jnum(o, "mode", 0)));
+    std::string f = jstr(o, "file"); if (!f.empty()) { int w = (int)jnum(o, "w", 0), h = (int)jnum(o, "h", 0); std::vector<uint8_t> v; FILE* fp = _wfopen(std::wstring(f.begin(), f.end()).c_str(), L"rb");
+      if (fp) { v.resize((size_t)w * h * 2); size_t rd = w > 0 && h > 0 ? fread(v.data(), 1, v.size(), fp) : 0; fclose(fp); if (rd == v.size() && rd) { std::lock_guard<std::mutex> l(gNotM); gNotImg.swap(v); gNotW = w; gNotH = h; } else return JW().b("ok", false).t("error", "Notbild-Datei passt nicht zur Größe").done(); }
+      else return JW().b("ok", false).t("error", "Notbild-Datei fehlt").done(); }
+    std::lock_guard<std::mutex> l(gNotM); return r.n("mode", gNotMode).b("img", !gNotImg.empty()).n("w", gNotW).n("h", gNotH).b("active", gNot).n("count", (double)gNotN).n("frames", (double)gNotFr).done(); }
   if (c == "audio") {   // Ton je Eingang: gain (dB), mute, afv, pair (-1 automatisch, 0 = Kanal 1/2 …), delay (ms); master (dB), tone (Testton bei Farbbalken)
     int i = (int)jnum(o, "i", -1);
     if (i >= 0 && i < (int)gIn.size()) { In* I = gIn[i];
@@ -756,7 +792,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (ch) for (auto& kv : gEnc) { encFreeGpu(kv.second); encOpen(kv.second); }
       if (ch) for (auto& kv : gDl) { DlOut* O = kv.second; bool ms = O->master; int dv = O->dev; dlClose(O); O->master = ms; O->dev = dv; O->next = 0; std::string e = dlOpen(O); if (!e.empty()) { logf("SDI-Ausgang %d: %s", O->id, e.c_str()); O->dead = true; } } mkTex(pgm, w, h, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); mkTex(pvw, w, h, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }); return r.done(); }
   if (c == "stats") { std::lock_guard<std::mutex> l(gSM); return r.n("fps", gS.fps).n("target", (double)gFpsN / gFpsD).n("cpuMs", gS.cpuMs).n("cpuMsMax", gS.cpuMsMax).n("gpuMs", gS.gpuMs).n("gpuMsMax", gS.gpuMsMax)
-      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gWins.size()).n("bufMB", (double)(poolBytes() >> 20)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).done(); }
+      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gWins.size()).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).done(); }
   if (c == "thumb" || c == "probe") { int which = (int)jnum(o, "which", -1), w = (int)jnum(o, "w", 320), h = (int)jnum(o, "h", 180); auto it = o.find("pts"); std::vector<double> pts = it != o.end() ? it->second.a : std::vector<double>();
     w = std::max(16, std::min(1920, w)); h = std::max(9, std::min(1080, h)); bool probe = c == "probe";
     post([=] { if (gRb.pending) { reply(JW().b("ok", false).t("error", "beschäftigt").done()); return; } gRb.pending = true; gRb.fv = 0; gRb.which = which; gRb.w = w; gRb.h = h;
@@ -848,7 +884,7 @@ int wmain(int argc, wchar_t** argv) {
   if (test) { int r = selfTest(); printf(r == 0 ? "Selbsttest OK\n" : "Selbsttest FEHLER\n"); return r; }
   enumDeckLink();
   if (parent) std::thread([parent] { HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, parent); if (h) { WaitForSingleObject(h, INFINITE); CloseHandle(h); } logf("App beendet – Maschine geht aus"); gRun = false; }).detach();
-  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach();
+  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread notT(notThread); notT.detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
   flushGpu(); for (auto& kv : gEnc) encClose(kv.second); for (auto& kv : gDl) dlClose(kv.second); for (size_t i = 0; i < gIn.size(); i++) closeInput((int)i, true);
   { HANDLE h = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }

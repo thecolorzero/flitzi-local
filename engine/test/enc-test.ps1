@@ -33,6 +33,11 @@ Write-Host "Ton-Pipe: $got Byte, Spitze $pk"
 if ($got -lt 96000) { throw "Ton-Pipe liefert zu wenig ($got Byte in 5 s)" }
 if ($pk -lt 0.05 -or $pk -gt 0.2) { throw "Testton falsch: Spitze $pk (erwartet ~0.1)" }
 $am = Send '{"id":10,"c":"audio"}' | ConvertFrom-Json; if ($am.L -lt -30) { throw "Summen-Pegel fehlt ($($am.L) dB)" }
+# Notbetrieb: Takt-Schleife 1,5 s anhalten → Wächter muss es merken, danach läuft der Takt weiter
+Send '{"id":11,"c":"hang","ms":1500}' | Out-Null; Start-Sleep -Milliseconds 900
+$h1 = Send '{"id":12,"c":"stats"}' | ConvertFrom-Json; if (-not $h1.notbetrieb) { throw "Notbetrieb hat den Hänger nicht erkannt (beat $($h1.beatMs) ms)" }
+Start-Sleep -Milliseconds 1500; $h2 = Send '{"id":13,"c":"stats"}' | ConvertFrom-Json
+if ($h2.notbetrieb -or $h2.notCount -lt 1) { throw "Notbetrieb endet nicht sauber" }
 Send '{"id":5,"c":"quit"}' | Out-Null
 Start-Sleep -Seconds 1; if (-not $p.HasExited) { $p.Kill() }
 $size = (Get-Item $out).Length; Write-Host "Datei: $size Byte"

@@ -174,7 +174,7 @@ async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle 
   if (GFX.cfg) await gfxOpen(GFX.cfg).catch(() => {});
   for (const S of STR.values()) { S.encId = 0; try { S.proc && S.proc.kill(); } catch (e) {} if (!S.proc) strRun(S); } }
 function engRaw(cmd) { if (!ENG.sock) return Promise.resolve({ ok: false, error: 'Maschine läuft nicht' });
-  const id = ++ENG.id; return new Promise(ok => { const t = setTimeout(() => { ENG.wait.delete(id); ok({ ok: false, error: 'Zeitüberschreitung' }); }, 15000); ENG.wait.set(id, { ok, t }); ENG.sock.write(JSON.stringify(Object.assign({}, cmd, { id })) + '\n'); }); }
+  const id = ++ENG.id; return new Promise(ok => { const t = setTimeout(() => { ENG.wait.delete(id); ok({ ok: false, error: 'Zeitüberschreitung' }); }, 15000); ENG.wait.set(id, { ok, t }); const body = Object.assign({}, cmd); if (body.id != null) body.out = body.id; body.id = id; ENG.sock.write(JSON.stringify(body) + '\n'); }); }   // id = Anfrage-Nummer, out = Ausgang
 setInterval(() => { if (ENG.sock && ENGS.fmt) engRaw({ c: 'state' }).then(r => engTrack({ c: 'state' }, r)).catch(() => {}); }, 1000);
 /* ---------- Flitzi-Grafik als Ebene in der Videomaschine ----------
    Unsichtbare Grafik-Seite (#out=…, transparent) rendert offscreen; jeder geänderte Bereich geht als BGRA über die Grafik-Pipe in die Maschine. */

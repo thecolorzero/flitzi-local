@@ -14,10 +14,15 @@ function Send($j) { $w.WriteLine($j); $line = $r.ReadLine(); Write-Host "> $j  <
 Send '{"id":1,"c":"format","w":640,"h":360,"fps":25,"den":1}' | Out-Null
 Send '{"id":2,"c":"cut","src":1000}' | Out-Null
 $e = Send '{"id":3,"c":"enc","src":0}' | ConvertFrom-Json
+Send ('{"id":6,"c":"delay","out":' + $e.win + ',"ms":200}') | Out-Null
+Send '{"id":7,"c":"dlymode","mode":2}' | Out-Null
 $out = "$env:RUNNER_TEMP\enc-test.mkv"
 & "$ff\bin\ffmpeg.exe" -hide_banner -loglevel warning -y -f rawvideo -pix_fmt uyvy422 -video_size 640x360 -framerate 25 -i $e.pipe -t 3 -c:v mpeg4 -q:v 5 $out
 Start-Sleep -Milliseconds 300
 $o = Send '{"id":4,"c":"outs"}'
+$dm = Send '{"id":8,"c":"dlymode"}' | ConvertFrom-Json
+if ($dm.ramMB -lt 1) { throw "Delay-Puffer im Arbeitsspeicher wurde nicht angelegt" }
+$ol = ($o | ConvertFrom-Json).list[0]; if ($ol.sent -lt 50) { throw "Encoder mit Delay: zu wenige Bilder ($($ol.sent))" }
 Send '{"id":5,"c":"quit"}' | Out-Null
 Start-Sleep -Seconds 1; if (-not $p.HasExited) { $p.Kill() }
 $size = (Get-Item $out).Length; Write-Host "Datei: $size Byte"

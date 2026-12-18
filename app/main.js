@@ -154,7 +154,7 @@ function engStart() {
 /* Zustand merken, damit die Maschine nach einem Absturz genau so weiterläuft (Format, Eingänge, Ausgänge mit Sync, Programm/Vorschau) */
 const ENGS = { fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null };
 function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
-  if (c === 'format') ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter };
+  if (c === 'format') { ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter }; if (GFX.cfg && (GFX.w !== cmd.w || GFX.h !== cmd.h)) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 300); }
   else if (c === 'dlout') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.dls.set(res.win, { dev: cmd.dev, master: !!cmd.master }); ENGS.map.set(res.win, res.win); }
   else if (c === 'dlclose') ENGS.dls.delete(cmd._orig || cmd.id);
   else if (c === 'delay') { const id = cmd._orig || cmd.id, w = ENGS.wins.get(id) || ENGS.dls.get(id); if (w) w.ms = cmd.ms; }
@@ -168,18 +168,50 @@ async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle 
   await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) await engRaw({ c: 'open', i });
   for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); } }
   for (const [orig, d] of ENGS.dls) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); } }
-  if (ENGS.pgm != null) await engRaw({ c: 'cut', src: ENGS.pgm }); if (ENGS.pvw != null) await engRaw({ c: 'pvw', src: ENGS.pvw }); }
+  if (ENGS.pgm != null) await engRaw({ c: 'cut', src: ENGS.pgm }); if (ENGS.pvw != null) await engRaw({ c: 'pvw', src: ENGS.pvw });
+  if (GFX.cfg) await gfxOpen(GFX.cfg).catch(() => {}); }
 function engRaw(cmd) { if (!ENG.sock) return Promise.resolve({ ok: false, error: 'Maschine läuft nicht' });
   const id = ++ENG.id; return new Promise(ok => { const t = setTimeout(() => { ENG.wait.delete(id); ok({ ok: false, error: 'Zeitüberschreitung' }); }, 15000); ENG.wait.set(id, { ok, t }); ENG.sock.write(JSON.stringify(Object.assign({}, cmd, { id })) + '\n'); }); }
 setInterval(() => { if (ENG.sock && ENGS.fmt) engRaw({ c: 'state' }).then(r => engTrack({ c: 'state' }, r)).catch(() => {}); }, 1000);
+/* ---------- Flitzi-Grafik als Ebene in der Videomaschine ----------
+   Unsichtbare Grafik-Seite (#out=…, transparent) rendert offscreen; jeder geänderte Bereich geht als BGRA über die Grafik-Pipe in die Maschine. */
+const GFX = { win: null, sock: null, w: 0, h: 0, full: true, sent: 0, skipped: 0, cfg: null };
+function gfxClose() { const w = GFX.win; GFX.win = null; try { w && !w.isDestroyed() && w.destroy(); } catch (e) {} try { GFX.sock && GFX.sock.destroy(); } catch (e) {} GFX.sock = null; }
+function gfxSend(x, y, w, h, px, clear) { const s = GFX.sock; if (!s || s.destroyed) return false;
+  if (s.writableLength > 48 * 1024 * 1024) { GFX.skipped++; GFX.full = true; return false; }   // Maschine kommt nicht hinterher: Bild auslassen, danach ganzes Bild
+  const hd = Buffer.alloc(32); hd.write('FZG1', 0, 'ascii'); [x, y, w, h, GFX.w, GFX.h, clear ? 1 : 0].forEach((v, i) => hd.writeInt32LE(v | 0, 4 + i * 4));
+  s.write(hd); if (px && px.length) s.write(px); GFX.sent++; return true; }
+async function gfxOpen(cfg) {
+  gfxClose(); const f = ENGS.fmt || { w: 1920, h: 1080, fps: 50 }; GFX.w = f.w; GFX.h = f.h; GFX.full = true; GFX.cfg = cfg;
+  const r = await engRaw({ c: 'gfx', on: true, clear: 1 }); if (!r || !r.ok || !r.pipe) return { ok: false, error: (r && r.error) || 'Maschine kennt die Grafik-Ebene nicht (alte Version?)' };
+  await new Promise((ok, no) => { const net = require('net'); const s = net.connect(r.pipe); s.once('connect', () => { GFX.sock = s; ok(); }); s.once('error', no); s.on('close', () => { if (GFX.sock === s) GFX.sock = null; }); s.on('error', () => {}); }).catch(e => { log('Grafik-Pipe:', e.message); });
+  if (!GFX.sock) return { ok: false, error: 'Grafik-Pipe nicht erreichbar' };
+  const w = new BrowserWindow({ show: false, width: GFX.w, height: GFX.h, useContentSize: true, frame: false, transparent: true, backgroundColor: '#00000000', webPreferences: { offscreen: true, backgroundThrottling: false, contextIsolation: true, sandbox: true } });
+  GFX.win = w; w.webContents.setFrameRate(Math.max(10, Math.min(60, Math.round((f.fps || 50) * (f.inter ? 2 : 1)))));
+  w.webContents.on('paint', (e, dirty, image) => { try {
+    let img = image; const sz = img.getSize(); if (sz.width !== GFX.w || sz.height !== GFX.h) { img = img.resize({ width: GFX.w, height: GFX.h, quality: 'good' }); GFX.full = true; }
+    let d = GFX.full ? { x: 0, y: 0, width: GFX.w, height: GFX.h } : { x: dirty.x, y: dirty.y, width: dirty.width, height: dirty.height };
+    if (d.width * d.height > GFX.w * GFX.h * 0.6) d = { x: 0, y: 0, width: GFX.w, height: GFX.h };
+    const part = d.width === GFX.w && d.height === GFX.h ? img : img.crop(d); const px = part.toBitmap(); if (px.length !== d.width * d.height * 4) { GFX.full = true; return; }
+    if (gfxSend(d.x, d.y, d.width, d.height, px, false)) GFX.full = false; } catch (err) { log('Grafik-Ebene:', err.message); } });
+  w.webContents.on('render-process-gone', () => { log('Grafik-Seite abgestürzt – lade neu'); setTimeout(() => { if (GFX.win === w && !w.isDestroyed()) w.webContents.reload(); }, 500); });
+  w.loadURL(cfg.url).catch(e => log('Grafik-Seite:', e.message)); w.webContents.setAudioMuted(true); log('Grafik-Ebene an', GFX.w + 'x' + GFX.h, cfg.url.replace(/#.*$/, '#…'));
+  return { ok: true, w: GFX.w, h: GFX.h };
+}
 async function engCall(cmd) {
+  if (cmd.c === 'gfxwin') {   // { on, url } – url muss auf den lokalen Flitzi-Server zeigen
+    if (!cmd.on) { GFX.cfg = null; gfxClose(); if (ENG.sock) await engRaw({ c: 'gfx', on: false, clear: 1 }); return { ok: true, on: false }; }
+    if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; if (!isLocal(String(cmd.url || '').replace(/#.*$/, ''))) return { ok: false, error: 'Nur der lokale Flitzi-Server ist erlaubt' };
+    return gfxOpen({ url: String(cmd.url) }); }
+  if (cmd.c === 'gfxstat') return { ok: true, on: !!GFX.win, sent: GFX.sent, skipped: GFX.skipped, w: GFX.w, h: GFX.h, pipe: !!GFX.sock };
+
   /* nur „Starten“ (format/start) startet die Maschine – alle anderen Abfragen wecken eine gestoppte Maschine nicht auf */
   if (!ENG.sock) { if (cmd.c !== 'format' && cmd.c !== 'start') return { ok: false, error: 'Maschine läuft nicht', off: true }; await engStart(); }
   if ((cmd.c === 'winclose' || cmd.c === 'dlclose' || cmd.c === 'master' || cmd.c === 'delay') && ENGS.map.has(cmd.id)) cmd = Object.assign({}, cmd, { _orig: cmd.id, id: ENGS.map.get(cmd.id) });
   if (cmd.c === 'start') return { ok: true };
   const res = await engRaw(cmd); engTrack(cmd, res); return res;
 }
-ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
+ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; GFX.cfg = null; gfxClose(); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
 ipcMain.handle('fz-eng-has', () => !!engExe());
 ipcMain.handle('fz-eng-up', () => !!ENG.sock);
 app.on('before-quit', () => { ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });

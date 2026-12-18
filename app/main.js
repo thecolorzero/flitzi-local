@@ -218,14 +218,25 @@ const strMask = u => String(u || '').replace(/(\/\/[^/]+\/[^?]*\/)[^/?]+$/, '$1�
 function strArgs(S, e, enc) {
   const C = S.cfg, fps = e.fps || 50, g = String(Math.round(fps * 2)), vb = Math.max(500, Math.min(80000, +C.vb || (C.kind === 'file' ? 40000 : 6000))), ab = String(Math.max(64, Math.min(320, +C.ab || 160))) + 'k';
   const a = ['-hide_banner', '-loglevel', 'warning', '-nostats', '-progress', 'pipe:1', '-f', 'rawvideo', '-pix_fmt', 'uyvy422', '-video_size', `${e.w}x${e.h}`, '-framerate', String(fps), '-thread_queue_size', '64', '-i', e.pipe,
-    ...(C.audio ? ['-f', 'dshow', '-audio_buffer_size', '40', '-thread_queue_size', '512', '-i', 'audio=' + C.audio] : ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000']), '-map', '0:v', '-map', '1:a'];
-  const ad = Math.max(0, Math.min(2000, +C.adelay || 0)); if (C.audio) a.push('-af', (ad ? `adelay=${ad}|${ad},` : '') + 'aresample=async=1000', '-ac', '2');
+    ];
+  /* Ton: Regie (Musik/Videos, kommt als f32le über eine lokale TCP-Verbindung) und/oder Audio-Eingang des Rechners (DirectShow) */
+  const ins = []; if (C.regie && S.aport) { a.push('-f', 'f32le', '-ar', '48000', '-ac', '2', '-thread_queue_size', '512', '-i', `tcp://127.0.0.1:${S.aport}`); ins.push(ins.length + 1); }
+  if (C.audio) { a.push('-f', 'dshow', '-audio_buffer_size', '40', '-thread_queue_size', '512', '-i', 'audio=' + C.audio); ins.push(ins.length + 1); }
+  if (!ins.length) { a.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'); ins.push(1); }
+  const ad = Math.max(0, Math.min(2000, +C.adelay || 0)), pre = (ad ? `adelay=${ad}|${ad},` : '') + 'aresample=async=1000';
+  if (ins.length > 1) a.push('-filter_complex', `${ins.map((n, i) => `[${n}:a]aresample=async=1000,aformat=channel_layouts=stereo[a${i}]`).join(';')};${ins.map((n, i) => `[a${i}]`).join('')}amix=inputs=${ins.length}:duration=longest:dropout_transition=0:normalize=0${ad ? `,adelay=${ad}|${ad}` : ''}[aout]`, '-map', '0:v', '-map', '[aout]');
+  else { a.push('-map', '0:v', '-map', ins[0] + ':a'); if (C.regie || C.audio) a.push('-af', pre); } a.push('-ac', '2');
   if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', '-preset', C.kind === 'file' ? 'p5' : 'p4', '-tune', C.kind === 'file' ? 'hq' : 'll', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-bf', '2', '-profile:v', 'high', '-pix_fmt', 'yuv420p');
   else a.push('-c:v', 'h264_mf', '-rate_control', 'cbr', '-b:v', vb + 'k', '-g', g, '-pix_fmt', 'nv12');
   a.push('-c:a', 'aac', '-b:a', ab, '-ar', '48000');
   if (C.kind === 'file') a.push('-f', 'matroska', S.file); else if (C.kind === 'srt') a.push('-f', 'mpegts', C.url); else a.push('-flvflags', 'no_duration_filesize', '-f', 'flv', String(C.url || '').replace(/\/+$/, '') + (C.key ? '/' + C.key : ''));
   return a; }
+function strAudioSrv(S) { if (S.asrv) return Promise.resolve(); return new Promise(ok => { const net = require('net'); const srv = net.createServer(sock => { try { S.asock && S.asock.destroy(); } catch (e) {} S.asock = sock; sock.on('error', () => {}); sock.on('close', () => { if (S.asock === sock) S.asock = null; }); });
+  srv.listen(0, '127.0.0.1', () => { S.asrv = srv; S.aport = srv.address().port; ok(); }); srv.on('error', () => ok()); }); }
+ipcMain.on('fz-pcm', (e, f32) => { try { const b = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength); for (const S of STR.values()) if (S.cfg.regie && S.asock && !S.asock.destroyed && S.asock.writableLength < 2e6) { S.asock.write(b); S.alast = Date.now(); } } catch (err) {} });
+setInterval(() => { for (const S of STR.values()) if (S.cfg.regie && S.asock && !S.asock.destroyed && Date.now() - (S.alast || 0) > 120) { S.asock.write(Buffer.alloc(48000 * 0.02 * 2 * 4)); } }, 20);   // Regie still: Stille nachschieben, sonst hängt ffmpeg
 async function strRun(S) {
+  if (S.cfg.regie) await strAudioSrv(S);
   if (S.stop) return; const exe = await ffGet().catch(e => { S.state = 'error'; S.err = 'ffmpeg ließ sich nicht laden: ' + e.message; return null; }); if (!exe || S.stop) return;
   if (!S.encId) { const e = await engRaw({ c: 'enc', src: S.cfg.src | 0 }); if (!e || !e.ok) { S.state = 'error'; S.err = (e && e.error) || 'Encoder-Ausgang ging nicht'; return; } S.e = e; S.encId = e.win; }
   const args = strArgs(S, S.e, S.enc); S.state = 'start'; S.t0 = Date.now(); S.err = ''; S.prog = {}; log('Stream/Aufnahme', S.id, S.cfg.kind, S.enc, S.cfg.kind === 'file' ? S.file : strMask(S.cfg.url));
@@ -237,15 +248,15 @@ async function strRun(S) {
     S.state = 'retry'; S.restarts = (S.restarts || 0) + 1; setTimeout(() => strRun(S), S.cfg.kind === 'file' ? 1000 : 2000); });
   p.on('error', e => { S.err = e.message; }); }
 function strStop(S) { S.stop = true; S.state = 'stop'; const p = S.proc; if (p) { try { p.stdin.write('q'); } catch (e) {} setTimeout(() => { try { if (p.exitCode === null) p.kill(); } catch (e) {} }, 4000); }
-  if (S.encId && ENG.sock) setTimeout(() => engRaw({ c: 'encclose', id: S.encId }).catch(() => {}), 1500); STR.delete(S.id); }
+  if (S.encId && ENG.sock) setTimeout(() => engRaw({ c: 'encclose', id: S.encId }).catch(() => {}), 1500); setTimeout(() => { try { S.asock && S.asock.destroy(); S.asrv && S.asrv.close(); } catch (e) {} }, 5000); STR.delete(S.id); }
 async function engCall(cmd) {
   if (cmd.c === 'strstart') { if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; const C = cmd.cfg || {}; if (!['rtmp', 'srt', 'file'].includes(C.kind)) return { ok: false, error: 'Ziel fehlt' };
     if (C.kind !== 'file' && !/^(rtmps?|srt):\/\//i.test(String(C.url || ''))) return { ok: false, error: 'Adresse muss mit rtmp://, rtmps:// oder srt:// beginnen' };
-    const S = { id: 's' + (++strN), cfg: { kind: C.kind, url: String(C.url || ''), key: String(C.key || ''), vb: +C.vb || 0, ab: +C.ab || 0, src: C.src | 0, name: String(C.name || '').slice(0, 40), audio: String(C.audio || '').replace(/["\r\n]/g, '').slice(0, 200), adelay: +C.adelay || 0 }, enc: C.enc === 'mf' ? 'mf' : 'nvenc', state: 'load' };
+    const S = { id: 's' + (++strN), cfg: { kind: C.kind, url: String(C.url || ''), key: String(C.key || ''), vb: +C.vb || 0, ab: +C.ab || 0, src: C.src | 0, name: String(C.name || '').slice(0, 40), audio: String(C.audio || '').replace(/["\r\n]/g, '').slice(0, 200), adelay: +C.adelay || 0, regie: C.regie !== false }, enc: C.enc === 'mf' ? 'mf' : 'nvenc', state: 'load' };
     if (C.kind === 'file') { const dir = path.join(app.getPath('videos'), 'Flitzi'); fs.mkdirSync(dir, { recursive: true }); const d = new Date(), z = n => String(n).padStart(2, '0'); S.file = path.join(dir, `Aufnahme ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}-${z(d.getMinutes())}-${z(d.getSeconds())}.mkv`); }
     STR.set(S.id, S); strRun(S); return { ok: true, id: S.id, file: S.file || null }; }
   if (cmd.c === 'strstop') { const S = STR.get(cmd.id); if (S) strStop(S); return { ok: true }; }
-  if (cmd.c === 'strlist') return { ok: true, ff: !!ffExe(), loading: !!FF.busy, list: [...STR.values()].map(S => ({ id: S.id, kind: S.cfg.kind, name: S.cfg.name, url: S.cfg.kind === 'file' ? S.file : strMask(S.cfg.url), state: S.state, err: S.err || '', enc: S.enc, t0: S.t0 || 0, restarts: S.restarts || 0, fps: +(S.prog && S.prog.fps) || 0, kbps: parseFloat((S.prog && S.prog.bitrate) || 0) || 0, size: +(S.prog && S.prog.total_size) || 0, speed: (S.prog && S.prog.speed) || '' })) };
+  if (cmd.c === 'strlist') return { ok: true, regie: [...STR.values()].some(S => S.cfg.regie), ff: !!ffExe(), loading: !!FF.busy, list: [...STR.values()].map(S => ({ id: S.id, kind: S.cfg.kind, name: S.cfg.name, url: S.cfg.kind === 'file' ? S.file : strMask(S.cfg.url), state: S.state, err: S.err || '', enc: S.enc, t0: S.t0 || 0, restarts: S.restarts || 0, fps: +(S.prog && S.prog.fps) || 0, kbps: parseFloat((S.prog && S.prog.bitrate) || 0) || 0, size: +(S.prog && S.prog.total_size) || 0, speed: (S.prog && S.prog.speed) || '' })) };
   if (cmd.c === 'audiodevs') { const exe = await ffGet().catch(() => null); if (!exe) return { ok: false, error: 'ffmpeg fehlt' };
     return new Promise(ok => { require('child_process').execFile(exe, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], { windowsHide: true, timeout: 15000 }, (err, so, se) => {
       const L = []; for (const l of String(se || '').split(/\r?\n/)) { const m = l.match(/"([^"]+)"\s*\(audio\)/); if (m) L.push(m[1]); } ok({ ok: true, list: L }); }); }); }

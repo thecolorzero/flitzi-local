@@ -41,7 +41,7 @@ contextBridge.exposeInMainWorld('fzApp', {
     thumb: (which, w, h) => ENG.thumb(which, w, h), stats: () => ENG.stats(), error: () => ENG.error(), BARS: ENG.SRC_BARS, BLACK: ENG.SRC_BLACK
   } : null,
   /* Videomaschine als eigener Prozess (Direct3D 12): call({c:'…', …}) → Antwort; on(cb) für 'restart' */
-  eng: { call: cmd => ipcRenderer.invoke('fz-eng', cmd), has: () => ipcRenderer.invoke('fz-eng-has'), up: () => ipcRenderer.invoke('fz-eng-up'), on: cb => { const f = (e, ev) => cb(ev); ipcRenderer.on('fz-eng-event', f); return () => ipcRenderer.removeListener('fz-eng-event', f); } },
+  eng: { pcm: f32 => { if (f32 && f32.length && f32.length <= 48000) ipcRenderer.send('fz-pcm', f32); }, call: cmd => ipcRenderer.invoke('fz-eng', cmd), has: () => ipcRenderer.invoke('fz-eng-has'), up: () => ipcRenderer.invoke('fz-eng-up'), on: cb => { const f = (e, ev) => cb(ev); ipcRenderer.on('fz-eng-event', f); return () => ipcRenderer.removeListener('fz-eng-event', f); } },
   info: () => ipcRenderer.invoke('fz-info'),
   placeOut: (name, pos) => ipcRenderer.send('fz-place', { name: String(name), pos: Object.assign({}, pos) })
 });

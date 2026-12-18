@@ -40,6 +40,10 @@ jobs:
           if errorlevel 1 exit /b 1
           flitzi-engine.exe --test
           if errorlevel 1 exit /b 1
+      - name: Encoder-Test (Maschine → Pipe → ffmpeg)
+        working-directory: engine
+        shell: pwsh
+        run: ./test/enc-test.ps1
       - name: Flitzi-Server dazulegen
         shell: pwsh
         run: |

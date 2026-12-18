@@ -153,7 +153,16 @@ function engStart() {
 }
 /* Zustand merken, damit die Maschine nach einem Absturz genau so weiterläuft (Format, Eingänge, Ausgänge mit Sync, Programm/Vorschau) */
 const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null };
+// Ton-Einstellungen der Maschine (je Eingang Pegel/Stumm/Ton-folgt-Bild/Kanalpaar/Delay, Summe, Testton) bleiben auch über App-Neustarts erhalten
+const ATON = { in: {}, g: {} }; try { Object.assign(ATON, JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'maschinenton.json'), 'utf8'))); } catch (e) {}
+function atonSave() { try { fs.writeFileSync(path.join(app.getPath('userData'), 'maschinenton.json'), JSON.stringify(ATON)); } catch (e) {} }
+function atonApply(i) { const x = ATON.in[i]; if (x && Object.keys(x).length) engRaw(Object.assign({ c: 'audio', i }, x)).catch(() => {}); }
 function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
+  if (c === 'audio') { const K = ['gain', 'mute', 'afv', 'pair', 'delay']; let ch = false;
+    if (cmd.i != null && cmd.i >= 0) { const x = ATON.in[cmd.i] || (ATON.in[cmd.i] = {}); for (const k of K) if (k in cmd) { x[k] = cmd[k]; ch = true; } }
+    for (const k of ['master', 'tone']) if (k in cmd) { ATON.g[k] = cmd[k]; ch = true; } if (ch) atonSave(); return; }
+  if (c === 'open') setTimeout(() => atonApply(cmd.i), 50);
+  if (c === 'format' && Object.keys(ATON.g).length) setTimeout(() => engRaw(Object.assign({ c: 'audio' }, ATON.g)).catch(() => {}), 50);
   if (c === 'format') { ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter }; if (GFX.cfg && (GFX.w !== cmd.w || GFX.h !== cmd.h)) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 300); }
   else if (c === 'dlout') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.dls.set(res.win, { dev: cmd.dev, master: !!cmd.master, src: cmd.src | 0 }); ENGS.map.set(res.win, res.win); }
   else if (c === 'dlclose') ENGS.dls.delete(cmd._orig || cmd.id);
@@ -229,7 +238,7 @@ function strArgs(S, e, enc) {
   return a; }
 /* ---------- Ton-Bus: Regie-Ton (aus dem Browser) + Audio-Eingang (DirectShow über ffmpeg) → mischen → Delay (bis 20 s, live einstellbar) → alle Encoder ----------
    Takt: Uhr des Rechners (48 kHz). Hängt eine Quelle hinterher oder läuft voraus, wird nachgefüllt bzw. gekürzt (höchstens 250 ms Vorrat). */
-const AB = { cfg: { dev: '', regie: true, delay: 0, gain: 1 }, port: 0, srv: null, clients: new Set(), q: { regie: [], dev: [] }, qn: { regie: 0, dev: 0 }, dl: new Float32Array(48000 * 2 * 21), wp: 0, t0: 0, made: 0, level: 0, lvlR: 0, lvlD: 0, devProc: null, devErr: '', listenT: 0 };
+const AB = { cfg: { dev: '', regie: true, eng: true, delay: 0, gain: 1 }, port: 0, srv: null, clients: new Set(), q: { regie: [], dev: [], eng: [] }, qn: { regie: 0, dev: 0, eng: 0 }, lvlE: 0, engSock: null, dl: new Float32Array(48000 * 2 * 21), wp: 0, t0: 0, made: 0, level: 0, lvlR: 0, lvlD: 0, devProc: null, devErr: '', listenT: 0 };
 try { Object.assign(AB.cfg, JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'tonbus.json'), 'utf8'))); } catch (e) {}
 function abSave() { try { fs.writeFileSync(path.join(app.getPath('userData'), 'tonbus.json'), JSON.stringify(AB.cfg)); } catch (e) {} }
 function abStart() { if (AB.srv) return Promise.resolve(); return new Promise(ok => { const net = require('net'); const srv = net.createServer(sock => { sock.setNoDelay(true); AB.clients.add(sock); sock.on('error', () => {}); sock.on('close', () => AB.clients.delete(sock)); });
@@ -237,6 +246,14 @@ function abStart() { if (AB.srv) return Promise.resolve(); return new Promise(ok
 function abPush(k, f32) { AB.q[k].push(f32); AB.qn[k] += f32.length; while (AB.qn[k] > 48000 * 2 * 0.25) { const x = AB.q[k].shift(); AB.qn[k] -= x.length; } }   // Vorrat begrenzen (Uhrenabweichung)
 function abPull(k, n, out) { let i = 0; const Q = AB.q[k]; while (i < n && Q.length) { const x = Q[0]; const m = Math.min(n - i, x.length); for (let j = 0; j < m; j++) out[i + j] += x[j] * AB.cfg.gain; if (m === x.length) Q.shift(); else Q[0] = x.subarray(m); AB.qn[k] -= m; i += m; } return i; }
 ipcMain.on('fz-pcm', (e, f32) => { if (AB.cfg.regie && (AB.clients.size || Date.now() < AB.listenT)) abPush('regie', f32 instanceof Float32Array ? f32 : new Float32Array(f32)); });
+// Ton der Videomaschine (SDI-Eingänge, Ton folgt Bild) über deren Ton-Pipe holen – nur solange jemand zuhört
+function abEng() { const want = !!AB.cfg.eng && !!ENG.sock && (AB.clients.size > 0 || Date.now() < AB.listenT);
+  if (!want) { if (AB.engSock) { try { AB.engSock.destroy(); } catch (e) {} AB.engSock = null; } return; } if (AB.engSock) return;
+  const net = require('net'); const s = net.connect('\\\\.\\pipe\\' + ENG_PIPE + '-aud'); AB.engSock = s; let rest = null;
+  s.on('data', d => { if (rest) { d = Buffer.concat([rest, d]); rest = null; } const n = d.length & ~3; if (n < d.length) rest = Buffer.from(d.subarray(n)); if (!n) return;
+    const f = new Float32Array(n / 4); Buffer.from(d.subarray(0, n)).copy(Buffer.from(f.buffer)); abPush('eng', f); });
+  const end = () => { if (AB.engSock === s) AB.engSock = null; }; s.on('error', end); s.on('close', end); }
+setInterval(abEng, 1000);
 function abDev() { const want = !!AB.cfg.dev && (AB.clients.size > 0 || Date.now() < AB.listenT); const exe = ffExe();
   if (!want || !exe) { if (AB.devProc) { try { AB.devProc.kill(); } catch (e) {} AB.devProc = null; } return; }
   if (AB.devProc && AB.devProc._dev === AB.cfg.dev) return; if (AB.devProc) { try { AB.devProc.kill(); } catch (e) {} }
@@ -245,10 +262,10 @@ function abDev() { const want = !!AB.cfg.dev && (AB.clients.size > 0 || Date.now
   p.stderr.on('data', d => { AB.devErr = String(d).trim().split(/\r?\n/).pop().slice(0, 160); }); p.on('exit', () => { if (AB.devProc === p) { AB.devProc = null; } }); log('Ton-Bus: Audio-Eingang', AB.cfg.dev); }
 setInterval(abDev, 1000);
 setInterval(() => { if (!AB.srv) return; const due = Number((process.hrtime.bigint() - AB.t0) / 1000n) * 48 / 1000 | 0; let n = due - AB.made; if (n <= 0) return; if (n > 4800) { AB.made = due - 480; n = 480; }   // 48 Proben je ms
-  const fr = new Float32Array(n * 2); let pr = 0, pd = 0; if (AB.cfg.regie) pr = abPull('regie', n * 2, fr); if (AB.cfg.dev) pd = abPull('dev', n * 2, fr);
+  const fr = new Float32Array(n * 2); let pr = 0, pd = 0; if (AB.cfg.regie) pr = abPull('regie', n * 2, fr); if (AB.cfg.dev) pd = abPull('dev', n * 2, fr); let pe = 0; if (AB.cfg.eng) pe = abPull('eng', n * 2, fr);
   const D = AB.dl, L = D.length, dS = Math.max(0, Math.min(20000, +AB.cfg.delay || 0)) * 96 | 0, out = new Float32Array(n * 2); let pk = 0;
   for (let i = 0; i < n * 2; i++) { D[AB.wp] = fr[i]; let rp = AB.wp - (dS & ~1); if (rp < 0) rp += L; const v = D[rp]; out[i] = v; const a = v < 0 ? -v : v; if (a > pk) pk = a; AB.wp = (AB.wp + 1) % L; }
-  AB.made += n; AB.level = Math.max(pk, AB.level * 0.9); AB.lvlR = pr ? Math.max(AB.lvlR * 0.9, 0.01) : AB.lvlR * 0.9; AB.lvlD = pd ? Math.max(AB.lvlD * 0.9, 0.01) : AB.lvlD * 0.9;
+  AB.made += n; AB.level = Math.max(pk, AB.level * 0.9); AB.lvlR = pr ? Math.max(AB.lvlR * 0.9, 0.01) : AB.lvlR * 0.9; AB.lvlD = pd ? Math.max(AB.lvlD * 0.9, 0.01) : AB.lvlD * 0.9; AB.lvlE = pe ? Math.max(AB.lvlE * 0.9, 0.01) : AB.lvlE * 0.9;
   if (AB.clients.size) { const b = Buffer.from(out.buffer); for (const c of AB.clients) if (!c.destroyed && c.writableLength < 4e6) c.write(b); } }, 5);
 async function strRun(S) {
   await abStart();
@@ -308,9 +325,9 @@ async function engCall(cmd) {
     return new Promise(ok => { require('child_process').execFile(exe, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], { windowsHide: true, timeout: 15000 }, (err, so, se) => {
       const L = []; for (const l of String(se || '').split(/\r?\n/)) { const m = l.match(/"([^"]+)"\s*\(audio\)/); if (m) L.push(m[1]); } ok({ ok: true, list: L }); }); }); }
   if (cmd.c === 'abus') {   // Ton-Bus lesen/setzen: { dev, regie, delay(ms), gain, listen }
-    if (cmd.set) { const x = cmd.set; if ('dev' in x) AB.cfg.dev = String(x.dev || '').replace(/["\r\n]/g, '').slice(0, 200); if ('regie' in x) AB.cfg.regie = !!x.regie; if ('delay' in x) AB.cfg.delay = Math.max(0, Math.min(20000, Math.round(+x.delay || 0))); if ('gain' in x) AB.cfg.gain = Math.max(0, Math.min(4, +x.gain || 0)); abSave(); }
-    if (cmd.listen) { AB.listenT = Date.now() + 6000; await abStart(); abDev(); if (cmd.listen && AB.cfg.dev && !ffExe()) ffGet().catch(() => {}); }
-    return { ok: true, cfg: AB.cfg, level: AB.level, regie: AB.lvlR > 0.005, dev: AB.lvlD > 0.005, devErr: AB.devErr, encoders: AB.clients.size, ff: !!ffExe() }; }
+    if (cmd.set) { const x = cmd.set; if ('dev' in x) AB.cfg.dev = String(x.dev || '').replace(/["\r\n]/g, '').slice(0, 200); if ('regie' in x) AB.cfg.regie = !!x.regie; if ('eng' in x) AB.cfg.eng = !!x.eng; if ('delay' in x) AB.cfg.delay = Math.max(0, Math.min(20000, Math.round(+x.delay || 0))); if ('gain' in x) AB.cfg.gain = Math.max(0, Math.min(4, +x.gain || 0)); abSave(); }
+    if (cmd.listen) { AB.listenT = Date.now() + 6000; await abStart(); abDev(); abEng(); if (cmd.listen && AB.cfg.dev && !ffExe()) ffGet().catch(() => {}); }
+    return { ok: true, cfg: AB.cfg, level: AB.level, regie: AB.lvlR > 0.005, dev: AB.lvlD > 0.005, eng: AB.lvlE > 0.005, engOn: !!AB.engSock, devErr: AB.devErr, encoders: AB.clients.size, ff: !!ffExe() }; }
   if (cmd.c === 'syncmeasure') return syncMeasure(+cmd.sec || 6, cmd.src | 0);
   if (cmd.c === 'strshow') { if (cmd.file) shell.showItemInFolder(String(cmd.file)); return { ok: true }; }
 

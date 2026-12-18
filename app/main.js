@@ -218,7 +218,8 @@ const strMask = u => String(u || '').replace(/(\/\/[^/]+\/[^?]*\/)[^/?]+$/, '$1�
 function strArgs(S, e, enc) {
   const C = S.cfg, fps = e.fps || 50, g = String(Math.round(fps * 2)), vb = Math.max(500, Math.min(80000, +C.vb || (C.kind === 'file' ? 40000 : 6000))), ab = String(Math.max(64, Math.min(320, +C.ab || 160))) + 'k';
   const a = ['-hide_banner', '-loglevel', 'warning', '-nostats', '-progress', 'pipe:1', '-f', 'rawvideo', '-pix_fmt', 'uyvy422', '-video_size', `${e.w}x${e.h}`, '-framerate', String(fps), '-thread_queue_size', '64', '-i', e.pipe,
-    '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000', '-map', '0:v', '-map', '1:a'];
+    ...(C.audio ? ['-f', 'dshow', '-audio_buffer_size', '40', '-thread_queue_size', '512', '-i', 'audio=' + C.audio] : ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000']), '-map', '0:v', '-map', '1:a'];
+  const ad = Math.max(0, Math.min(2000, +C.adelay || 0)); if (C.audio) a.push('-af', (ad ? `adelay=${ad}|${ad},` : '') + 'aresample=async=1000', '-ac', '2');
   if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', '-preset', C.kind === 'file' ? 'p5' : 'p4', '-tune', C.kind === 'file' ? 'hq' : 'll', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-bf', '2', '-profile:v', 'high', '-pix_fmt', 'yuv420p');
   else a.push('-c:v', 'h264_mf', '-rate_control', 'cbr', '-b:v', vb + 'k', '-g', g, '-pix_fmt', 'nv12');
   a.push('-c:a', 'aac', '-b:a', ab, '-ar', '48000');
@@ -240,11 +241,14 @@ function strStop(S) { S.stop = true; S.state = 'stop'; const p = S.proc; if (p) 
 async function engCall(cmd) {
   if (cmd.c === 'strstart') { if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; const C = cmd.cfg || {}; if (!['rtmp', 'srt', 'file'].includes(C.kind)) return { ok: false, error: 'Ziel fehlt' };
     if (C.kind !== 'file' && !/^(rtmps?|srt):\/\//i.test(String(C.url || ''))) return { ok: false, error: 'Adresse muss mit rtmp://, rtmps:// oder srt:// beginnen' };
-    const S = { id: 's' + (++strN), cfg: { kind: C.kind, url: String(C.url || ''), key: String(C.key || ''), vb: +C.vb || 0, ab: +C.ab || 0, src: C.src | 0, name: String(C.name || '').slice(0, 40) }, enc: C.enc === 'mf' ? 'mf' : 'nvenc', state: 'load' };
+    const S = { id: 's' + (++strN), cfg: { kind: C.kind, url: String(C.url || ''), key: String(C.key || ''), vb: +C.vb || 0, ab: +C.ab || 0, src: C.src | 0, name: String(C.name || '').slice(0, 40), audio: String(C.audio || '').replace(/["\r\n]/g, '').slice(0, 200), adelay: +C.adelay || 0 }, enc: C.enc === 'mf' ? 'mf' : 'nvenc', state: 'load' };
     if (C.kind === 'file') { const dir = path.join(app.getPath('videos'), 'Flitzi'); fs.mkdirSync(dir, { recursive: true }); const d = new Date(), z = n => String(n).padStart(2, '0'); S.file = path.join(dir, `Aufnahme ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}-${z(d.getMinutes())}-${z(d.getSeconds())}.mkv`); }
     STR.set(S.id, S); strRun(S); return { ok: true, id: S.id, file: S.file || null }; }
   if (cmd.c === 'strstop') { const S = STR.get(cmd.id); if (S) strStop(S); return { ok: true }; }
   if (cmd.c === 'strlist') return { ok: true, ff: !!ffExe(), loading: !!FF.busy, list: [...STR.values()].map(S => ({ id: S.id, kind: S.cfg.kind, name: S.cfg.name, url: S.cfg.kind === 'file' ? S.file : strMask(S.cfg.url), state: S.state, err: S.err || '', enc: S.enc, t0: S.t0 || 0, restarts: S.restarts || 0, fps: +(S.prog && S.prog.fps) || 0, kbps: parseFloat((S.prog && S.prog.bitrate) || 0) || 0, size: +(S.prog && S.prog.total_size) || 0, speed: (S.prog && S.prog.speed) || '' })) };
+  if (cmd.c === 'audiodevs') { const exe = await ffGet().catch(() => null); if (!exe) return { ok: false, error: 'ffmpeg fehlt' };
+    return new Promise(ok => { require('child_process').execFile(exe, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], { windowsHide: true, timeout: 15000 }, (err, so, se) => {
+      const L = []; for (const l of String(se || '').split(/\r?\n/)) { const m = l.match(/"([^"]+)"\s*\(audio\)/); if (m) L.push(m[1]); } ok({ ok: true, list: L }); }); }); }
   if (cmd.c === 'strshow') { if (cmd.file) shell.showItemInFolder(String(cmd.file)); return { ok: true }; }
 
   if (cmd.c === 'gfxwin') {   // { on, url } – url muss auf den lokalen Flitzi-Server zeigen

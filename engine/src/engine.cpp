@@ -864,7 +864,7 @@ static bool readAll(HANDLE p, OVERLAPPED& ov, uint8_t* d, size_t n) {
     if (!ok || rd == 0) return false; d += rd; n -= rd; } return true; }
 static void audPipe(std::wstring name) {   // Programm-Ton der Maschine als f32le Stereo 48 kHz (für Streams/Aufnahme über den Ton-Bus der App)
   while (gRun) {
-    HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 20, 0, 0, nullptr);
+    HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 20, 1 << 12, 0, nullptr);   // DUPLEX: siehe Grafik-Pipe
     if (p == INVALID_HANDLE_VALUE) { Sleep(200); continue; }
     if (!ConnectNamedPipe(p, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) { CloseHandle(p); Sleep(100); continue; }
     { std::lock_guard<std::mutex> l(gAudM); gAudQ.clear(); } gAudConn = true; logf("Ton-Pipe verbunden");
@@ -876,7 +876,8 @@ static void audPipe(std::wstring name) {   // Programm-Ton der Maschine als f32l
 static void gfxPipe(std::wstring name) {
   std::vector<uint8_t> buf;
   while (gRun) {
-    HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 1 << 24, 0, nullptr);
+    // DUPLEX statt nur Eingang: Node/libuv (net.connect) öffnet Pipes zum Lesen und Schreiben – bei einer reinen Eingangs-Pipe bekommt es nur Schreibrechte und schließt sofort wieder (Fehler 18.12.: „verbunden … getrennt“ nach 5 ms)
+    HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 24, 0, nullptr);
     if (p == INVALID_HANDLE_VALUE) { Sleep(200); continue; }
     OVERLAPPED ov = {}; ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); ConnectNamedPipe(p, &ov);
     if (GetLastError() == ERROR_IO_PENDING) { while (gRun && WaitForSingleObject(ov.hEvent, 200) == WAIT_TIMEOUT) {} } if (!gRun) { CloseHandle(ov.hEvent); CloseHandle(p); break; }

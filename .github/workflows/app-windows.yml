@@ -44,6 +44,10 @@ jobs:
         working-directory: engine
         shell: pwsh
         run: ./test/enc-test.ps1
+      - name: App-Wege (Grafik-Pipe, Aufnahme wie main.js, Ton-Pipe)
+        working-directory: engine
+        shell: pwsh
+        run: node test/app-path-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
       - name: Flitzi-Server dazulegen
         shell: pwsh
         run: |

@@ -639,7 +639,7 @@ static int selfTest() {
   gPgm = SRC_BARS; std::atomic<int> res{-1};
   std::thread t([&] { Sleep(600); std::mutex m; std::condition_variable cv; std::string out; bool d = false; JObj o; jparse("{\"c\":\"probe\",\"pts\":[0.03,0.3,0.74,0.3,0.88,0.3]}", o);
     std::string imm = handle(o, [&](std::string s) { std::lock_guard<std::mutex> l(m); out = s; d = true; cv.notify_one(); }); (void)imm;
-    std::unique_lock<std::mutex> l(m); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; }); printf("Prüfpunkte: %s\n", out.c_str());
+    std::unique_lock<std::mutex> l(m); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; }); printf("Prüfpunkte: %s\n", out.c_str()); l.unlock();
     JObj st; jparse("{\"c\":\"stats\"}", st); Sleep(1200); printf("Messwerte: %s\n", handle(st, nullptr).c_str());
     bool ok = out.find("[191,191,191],[191,0,0],[0,0,191]") != std::string::npos;
     // Grafik-Ebene: halb deckendes Weiß (vormultipliziert 128,128,128,128) links oben → Grau 191 wird ~223

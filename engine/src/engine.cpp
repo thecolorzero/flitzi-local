@@ -425,7 +425,7 @@ static void gfxUpload() {   // geänderten Bereich der CPU-Kopie in die GPU-Text
   barrier(gG.tex.r, gG.tex.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 static void gfxWrite(int x, int y, int w, int h, int W, int H, const uint8_t* px, bool clear) {   // von der Grafik-Pipe (anderer Faden)
-  std::lock_guard<std::mutex> l(gG.m); if (gG.w != W || gG.h != H) { gG.w = W; gG.h = H; gG.cpu.assign((size_t)W * H * 4, 0); x = 0; y = 0; if (!clear && (w != W || h != H)) { w = 0; h = 0; } clear = clear || !w; }
+  std::lock_guard<std::mutex> l(gG.m); if (gG.w != W || gG.h != H) { gG.w = W; gG.h = H; gG.cpu.assign((size_t)W * H * 4, 0); gG.dirty = false; }   // neue Größe: leer anlegen, dann den geschickten Bereich eintragen
   if (clear) { std::fill(gG.cpu.begin(), gG.cpu.end(), 0); x = 0; y = 0; w = W; h = H; px = nullptr; }
   x = std::max(0, x); y = std::max(0, y); int x1 = std::min(W, x + w), y1 = std::min(H, y + h); if (x1 <= x || y1 <= y) return;
   if (px) for (int r = y; r < y1; r++) memcpy(gG.cpu.data() + ((size_t)r * W + x) * 4, px + ((size_t)(r - y) * w) * 4, (size_t)(x1 - x) * 4);

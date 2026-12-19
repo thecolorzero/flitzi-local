@@ -99,7 +99,7 @@ static void ndiMix(int N, float (*vis)(int)) {   // Ton der NDI-Eingänge über 
     busIn(SRC_NDI0 + k, t.data(), N, g); I->pkL = std::max(pl, I->pkL * 0.85f); I->pkR = std::max(pr, I->pkR * 0.85f); } }
 
 /* ---------- Sender ---------- */
-struct NdiOut { int id = 0; std::string name; int src = 0; int abus = -1; NDIlib_send_instance_t s = nullptr; bool dead = false; int w = 0, h = 0;   // abus: -1 Summe, 0–3 Aux 1–4 (z. B. N-1 für den Videocall)
+struct NdiOut { Crop crop; int id = 0; std::string name; int src = 0; int abus = -1; NDIlib_send_instance_t s = nullptr; bool dead = false; int w = 0, h = 0;   // abus: -1 Summe, 0–3 Aux 1–4 (z. B. N-1 für den Videocall)
   DOut dly; Tex uyvy; ID3D12Resource* rb[FRAMES] = {}; bool rbFull[FRAMES] = {}; UINT pitch = 0;
   std::mutex m; std::condition_variable cv; std::deque<std::vector<uint8_t>*> q; std::vector<std::vector<uint8_t>*> pool; std::deque<float> aq; std::atomic<bool> run{true}; std::thread th;
   std::atomic<uint64_t> sent{0}, dropped{0}; std::atomic<int> conns{0}; };
@@ -129,12 +129,13 @@ static void ndiOutClose(int id) { NdiOut* O = nullptr; { std::lock_guard<std::mu
     std::thread([O] { O->run = false; O->cv.notify_all(); if (O->th.joinable()) O->th.join(); gNdi->send_destroy(O->s); for (auto* b : O->q) delete b; for (auto* b : O->pool) delete b; delete O; }).detach(); });
   logf("NDI-Sender %d: geschlossen", id); }
 static void ndiRecord() {   // nach compose: Quelle als UYVY packen und in den Lese-Puffer dieses Platzes kopieren
-  std::lock_guard<std::mutex> lk(gNdiOutM); for (auto& kv : gNdiOut) { NdiOut* O = kv.second; if (O->dead || O->conns <= 0) continue; Tex* S = srcTex(O->src, 0, O->dly); if (!S) continue; int w = pgm.w, h = pgm.h;
+  std::lock_guard<std::mutex> lk(gNdiOutM); for (auto& kv : gNdiOut) { NdiOut* O = kv.second; if (O->dead || O->conns <= 0) continue; Tex* S = srcTex(O->src, 0, O->dly); if (!S) continue;
+    Crop cf = O->crop; cf.mode = 1; int w = std::max(2, (int)std::lround(S->w * std::min(1.f, cf.w))) & ~1, h = std::max(2, (int)std::lround(S->h * std::min(1.f, cf.h))) & ~1;   // Sender hat genau die Größe seines Ausschnitts (1:1)
     if (O->w != w || O->h != h || !O->uyvy.r) { flushGpu(); rel(O->uyvy.r); for (auto& r : O->rb) rel(r); mkTex(O->uyvy, w / 2, h, -1, RTV_NDI0 + NDI_N + (O->id % 8), D3D12_RESOURCE_STATE_RENDER_TARGET);
       O->pitch = ((UINT)w * 2 + 255) & ~255u; for (int s = 0; s < FRAMES; s++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)O->pitch * h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&O->rb[s]); O->rbFull[s] = false; }
       O->w = w; O->h = h; }
-    barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_RENDER_TARGET); packDraw(O->uyvy, S, false, w / 2, w, h); barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_RENDER_TARGET); packDraw(O->uyvy, S, false, w / 2, w, h, &cf); barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION sl = {}; sl.pResource = O->uyvy.r; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     D3D12_TEXTURE_COPY_LOCATION dl = {}; dl.pResource = O->rb[fi]; dl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dl.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)(w / 2), (UINT)h, 1, O->pitch};
     cl->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr); O->rbFull[fi] = true; }
@@ -168,6 +169,6 @@ static std::string ndiHandle(const std::string& c, const JObj& o) {
     for (int k = 0; k < NDI_N; k++) { NdiIn* I = gNdiIn[k]; if (!I) continue; if (!f) a += ","; f = false; int st = I->st;
       a += JW().n("k", k).n("src", SRC_NDI0 + k).t("name", I->name).t("source", I->src).t("state", st == 2 ? "läuft" : st == 1 ? "wartet auf Signal" : st == 3 ? "fehler" : "aus").t("error", I->err).n("w", I->w).n("h", I->h).n("fps", std::lround(I->fps * 100) / 100.0)
         .n("frames", (double)I->frames).b("audio", I->hasAudio).n("L", std::lround(20 * std::log10(std::max(1e-6f, I->pkL)))).n("R", std::lround(20 * std::log10(std::max(1e-6f, I->pkR)))).n("gain", std::lround(20 * std::log10(std::max(1e-6f, I->gain.load())) * 10) / 10.0).b("mute", I->mute).b("afv", I->afv).done(); }
-    std::string b = "["; f = true; std::lock_guard<std::mutex> lk(gNdiOutM); for (auto& kv : gNdiOut) { NdiOut* O = kv.second; if (!f) b += ","; f = false; b += JW().n("out", O->id).t("name", O->name).n("src", O->src).n("audio", O->abus).n("conns", O->conns).n("sent", (double)O->sent).n("dropped", (double)O->dropped).done(); }
+    std::string b = "["; f = true; std::lock_guard<std::mutex> lk(gNdiOutM); for (auto& kv : gNdiOut) { NdiOut* O = kv.second; if (!f) b += ","; f = false; b += JW().n("out", O->id).t("name", O->name).n("src", O->src).k("crop").raw(cropJson(O->crop)).n("audio", O->abus).n("conns", O->conns).n("sent", (double)O->sent).n("dropped", (double)O->dropped).done(); }
     return JW().b("ok", true).b("avail", gNdiOk == 1).t("error", gNdiOk == 0 ? gNdiErr : "").k("ins").raw(a + "]").k("outs").raw(b + "]").done(); }
   return JW().b("ok", false).t("error", "unbekannt").done(); }

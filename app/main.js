@@ -262,6 +262,7 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
   else if (c === 'open') ENGS.inputs.add(cmd.i); else if (c === 'close') ENGS.inputs.delete(cmd.i);
   else if (c === 'win') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.wins.set(res.win, { mon: cmd.mon, which: cmd.which, master: !!cmd.master }); ENGS.map.set(res.win, res.win); }
   else if (c === 'winclose') ENGS.wins.delete(cmd._orig || cmd.id);
+  else if (c === 'map' && cmd.win != null) { const id = cmd._orig || cmd.win, w = ENGS.wins.get(id) || ENGS.dls.get(id); if (w) w.crop = { x: cmd.x, y: cmd.y, w: cmd.w, h: cmd.h, mode: cmd.mode | 0 }; }   // Feed-Mapping: Ausschnitt merken
   else if (c === 'state') { ENGS.pgm = res.program; ENGS.pvw = res.preview; }
   else if (c === 'cut') ENGS.pgm = cmd.src; else if (c === 'pvw') ENGS.pvw = cmd.src; }
 /* Player nach einem Maschinen-Absturz: gleiche Datei, gleicher Platz, an der letzten Stelle weiter (wie vMix nach einem Neustart) */
@@ -280,8 +281,8 @@ setInterval(async () => { if (!ENG.sock || !ENGS.pl.size) return; const r = awai
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
   await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }
   if (Object.keys(ATON.g).length) await engRaw(Object.assign({ c: 'audio' }, ATON.g)); await notPush().catch(() => {});
-  for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); } }
-  for (const [orig, d] of ENGS.dls) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0 }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); } }
+  for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); if (w.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, w.crop)); } }
+  for (const [orig, d] of ENGS.dls) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0 }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); if (d.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, d.crop)); } }
   if (ENGS.pgm != null) await engRaw({ c: 'cut', src: ENGS.pgm }); for (const p of Object.values(ENGS.pip || {})) await engRaw(p); if (ENGS.pvw != null) await engRaw({ c: 'pvw', src: ENGS.pvw });
   await plRestore();
   if (GFX.cfg) await gfxOpen(GFX.cfg).catch(() => {});
@@ -510,6 +511,7 @@ async function engCall(cmd) {
   /* nur „Starten“ (format/start) startet die Maschine – alle anderen Abfragen wecken eine gestoppte Maschine nicht auf */
   if (!ENG.sock) { if (cmd.c !== 'format' && cmd.c !== 'start') return { ok: false, error: 'Maschine läuft nicht', off: true }; await engStart(); }
   if ((cmd.c === 'winclose' || cmd.c === 'dlclose' || cmd.c === 'master' || cmd.c === 'delay' || cmd.c === 'src') && ENGS.map.has(cmd.id)) cmd = Object.assign({}, cmd, { _orig: cmd.id, id: ENGS.map.get(cmd.id) });
+  if (cmd.c === 'map' && cmd.win != null && ENGS.map.has(cmd.win)) cmd = Object.assign({}, cmd, { _orig: cmd.win, win: ENGS.map.get(cmd.win) });
   if (cmd.c === 'start') return { ok: true };
   const res = await engRaw(cmd, cmd.c === 'asio' || cmd.c === 'asiolist' ? 20000 : undefined); engTrack(cmd, res); return res;
 }

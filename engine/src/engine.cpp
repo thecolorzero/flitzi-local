@@ -217,10 +217,26 @@ static void draw(D3D12_CPU_DESCRIPTOR_HANDLE target, int tw, int th, int srv, ID
   cl->SetPipelineState(pso); CB c = {{x, y, w, h}, {gUvr[0], gUvr[1], gUvr[2], gUvr[3]}, alpha, wipe, srcW, gPad}; gPad = 0; gUvr[0] = 0; gUvr[1] = 0; gUvr[2] = 1; gUvr[3] = 1; cl->SetGraphicsRoot32BitConstants(0, 12, &c, 0); cl->SetGraphicsRootDescriptorTable(1, srvGpu(srv < 0 ? SRV_NULL : srv));
   cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); cl->DrawInstanced(4, 1, 0, 0);
 }
+/* Feed-Mapping: jeder Ausgang zeigt einen Ausschnitt der Leinwand (Program/Quelle), wie bei disguise/Watchout/Resolume.
+   x/y/w/h: Ausschnitt in Anteilen der Leinwand. mode 0 = einpassen (Seitenverhältnis bleibt, Rand schwarz), 1 = füllen (strecken),
+   2 = 1:1 (keine Skalierung: Pixel für Pixel, mittig; größere Ausschnitte werden mittig beschnitten). */
+struct Crop { float x = 0, y = 0, w = 1, h = 1; int mode = 0; bool full() const { return x <= 0 && y <= 0 && w >= 1 && h >= 1 && mode == 0; } };
+static void fit(int sw, int sh, int dw, int dh, float& x, float& y, float& w, float& h);
+static void cropRect(const Crop& c, int sw, int sh, int dw, int dh, float& x, float& y, float& w, float& h);
+static std::string cropJson(const Crop& c);
 static void fit(int sw, int sh, int dw, int dh, float& x, float& y, float& w, float& h) {
   x = 0; y = 0; w = 1; h = 1; if (sw <= 0 || sh <= 0) return; double a = (double)sw / sh, b = (double)dw / dh;
   if (a > b + 0.01) { h = (float)(b / a); y = (1 - h) / 2; } else if (a < b - 0.01) { w = (float)(a / b); x = (1 - w) / 2; }
 }
+static void cropRect(const Crop& c, int sw, int sh, int dw, int dh, float& x, float& y, float& w, float& h) {   // setzt gUvr für den nächsten draw
+  float ux = std::max(0.f, std::min(1.f, c.x)), uy = std::max(0.f, std::min(1.f, c.y)), uw = std::max(0.001f, std::min(1.f - ux, c.w)), uh = std::max(0.001f, std::min(1.f - uy, c.h));
+  int cw = std::max(1, (int)std::lround(sw * uw)), ch = std::max(1, (int)std::lround(sh * uh));
+  if (c.mode == 1) { x = 0; y = 0; w = 1; h = 1; }
+  else if (c.mode == 2) { w = std::min(1.f, (float)cw / dw); h = std::min(1.f, (float)ch / dh); x = (1 - w) / 2; y = (1 - h) / 2;
+    if (cw > dw) { float k = (float)dw / cw; ux += uw * (1 - k) / 2; uw *= k; } if (ch > dh) { float k = (float)dh / ch; uy += uh * (1 - k) / 2; uh *= k; } }
+  else fit(cw, ch, dw, dh, x, y, w, h);
+  gUvr[0] = ux; gUvr[1] = uy; gUvr[2] = uw; gUvr[3] = uh; }
+static std::string cropJson(const Crop& c) { return JW().n("x", c.x).n("y", c.y).n("w", c.w).n("h", c.h).n("mode", c.mode).done(); }
 
 /* ---------- DeckLink-Eingang: Karte schreibt direkt in GPU-Uploadspeicher ---------- */
 struct In;
@@ -364,7 +380,7 @@ static std::mutex gInM;
 static Tex pgm, pvw;
 static std::atomic<int> gPgm{SRC_BLACK}, gPvw{SRC_BLACK};
 static int tFrom = SRC_BLACK, tTo = SRC_BLACK, tKind = 0; static double tDur = 0, tT0 = 0; static bool tOn = false;
-struct Win { int id = 0, slot = 0, monitor = 0, which = 0; bool master = false, dead = false; HWND hwnd = nullptr; IDXGISwapChain3* sc = nullptr; IDXGIOutput* out = nullptr; HANDLE wait = nullptr; double lastVb = 0, period = 0; int delay = 0; DOut dly;   /* which: 0 Program, 1 Vorschau, 2 Fill (Grafik), 3 Key (Alpha) */ ID3D12Resource* bb[3] = {}; D3D12_RESOURCE_STATES st[3] = {}; int w = 0, h = 0; UINT lastPC = 0, lastRC = 0; uint64_t glitches = 0; };
+struct Win { Crop crop; int id = 0, slot = 0, monitor = 0, which = 0; bool master = false, dead = false; HWND hwnd = nullptr; IDXGISwapChain3* sc = nullptr; IDXGIOutput* out = nullptr; HANDLE wait = nullptr; double lastVb = 0, period = 0; int delay = 0; DOut dly;   /* which: 0 Program, 1 Vorschau, 2 Fill (Grafik), 3 Key (Alpha) */ ID3D12Resource* bb[3] = {}; D3D12_RESOURCE_STATES st[3] = {}; int w = 0, h = 0; UINT lastPC = 0, lastRC = 0; uint64_t glitches = 0; };
 static std::map<int, Win*> gWins; static int gWinId = 0;
 struct Stats { double fps = 0, cpuMs = 0, cpuMsMax = 0, gpuMs = 0, gpuMsMax = 0, cpuProc = 0, cpuSys = 0; uint64_t frames = 0, late = 0, glitches = 0; std::string clock = "Uhr"; bool free = false; int ref = -1; } gS; static std::mutex gSM;
 static std::mutex gCmdM; static std::deque<std::function<void()>> gCmds;
@@ -432,7 +448,7 @@ class OutCb : public IDeckLinkVideoOutputCallback {
  private: DlOut* o_; std::atomic<ULONG> ref_{1};
 };
 struct DlOut {
-  DOut dly; bool aOn = false; int64_t rbTick[FRAMES] = {}; std::vector<int32_t> abuf; int id = 0, dev = 0, delay = 0, src = 0; bool master = false, dead = false; IDeckLinkOutput* out = nullptr; IDeckLinkStatus* st = nullptr; OutCb* cb = nullptr; std::string name, mode;
+  Crop crop; DOut dly; bool aOn = false; int64_t rbTick[FRAMES] = {}; std::vector<int32_t> abuf; int id = 0, dev = 0, delay = 0, src = 0; bool master = false, dead = false; IDeckLinkOutput* out = nullptr; IDeckLinkStatus* st = nullptr; OutCb* cb = nullptr; std::string name, mode;
   std::mutex m; std::vector<IDeckLinkMutableVideoFrame*> free; HANDLE tick = nullptr; BMDTimeValue dur = 1000, next = 0; BMDTimeScale scale = 50000;
   std::atomic<uint64_t> late{0}, dropped{0}, done{0}; Tex uyvy; ID3D12Resource* rb[FRAMES] = {}; UINT pitch = 0; bool rbFull[FRAMES] = {}; int w = 0, h = 0; bool v210 = false; UINT rowB = 0; int texW = 0;
   std::mutex sm; std::vector<uint8_t> last; int lastN = 0;   // sm: Planen bei der Karte (Takt-Schleife oder Notbetrieb); last: letztes Bild für den Notbetrieb
@@ -455,9 +471,12 @@ static void packSetup(Tex& t, int id, bool v210, UINT& rowB, int& texW, UINT& pi
   if (v210) { rowB = (UINT)((gW + 47) / 48) * 128; texW = (int)(rowB / 4); mkTex(t, texW, gH, -1, RTV_PACK0 + id % 64, D3D12_RESOURCE_STATE_RENDER_TARGET, DXGI_FORMAT_R10G10B10A2_UNORM); }
   else { rowB = (UINT)gW * 2; texW = gW / 2; mkTex(t, texW, gH, -1, RTV_PACK0 + id % 64, D3D12_RESOURCE_STATE_RENDER_TARGET); }
   pitch = (rowB + 255) & ~255u; }
-static void packDraw(Tex& t, Tex* S, bool v210, int texW, int w, int h) {
-  if (v210) { draw(rtv(t.rtv), texW, h, S ? S->srv : pgm.srv, psoToV210, 0, 0, 1, 1, S ? 1.f : 0.f, -1, (float)w); return; }   // alpha 0 = Schwarz
-  if (S) draw(rtv(t.rtv), texW, h, S->srv, psoToUyvy, 0, 0, 1, 1, 1, -1, (float)w); else { const float bl[4] = {0.5f, 0.0627f, 0.5f, 0.0627f}; cl->ClearRenderTargetView(rtv(t.rtv), bl, 0, nullptr); } }
+static void packDraw(Tex& t, Tex* S, bool v210, int texW, int w, int h, const Crop* cr = nullptr) {
+  float rx = 0, ry = 0, rw = 1, rh = 1; bool part = false;
+  if (S && cr && !cr->full()) { cropRect(*cr, S->w, S->h, w, h, rx, ry, rw, rh); part = rx > 0.0005f || ry > 0.0005f || rw < 0.999f || rh < 0.999f;
+    if (part) { float u[4] = {gUvr[0], gUvr[1], gUvr[2], gUvr[3]}; gUvr[0] = 0; gUvr[1] = 0; gUvr[2] = 1; gUvr[3] = 1; packDraw(t, nullptr, v210, texW, w, h); gUvr[0] = u[0]; gUvr[1] = u[1]; gUvr[2] = u[2]; gUvr[3] = u[3]; } }   // Rand: erst Schwarz
+  if (v210) { draw(rtv(t.rtv), texW, h, S ? S->srv : pgm.srv, psoToV210, rx, ry, rw, rh, S ? 1.f : 0.f, -1, (float)w); return; }   // alpha 0 = Schwarz
+  if (S) draw(rtv(t.rtv), texW, h, S->srv, psoToUyvy, rx, ry, rw, rh, 1, -1, (float)w); else { const float bl[4] = {0.5f, 0.0627f, 0.5f, 0.0627f}; cl->ClearRenderTargetView(rtv(t.rtv), bl, 0, nullptr); } }
 static void v210Black(uint8_t* d, UINT rowB, int h) { const uint32_t a = 512u | 64u << 10 | 512u << 20, b = 64u | 512u << 10 | 64u << 20; for (int y = 0; y < h; y++) { uint32_t* q = (uint32_t*)(d + (size_t)y * rowB); for (UINT i = 0; i < rowB / 4; i++) q[i] = (i & 1) ? b : a; } }
 static void uyvyToV210(const uint8_t* s, int w, int h, uint8_t* d, UINT rowB) {   // Notbild (8 Bit) → v210
   for (int y = 0; y < h; y++) { const uint8_t* r = s + (size_t)y * w * 2; uint32_t* q = (uint32_t*)(d + (size_t)y * rowB); auto px = [&](int x, int c) -> uint32_t { x = std::min(x, w - 1); return (uint32_t)r[(x & ~1) * 2 + c] << 2; };
@@ -499,7 +518,7 @@ static bool dlRefLocked(DlOut* O) { if (!O || !O->st) return false; LONGLONG v =
 static void dlRecord() {
   for (auto& kv : gDl) { DlOut* O = kv.second; if (O->dead || !O->out || O->w != pgm.w) continue; Tex* S = srcTex(O->src, O->delay, O->dly);
     barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    packDraw(O->uyvy, S, O->v210, O->texW, O->w, O->h);
+    packDraw(O->uyvy, S, O->v210, O->texW, O->w, O->h, &O->crop);
     barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION src = {}; src.pResource = O->uyvy.r; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = O->rb[fi]; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint.Footprint = {O->v210 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)O->texW, (UINT)O->h, 1, O->pitch};
@@ -761,7 +780,7 @@ static void compose() {
 static void outputs() {
   const float black[4] = {0, 0, 0, 1};
   for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; UINT b = W->sc->GetCurrentBackBufferIndex(); barrier(W->bb[b], W->st[b], D3D12_RESOURCE_STATE_RENDER_TARGET);
-    auto t = rtv(RTV_WIN0 + W->slot * 4 + b); cl->ClearRenderTargetView(t, black, 0, nullptr); Tex* sp = srcTex(W->which, W->delay, W->dly); if (sp) { Tex& s = *sp; float x, y, w, h; fit(s.w, s.h, W->w, W->h, x, y, w, h);
+    auto t = rtv(RTV_WIN0 + W->slot * 4 + b); cl->ClearRenderTargetView(t, black, 0, nullptr); Tex* sp = srcTex(W->which, W->delay, W->dly); if (sp) { Tex& s = *sp; float x, y, w, h; cropRect(W->crop, s.w, s.h, W->w, W->h, x, y, w, h);
     draw(t, W->w, W->h, s.srv, psoTexNoBlend, x, y, w, h, 1, -1, 0); } barrier(W->bb[b], W->st[b], D3D12_RESOURCE_STATE_PRESENT); }
 }
 static void readbackRecord() {
@@ -933,8 +952,15 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     post([&] { DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; } gDl[id] = O; } else delete O; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; }); if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.n("win", id).done(); }
   if (c == "dlclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gDl.find(id); if (it != gDl.end()) { dlClose(it->second); delete it->second; gDl.erase(it); } }); return r.done(); }
-  if (c == "outs") { std::string a = "["; bool f = true; for (auto& kv : gWins) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "monitor").n("mon", kv.second->monitor).b("sync", kv.second->master).n("hz", kv.second->period > 0 ? 1 / kv.second->period : 0).n("dropped", (double)kv.second->glitches).n("delay", kv.second->delay).n("src", kv.second->which).done(); }
-    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).done(); }
+  if (c == "map") {   // Feed-Mapping: win (Fenster/SDI) oder ndi (NDI-Sender); x, y, w, h (Anteile der Leinwand), mode 0 einpassen / 1 füllen / 2 1:1
+    Crop C; C.x = (float)jnum(o, "x", 0); C.y = (float)jnum(o, "y", 0); C.w = (float)jnum(o, "w", 1); C.h = (float)jnum(o, "h", 1); C.mode = std::max(0, std::min(2, (int)jnum(o, "mode", 0)));
+    if (C.w <= 0 || C.h <= 0 || C.x < 0 || C.y < 0 || C.x + C.w > 1.0001f || C.y + C.h > 1.0001f) return JW().b("ok", false).t("error", "Ausschnitt liegt nicht auf der Leinwand").done();
+    int win = (int)jnum(o, "win", -1), nd = (int)jnum(o, "ndi", -1);
+    post([=] { if (win >= 0) { auto a = gWins.find(win); if (a != gWins.end()) a->second->crop = C; auto b = gDl.find(win); if (b != gDl.end()) b->second->crop = C; }
+      if (nd >= 0) { std::lock_guard<std::mutex> l(gNdiOutM); auto n = gNdiOut.find(nd); if (n != gNdiOut.end()) n->second->crop = C; } });
+    return r.done(); }
+  if (c == "outs") { std::string a = "["; bool f = true; for (auto& kv : gWins) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "monitor").n("mon", kv.second->monitor).b("sync", kv.second->master).n("hz", kv.second->period > 0 ? 1 / kv.second->period : 0).n("dropped", (double)kv.second->glitches).n("delay", kv.second->delay).n("src", kv.second->which).n("w", kv.second->w).n("h", kv.second->h).k("crop").raw(cropJson(kv.second->crop)).done(); }
+    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
     for (auto& kv : gEnc) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "enc").b("conn", kv.second->conn).n("sent", (double)kv.second->sent).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).done(); }
     return r.k("list").raw(a + "]").done(); }
   if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }

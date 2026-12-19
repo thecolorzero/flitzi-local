@@ -72,6 +72,14 @@ const f = n => path.join(TMP, n);
   ok(gt.ok === false && gt.fallback === true, 'GPU-Grafikweg: ungültiger Handle → Rückfall auf CPU-Weg');
   ok((await call({ c: 'hello' })).ok, 'Maschine läuft nach den Fehlerfällen weiter');
 
+  // 6b) HAP: direkt als GPU-Textur (kein Umwandeln), Farbe muss stimmen
+  { for (const [v, c] of [['hap', 'FF8000'], ['hap_alpha', '00C0FF'], ['hap_q', '30A050']]) try { ff(['-f', 'lavfi', '-i', `color=c=0x${c}:size=640x360:rate=25:duration=2,format=rgba`, '-c:v', 'hap', '-format', v, '-chunks', '4', f(v + '.mov')]); } catch (e) { console.log('HAP-Testdatei', v, 'nicht baubar (ffmpeg ohne HAP-Encoder?)'); }
+    for (const [v, c, p] of [['hap', 'FF8000', 6], ['hap_alpha', '00C0FF', 7], ['hap_q', '30A050', 8]]) { if (!fs.existsSync(f(v + '.mov'))) { console.log('HAP-Test übersprungen:', v); continue; }
+      const L = await call({ c: 'plload', p, file: f(v + '.mov'), end: 'loop' }); ok(L.ok, v + ' geladen'); await call({ c: 'cut', src: 2000 + p }); await call({ c: 'plplay', p }); await sleep(700);
+      const q = await px(0.5, 0.5), e = [parseInt(c.slice(0, 2), 16), parseInt(c.slice(2, 4), 16), parseInt(c.slice(4), 16)]; console.log(v, JSON.stringify(q), e);
+      ok(q && Math.abs(q[0] - e[0]) < 14 && Math.abs(q[1] - e[1]) < 14 && Math.abs(q[2] - e[2]) < 14, v + ': Farbe stimmt (direkt auf der GPU)'); await call({ c: 'plclose', p }); }
+    try { const lg = fs.readFileSync(path.join(TMP, 'eng-pl.log'), 'utf8'); ok(/HAP \(DXT1 direkt/.test(lg) && /HAP Q \(YCoCg/.test(lg), 'HAP lief über den GPU-Weg (laut Protokoll)'); } catch (e) {} }
+
   // 7) 10-Bit-Verarbeitung: Program in R10G10B10A2, 10-Bit-ProRes bleibt 10 Bit, Encoder liefert v210 an ffmpeg
   { ff(['-f', 'lavfi', '-i', 'color=c=0x3366CC:size=640x360:rate=25:duration=2', '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le', f('p10.mov')]);
     await call({ c: 'ovl', layer: 0, src: -1 }); await call({ c: 'ovl', layer: 1, src: -1 });

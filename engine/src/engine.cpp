@@ -47,7 +47,7 @@ static ID3D12Device* dev = nullptr; static ID3D12CommandQueue* queue = nullptr; 
 static ID3D12CommandAllocator* alloc[FRAMES] = {}; static ID3D12GraphicsCommandList* cl = nullptr; static ID3D12Fence* fence = nullptr; static HANDLE fenceEv = nullptr;
 static UINT64 fenceVal = 0, frameFence[FRAMES] = {}; static int fi = 0;
 static ID3D12PipelineState *psoGfx = nullptr, *psoGfxFill = nullptr, *psoGfxKey = nullptr, *psoSwz = nullptr;
-static ID3D12RootSignature* rootSig = nullptr; static ID3D12PipelineState *psoTex = nullptr, *psoYuv = nullptr, *psoBars = nullptr, *psoTexNoBlend = nullptr, *psoToUyvy = nullptr, *psoToV210 = nullptr, *psoV210In = nullptr;
+static ID3D12RootSignature* rootSig = nullptr; static ID3D12PipelineState *psoTex = nullptr, *psoYuv = nullptr, *psoBars = nullptr, *psoTexNoBlend = nullptr, *psoToUyvy = nullptr, *psoToV210 = nullptr, *psoV210In = nullptr, *psoYcocg = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr; static UINT srvInc = 0, rtvInc = 0;
 static ID3D12QueryHeap* tsHeap = nullptr; static ID3D12Resource* tsBuf = nullptr; static UINT64 tsFreq = 1;
 static std::string gGpuName; static bool gWarp = false; static IDXGIAdapter3* gAd3 = nullptr; static UINT gGpuVen = 0, gGpuDev = 0; static LUID gLuid = {}; static double gVramTotalMB = 0;
@@ -118,6 +118,9 @@ float4 ps_v210in(V i) : SV_Target {
   float x = floor(i.uv.x * c.srcW), g = floor(x / 6), k = x - g * 6, v = i.uv.y; float3 w0 = v2w(g * 4, v), w1 = v2w(g * 4 + 1, v), w2 = v2w(g * 4 + 2, v), w3 = v2w(g * 4 + 3, v);
   float y, cb, cr; if (k < 1.5) { cb = w0.x; cr = w0.z; y = k < 0.5 ? w0.y : w1.x; } else if (k < 3.5) { cb = w1.y; cr = w2.x; y = k < 2.5 ? w1.z : w2.y; } else { cb = w2.z; cr = w3.y; y = k < 4.5 ? w3.x : w3.z; }
   return float4(yc2rgb(y, cb, cr), 1); }
+// HAP Q: skaliertes YCoCg in DXT5 → RGB (Formel aus der HAP-Spezifikation)
+float4 ps_ycocg(V i) : SV_Target { float4 q = tx.Sample(sp, i.uv); float sc = q.z * (255.0 / 8.0) + 1.0; float co = (q.x - 0.5 * 256.0 / 255.0) / sc, cg = (q.y - 0.5 * 256.0 / 255.0) / sc, y = q.w;
+  return float4(saturate(float3(y + co - cg, y + cg, y - co - cg)), 1); }
 float4 ps_bars(V i) : SV_Target {
   int k = min(6, (int)(i.uv.x * 7)); float3 q = float3(.75, .75, .75);
   if (k == 1) q = float3(.75, .75, 0); else if (k == 2) q = float3(0, .75, .75); else if (k == 3) q = float3(0, .75, 0);
@@ -183,7 +186,7 @@ static bool initGpu(std::string& err, bool forceWarp) {
   if (!compile("vs_main", "vs_5_1", &v, err) || !compile("ps_tex", "ps_5_1", &p1, err) || !compile("ps_yuv", "ps_5_1", &p2, err) || !compile("ps_bars", "ps_5_1", &p3, err) || !compile("ps_uyvy", "ps_5_1", &p4, err) || !compile("ps_gfx", "ps_5_1", &p5, err) || !compile("ps_gkey", "ps_5_1", &p6, err)) return false;
   psoTex = mkPso(v, p1, true); psoTexNoBlend = mkPso(v, p1, false); psoYuv = mkPso(v, p2, false); psoBars = mkPso(v, p3, false); psoToUyvy = mkPso(v, p4, false); psoGfx = mkPso(v, p5, true, true); psoGfxFill = mkPso(v, p5, false); psoGfxKey = mkPso(v, p6, false); rel(p5); rel(p6); rel(v); rel(p1); rel(p2); rel(p3); rel(p4);
   { ID3DBlob *vv = nullptr, *ps = nullptr; std::string e2; if (compile("vs_main", "vs_5_1", &vv, e2) && compile("ps_swz", "ps_5_1", &ps, e2)) psoSwz = mkPso(vv, ps, false); rel(vv); rel(ps); }
-  { ID3DBlob *vv = nullptr, *ps = nullptr, *pi = nullptr; std::string e2; if (compile("vs_main", "vs_5_1", &vv, e2) && compile("ps_v210", "ps_5_1", &ps, e2) && compile("ps_v210in", "ps_5_1", &pi, e2)) { psoToV210 = mkPso(vv, ps, false); psoV210In = mkPso(vv, pi, false); } else logf("v210-Shader: %s", e2.c_str()); rel(vv); rel(ps); rel(pi); }
+  { ID3DBlob *vv = nullptr, *ps = nullptr, *pi = nullptr; std::string e2; ID3DBlob* py = nullptr; if (compile("vs_main", "vs_5_1", &vv, e2) && compile("ps_v210", "ps_5_1", &ps, e2) && compile("ps_v210in", "ps_5_1", &pi, e2) && compile("ps_ycocg", "ps_5_1", &py, e2)) { psoToV210 = mkPso(vv, ps, false); psoV210In = mkPso(vv, pi, false); psoYcocg = mkPso(vv, py, false); } else logf("Zusatz-Shader: %s", e2.c_str()); rel(py); rel(vv); rel(ps); rel(pi); }
   if (!psoTex || !psoYuv || !psoBars) { err = "Pipeline ließ sich nicht bauen"; return false; }
   D3D12_QUERY_HEAP_DESC qh = {}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2 * FRAMES; dev->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), (void**)&tsHeap);
   { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = 8 * 2 * FRAMES; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;

@@ -13,9 +13,11 @@
 extern AsioDrivers* asioDrivers; bool loadAsioDriver(char* name);
 
 static const int ASIO_MAXCH = 64;
+template <class T> struct AsioArg; template <class R, class A, class B> struct AsioArg<R (*)(A*, B*)> { using type = A; };
+using AL = typename AsioArg<decltype(&ASIOGetChannels)>::type;   // long (ältere SDKs) oder ASIOInt32 (ab 2.3.5)
 struct AsioDev {
   std::string driver, err; std::atomic<int> st{0};   // 0 aus, 1 läuft, 2 Fehler
-  long nIn = 0, nOut = 0, buf = 0, latIn = 0, latOut = 0; double rate = 0; bool outReady = false; std::atomic<uint64_t> cbs{0}, resets{0}, overloads{0};
+  AL nIn = 0, nOut = 0, buf = 0, latIn = 0, latOut = 0; double rate = 0; bool outReady = false; std::atomic<uint64_t> cbs{0}, resets{0}, overloads{0};
   std::vector<std::string> inName, outName; std::vector<ASIOSampleType> inType, outType; std::vector<ASIOBufferInfo> bi; int biIn = 0, biOut = 0;
   float inPk[ASIO_MAXCH] = {};   // Pegel je Eingangskanal (für die Kanalwahl: welcher Kanal hat Signal?)
   std::atomic<int> mL{-1}, mR{-1}, oL{-1}, oR{-1};   // Programm (Master) und Abhören auf Ausgangskanäle; -1 = keiner
@@ -52,8 +54,8 @@ static inline void asioWrite(void* b, ASIOSampleType t, long i, float f) {
 static bool asioTypeOk(ASIOSampleType t) { return t == ASIOSTInt16LSB || t == ASIOSTInt24LSB || t == ASIOSTInt32LSB || t == ASIOSTFloat32LSB || t == ASIOSTFloat64LSB || (t >= ASIOSTInt32LSB16 && t <= ASIOSTInt32LSB24); }
 
 /* Treiber-Rückruf: läuft im Faden des Treibers, so kurz wie möglich */
-static void asioSwitch(long idx, ASIOBool) {
-  AsioDev& D = gAsio; long n = D.buf; if (n <= 0) return; D.cbs++;
+static void asioSwitch(AL idx, ASIOBool) {
+  AsioDev& D = gAsio; AL n = D.buf; if (n <= 0) return; D.cbs++;
   // Eingänge: Kanäle an die Ton-Eingänge der Maschine (je Eingang ein oder zwei ASIO-Kanäle)
   for (int c = 0; c < D.biIn; c++) { const void* b = D.bi[c].buffers[idx]; float pk = 0; for (long i = 0; i < n; i += 4) pk = std::max(pk, std::fabs(asioRead(b, D.inType[c], i))); D.inPk[c] = std::max(pk, D.inPk[c] * 0.97f); }
   if ((long)D.tmp.size() < n * 2) D.tmp.resize((size_t)n * 2);
@@ -69,9 +71,9 @@ static void asioSwitch(long idx, ASIOBool) {
     if (Rr >= 0 && Rr < D.biOut) { void* b = D.bi[D.biIn + Rr].buffers[idx]; for (long i = 0; i < n; i++) asioWrite(b, D.outType[Rr], i, D.tmp2[i * 2 + 1] * g); } };
   out(D.master, D.mRatio, D.mL, D.mR, 1.f); out(D.mon, D.oRatio, D.oL, D.oR, D.monGain.load());
   if (D.outReady) ASIOOutputReady(); }
-static ASIOTime* asioSwitchTI(ASIOTime* t, long idx, ASIOBool d) { asioSwitch(idx, d); return t; }
+static ASIOTime* asioSwitchTI(ASIOTime* t, AL idx, ASIOBool d) { asioSwitch(idx, d); return t; }
 static void asioRateChanged(ASIOSampleRate r) { logf("ASIO: Abtastrate geändert auf %.0f Hz", (double)r); gAsio.rate = r; if ((long)r != 48000) { gAsio.err = "Gerät läuft nicht mehr auf 48 kHz"; gAsio.resetReq = true; } }
-static long asioMsg(long sel, long val, void*, double*) {
+static AL asioMsg(AL sel, AL val, void*, double*) {
   switch (sel) {
     case kAsioSelectorSupported: return (val == kAsioResetRequest || val == kAsioEngineVersion || val == kAsioResyncRequest || val == kAsioLatenciesChanged || val == kAsioSupportsTimeInfo || val == kAsioOverload) ? 1L : 0L;
     case kAsioEngineVersion: return 2L;
@@ -93,7 +95,7 @@ static bool asioOpenLocked(const std::string& name) {
   std::vector<char> nm(name.begin(), name.end()); nm.push_back(0); if (!loadAsioDriver(nm.data())) { D.driver.clear(); return fail("Treiber lässt sich nicht laden"); }
   ASIODriverInfo di = {}; di.asioVersion = 2; di.sysRef = GetDesktopWindow(); if (ASIOInit(&di) != ASE_OK) { asioDrivers->removeCurrentDriver(); D.driver.clear(); return fail(di.errorMessage[0] ? di.errorMessage : "Treiber startet nicht (anderes Programm hat ihn?)"); }
   if (ASIOGetChannels(&D.nIn, &D.nOut) != ASE_OK) return fail("Kanäle nicht lesbar");
-  long mn, mx, pref, gran; if (ASIOGetBufferSize(&mn, &mx, &pref, &gran) != ASE_OK) return fail("Puffergröße nicht lesbar"); D.buf = pref;
+  AL mn, mx, pref, gran; if (ASIOGetBufferSize(&mn, &mx, &pref, &gran) != ASE_OK) return fail("Puffergröße nicht lesbar"); D.buf = pref;
   ASIOSampleRate sr = 0; if (ASIOCanSampleRate(48000.0) != ASE_OK) return fail("Gerät kann keine 48 kHz"); ASIOGetSampleRate(&sr); if ((long)sr != 48000 && ASIOSetSampleRate(48000.0) != ASE_OK) return fail("48 kHz lassen sich nicht einstellen"); D.rate = 48000;
   D.outReady = ASIOOutputReady() == ASE_OK;
   D.biIn = (int)std::min<long>(D.nIn, ASIO_MAXCH); D.biOut = (int)std::min<long>(D.nOut, ASIO_MAXCH); D.bi.assign((size_t)(D.biIn + D.biOut), ASIOBufferInfo{});

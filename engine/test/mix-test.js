@@ -14,6 +14,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
 
   let S = await st(); console.log('rnnoise', S.rnnoise); ok(S.ok && ch(S, 1000).lvl > -24 && ch(S, 1000).lvl < -16, 'Testton im Kanal (Pegel ' + ch(S, 1000).lvl + ' dBFS, erwartet ≈ −20)');
   await sleep(4000); S = await st(); ok(Math.abs(S.master.S + 20) < 1.5, 'Lautheit der Summe ≈ −20 LUFS (' + S.master.S + ')');
+  ok(S.master.compFrames === 0 && S.master.latMs < 2, 'Ab Werk keine Bildverzögerung (nur Summen-Limiter ' + S.master.latMs + ' ms, Bild +' + S.master.compFrames + ')');
 
   // Kompressor im Kanal: Schwelle −30, 4:1 → ca. 7,5 dB Pegelreduktion
   await call({ c: 'strip', src: 1000, fxOn: 1, comp: 1, cThr: -30, cRatio: 4, cAtk: 5, cRel: 100, cKnee: 0, cMake: 0 }); await sleep(1500); S = await st();

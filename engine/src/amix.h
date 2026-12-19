@@ -62,8 +62,11 @@ static void busFinish(float* M, int N, float masterFader) {
   if (masterFader != 1.f) for (size_t k = 0; k < n2; k++) M[k] *= masterFader;   // Master-Fader vor der Summen-Bearbeitung
   gMaster.process(M, N);
   int lmax = 0; for (auto& kv : gChan) { auto it = gChanCfg.find(kv.first); int g = it != gChanCfg.end() ? it->second.group : -1; lmax = std::max(lmax, kv.second.lat + (g >= 0 && g < MIX_G ? gGrp[g].lat : 0)); } gLatMax = lmax;
-  int total = lmax + gMaster.latency(), spf = std::max(1, N); int F = gMasterCfg.latComp && total > 0 ? (total + spf - 1) / spf : 0; gCompF = F; gCompSamples = total;
-  gPostPad.set(gMasterCfg.latComp ? F * spf - total : 0); for (int i = 0; i < N; i++) gPostPad.run(M[2 * i], M[2 * i + 1]);
+  // Laufzeitausgleich: Bild um so viele ganze Bilder verzögern, wie der Ton am nächsten dran ist (runden, nicht aufrunden).
+  // Unter einem halben Bild (z. B. nur der Summen-Limiter mit 1,5 ms) bleibt das Bild unverzögert – sonst käme der Ton zu früh.
+  // Bei ganzen Bildern wird der Ton genau auf die Bildverzögerung aufgefüllt; ist er etwas länger, bleibt der Rest (unter einem halben Bild).
+  int total = lmax + gMaster.latency(), spf = std::max(1, N); int F = gMasterCfg.latComp && total > 0 ? (total + spf / 2) / spf : 0; gCompF = F; gCompSamples = total;
+  gPostPad.set(F > 0 ? std::max(0, F * spf - total) : 0); for (int i = 0; i < N; i++) gPostPad.run(M[2 * i], M[2 * i + 1]);
 }
 
 /* ---------- Steuerkanal ---------- */

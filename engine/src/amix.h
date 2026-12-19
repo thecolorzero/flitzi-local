@@ -40,7 +40,7 @@ static void busFinish(float* M, int N, float masterFader) {
   if (gMasterVer >= 0) gMaster.cfg = gMasterCfg;
   gN1sum.assign(n2, 0.f); std::fill(M, M + n2, 0.f);
   // Kanäle verteilen
-  for (auto& kv : gChan) { Chan& C = kv.second; if (!C.used) { C.lvl *= 0.8; continue; } C.used = false; auto it = gChanCfg.find(kv.first); const ChanCfg* cf = it != gChanCfg.end() ? &it->second : nullptr;
+  for (auto& kv : gChan) { Chan& C = kv.second; if (!C.used) { C.lvl *= 0.8; C.st.activity = 0; continue; }   // Quelle ist weg (Clip entladen, Testton aus): gilt als still – Ducking gibt frei C.used = false; auto it = gChanCfg.find(kv.first); const ChanCfg* cf = it != gChanCfg.end() ? &it->second : nullptr;
     int g = cf ? cf->group : -1; float* dst = g >= 0 && g < MIX_G && gGrpCfg[g].on ? gGrp[g].buf.data() : M; for (size_t k = 0; k < n2; k++) dst[k] += C.post[k];
     for (size_t k = 0; k < n2; k++) gN1sum[k] += C.post[k];
     if (cf) for (int a = 0; a < MIX_A; a++) { if (cf->send[a] <= -89) continue; float sg = fzdsp::db2g(cf->send[a]); const std::vector<float>& s = cf->pre[a] ? C.pre : C.post; for (size_t k = 0; k < n2; k++) gAux[a].buf[k] += s[k] * sg; } }
@@ -91,8 +91,8 @@ static std::string mixHandle(const std::string& cmd, const JObj& o) {
     auto s = o.find("send"); if (s != o.end()) for (size_t a = 0; a < s->second.a.size() && a < MIX_A; a++) C.send[a] = (float)std::max(-90.0, std::min(10.0, s->second.a[a]));
     auto p = o.find("pre"); if (p != o.end()) for (size_t a = 0; a < p->second.a.size() && a < MIX_A; a++) C.pre[a] = p->second.a[a] != 0;
     if (o.count("name")) C.name = jstr(o, "name"); C.ver++; return JW().b("ok", true).n("src", src).n("lat", fzdsp::stripLatency(C.fx, gRnnAvail())).done(); }
-  if (cmd == "bus") {   // id: 9001–9004 Gruppe, 9101–9104 Aux; name, on, gain, mute, n1, fx{…}
-    int id = (int)jnum(o, "id", 0); std::lock_guard<std::mutex> l(gMixM);
+  if (cmd == "bus") {   // bus: 9001–9004 Gruppe, 9101–9104 Aux; name, on, gain, mute, n1, Filter-Felder flach (nicht „id“ – das ist die Auftragsnummer des Steuerkanals)
+    int id = (int)jnum(o, "bus", 0); std::lock_guard<std::mutex> l(gMixM);
     if (id >= BUS_G0 && id < BUS_G0 + MIX_G) { GrpCfg& G = gGrpCfg[id - BUS_G0]; if (o.count("name")) G.name = jstr(o, "name"); if (o.count("on")) G.on = jnum(o, "on", 1) != 0; if (o.count("gain")) G.gainDb = (float)jnum(o, "gain", 0); if (o.count("mute")) G.mute = jnum(o, "mute", 0) != 0;
       stripFromJson(G.fx, o); G.ver++; }
     else if (id >= BUS_A0 && id < BUS_A0 + MIX_A) { AuxCfg& A = gAuxCfg[id - BUS_A0]; if (o.count("name")) A.name = jstr(o, "name"); if (o.count("on")) A.on = jnum(o, "on", 1) != 0; if (o.count("gain")) A.gainDb = (float)jnum(o, "gain", 0); if (o.count("n1")) A.n1 = (int)jnum(o, "n1", -999);

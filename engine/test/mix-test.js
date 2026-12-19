@@ -24,12 +24,12 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   await call({ c: 'strip', src: 1000, lim: 0 });
 
   // Subgruppe 1 mit −6 dB, Kanal darauf → Summe ≈ −26 LUFS
-  await call({ c: 'bus', id: 9001, name: 'Sprecher', on: 1, gain: -6 }); await call({ c: 'strip', src: 1000, group: 0 }); await call({ c: 'mastercfg', loudReset: 1 }); await sleep(4500); S = await st();
+  await call({ c: 'bus', bus: 9001, name: 'Sprecher', on: 1, gain: -6 }); await call({ c: 'strip', src: 1000, group: 0 }); await call({ c: 'mastercfg', loudReset: 1 }); await sleep(4500); S = await st();
   ok(Math.abs(S.master.S + 26) < 1.5 && S.groups[0].lvl > -30, 'Subgruppe auf die Summe (Summe ' + S.master.S + ' LUFS, Gruppe ' + S.groups[0].lvl + ' dBFS)');
   await call({ c: 'strip', src: 1000, group: -1 });
 
   // Aux 1 per Send −10 dB; Aux 2 als N-1 für den Testton → still
-  await call({ c: 'strip', src: 1000, send: [-10, -90, -90, -90] }); await call({ c: 'bus', id: 9102, n1: 1000, name: 'Call N-1' }); await sleep(1000); S = await st();
+  await call({ c: 'strip', src: 1000, send: [-10, -90, -90, -90] }); await call({ c: 'bus', bus: 9102, n1: 1000, name: 'Call N-1' }); await sleep(1000); S = await st();
   ok(S.aux[0].lvl > -33 && S.aux[0].lvl < -27, 'Aux 1 bekommt den Send (' + S.aux[0].lvl + ' dBFS)'); ok(S.aux[1].lvl < -80, 'N-1: Aux 2 hört alles außer der Quelle (' + S.aux[1].lvl + ' dBFS)');
 
   // Summe: Lautheits-Automatik auf −16 LUFS, True-Peak-Limiter −1

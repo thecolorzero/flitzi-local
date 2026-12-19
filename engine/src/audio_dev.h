@@ -71,7 +71,8 @@ static void ainMix(float* M, int N, float (*vis)(int)) {
     int dms = A->delayMs; if (dms > 0) { size_t L = (size_t)48000 * 2 * 3; if (A->dl.size() != L) { A->dl.assign(L, 0.f); A->dlw = 0; } size_t ds = ((size_t)dms * 96) & ~(size_t)1;
       for (size_t s = 0; s < t.size(); s++) { A->dl[A->dlw] = t[s]; size_t rp = (A->dlw + L - ds) % L; t[s] = A->dl[rp]; A->dlw = (A->dlw + 1) % L; } } else if (!A->dl.empty()) std::vector<float>().swap(A->dl);
     float g = A->mute ? 0.f : A->gain.load(); int fo = A->follow; if (fo != -999) g *= std::min(1.f, vis(fo));
-    float pl = 0, pr = 0; for (int s = 0; s < N; s++) { float a = t[s * 2] * g, b = t[s * 2 + 1] * g; M[s * 2] += a; M[s * 2 + 1] += b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
+    float pl = 0, pr = 0; for (int s = 0; s < N; s++) { pl = std::max(pl, std::fabs(t[s * 2] * g)); pr = std::max(pr, std::fabs(t[s * 2 + 1] * g)); }
+    busIn(SRC_AIN0 + k, t.data(), N, g); (void)M;   // über den Kanalzug in den Mischer
     A->pkL = std::max(pl, A->pkL * 0.85f); A->pkR = std::max(pr, A->pkR * 0.85f); }
 }
 

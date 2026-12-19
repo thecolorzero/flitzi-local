@@ -63,6 +63,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE srvGpu(int i) { auto h = srvHeap->GetGPUDescr
 static D3D12_CPU_DESCRIPTOR_HANDLE rtv(int i) { auto h = rtvHeap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * rtvInc; return h; }
 
 /* Verarbeitungstiefe: 8 Bit (RGBA8) oder 10 Bit (R10G10B10A2 – 10 Bit je Farbe, gleicher Speicher wie 8 Bit; wie Broadcast-Server intern) */
+static std::atomic<int> gCompF{0};   // Laufzeitausgleich: Bilder, um die alle Programm-Ausgänge mitverzögert werden (Ton-Filter mit Vorausschau)
 static int gBits = 8; static DXGI_FORMAT gMixFmt = DXGI_FORMAT_R8G8B8A8_UNORM; static DXGI_FORMAT gRtvFmt[256] = {};
 struct Tex { ID3D12Resource* r = nullptr; int w = 0, h = 0; D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COMMON; int srv = -1, rtv = -1; };
 static void barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES to) {
@@ -376,7 +377,7 @@ static std::atomic<double> gBeat{0}; static std::atomic<bool> gNot{false}; stati
 static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
 static Tex* srcTex(int which, int delay, DOut& dd) { if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
   if (plIsSrc(which)) return plTex(which);   // 2000+k: Medien-Player direkt
-  if (which == 1) return &pvw; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
+  if (which == 1) return &pvw; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay + gCompF <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
 
 static void enumDeckLink() {
   IDeckLinkIterator* it = nullptr; if (FAILED(CoCreateInstance(CLSID_CDeckLinkIterator, nullptr, CLSCTX_ALL, IID_IDeckLinkIterator, (void**)&it)) || !it) { logf("DeckLink-Treiber nicht gefunden"); return; }
@@ -675,6 +676,7 @@ static void fillKey() {
 }
 static float afvGain(int src) {   // Ton folgt Bild: hörbar, wenn der Eingang auf Program ist; im Übergang überblendet
   if (tOn) { double p = tDur > 0 ? std::min(1.0, (qnow() - tT0) / tDur) : 1; return (float)((tTo == src ? p : 0) + (tFrom == src ? 1 - p : 0)); } return gPgm.load() == src ? 1.f : 0.f; }
+#include "amix.h"
 static void amixTick() {
   double exact = 48000.0 * gFpsD / gFpsN + gAacc; int N = (int)exact; gAacc = exact - N; ABlk& B = gAH[gTick % AH_N]; B.tick = gTick; B.s.assign((size_t)N * 2, 0.f); float* M = B.s.data();
   std::vector<float> tmp((size_t)N * 2);
@@ -686,11 +688,12 @@ static void amixTick() {
       for (size_t k = 0; k < tmp.size(); k++) { I->adl[I->adw] = tmp[k]; size_t rp = (I->adw + L - (ds & ~(size_t)1)) % L; tmp[k] = I->adl[rp]; I->adw = (I->adw + 1) % L; } } else if (!I->adl.empty()) std::vector<float>().swap(I->adl);
     float g = I->amute ? 0.f : I->again.load(), pl = 0, pr = 0; for (int k = 0; k < N; k++) { pl = std::max(pl, std::fabs(tmp[2 * k] * g)); pr = std::max(pr, std::fabs(tmp[2 * k + 1] * g)); }
     I->pkL = std::max(pl, I->pkL * 0.85f); I->pkR = std::max(pr, I->pkR * 0.85f);
-    float f = g * (I->afv ? afvGain(I->idx) : 1.f); if (f > 0) for (size_t k = 0; k < tmp.size(); k++) M[k] += tmp[k] * f; }
+    float f = g * (I->afv ? afvGain(I->idx) : 1.f); busIn(I->idx, tmp.data(), N, f); }   // über den Kanalzug in den Mischer
   plMix(M, N);   // Medien-Player: gleicher Block, gleicher Takt
   ainMix(M, N, plVis);   // Mikrofone / USB / Line (WASAPI), an den Maschinen-Takt angeglichen
-  if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) for (int k = 0; k < N; k++) { float v = 0.1f * f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * 1000 / 48000; M[2 * k] += v; M[2 * k + 1] += v; } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
-  float mg = gAMaster, pl = 0, pr = 0; for (int k = 0; k < N; k++) { float a = std::max(-1.f, std::min(1.f, M[2 * k] * mg)), b = std::max(-1.f, std::min(1.f, M[2 * k + 1] * mg)); M[2 * k] = a; M[2 * k + 1] = b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
+  if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) { std::vector<float> t((size_t)N * 2); for (int k = 0; k < N; k++) { float v = 0.1f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * 1000 / 48000; t[2 * k] = v; t[2 * k + 1] = v; } busIn(SRC_BARS, t.data(), N, f); } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
+  busFinish(M, N, gAMaster);   // Gruppen, Ducking, Aux/N-1, Master (Kompressor, Lautheit, True-Peak-Limiter)
+  float pl = 0, pr = 0; for (int k = 0; k < N; k++) { float a = std::max(-1.f, std::min(1.f, M[2 * k])), b = std::max(-1.f, std::min(1.f, M[2 * k + 1])); M[2 * k] = a; M[2 * k + 1] = b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
   gMpkL = std::max(pl, gMpkL * 0.85f); gMpkR = std::max(pr, gMpkR * 0.85f);
   amonPush(M, N); asioPush(M, N);   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
   // Abhören in der Regie: genau die Summe, die auch auf SDI / Stream / Aufnahme geht
@@ -765,13 +768,14 @@ static void readbackCheck() {
   gRb.pending = false; gRb.fv = 0; gRb.done = nullptr;
 }
 
-static int histNeed() { int m = 0; for (auto& kv : gWins) if (!kv.second->dead && kv.second->which == 0) m = std::max(m, kv.second->delay); for (auto& kv : gDl) if (!kv.second->dead && kv.second->src == 0) m = std::max(m, kv.second->delay); for (auto& kv : gEnc) if (!kv.second->dead && kv.second->src == 0) m = std::max(m, kv.second->delay); return m; }
+static int histNeed() { int m = 0, c = gCompF; for (auto& kv : gWins) if (!kv.second->dead && kv.second->which == 0) m = std::max(m, kv.second->delay + c); for (auto& kv : gDl) if (!kv.second->dead && kv.second->src == 0) m = std::max(m, kv.second->delay + c); for (auto& kv : gEnc) if (!kv.second->dead && kv.second->src == 0) m = std::max(m, kv.second->delay + c); return m; }
 static void histRecord() {   // Programmbild in den Ring (nach compose), danach je verzögertem Ausgang sein Bild holen
   int need = histNeed(); if (need <= 0) { if (gPR.n) ringFree(gPR); return; }
   if (!ringSize(gPR, need + 1, pgm.w, pgm.h)) return; ringHarvest(gPR, fi); ringRecord(gPR, pgm);
-  for (auto& kv : gWins) { Win* W = kv.second; if (!W->dead && W->which == 0 && W->delay > 0) W->dly.ok = ringFetch(gPR, W->delay, W->dly); }
-  for (auto& kv : gDl) { DlOut* O = kv.second; if (!O->dead && O->src == 0 && O->delay > 0) O->dly.ok = ringFetch(gPR, O->delay, O->dly); }
-  for (auto& kv : gEnc) { EncOut* E = kv.second; if (!E->dead && E->src == 0 && E->delay > 0) E->dly.ok = ringFetch(gPR, E->delay, E->dly); }
+  int c = gCompF;
+  for (auto& kv : gWins) { Win* W = kv.second; if (!W->dead && W->which == 0 && W->delay + c > 0) W->dly.ok = ringFetch(gPR, W->delay + c, W->dly); }
+  for (auto& kv : gDl) { DlOut* O = kv.second; if (!O->dead && O->src == 0 && O->delay + c > 0) O->dly.ok = ringFetch(gPR, O->delay + c, O->dly); }
+  for (auto& kv : gEnc) { EncOut* E = kv.second; if (!E->dead && E->src == 0 && E->delay + c > 0) E->dly.ok = ringFetch(gPR, E->delay + c, E->dly); }
 }
 
 /* ---------- Takt-Schleife ---------- */
@@ -894,6 +898,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "take") { int tr = (int)jnum(o, "tr", 0); double sec = jnum(o, "sec", 0); post([=] { takeTo(gPvw, tr, sec); }); return r.done(); }
   if (c == "adevs" || c == "ain" || c == "amon") return adHandle(c, o);
   if (c == "asiolist" || c == "asio" || c == "asiopanel") return asioHandle(c, o);
+  if (c == "strip" || c == "bus" || c == "mastercfg" || c == "mixstate") return mixHandle(c, o);
   if (c.rfind("pl", 0) == 0 && (c == "pllist" || c == "plload" || c == "plplay" || c == "plpause" || c == "plcue" || c == "plseek" || c == "plset" || c == "plclose")) return plHandle(c, o, reply);
   if (c == "ovl") {   // Overlay-Ebene 0/1: src (Player, Eingang; -1 = aus), on, sec (Blende)
     int L = (int)jnum(o, "layer", 0); if (L < 0 || L > 1) return JW().b("ok", false).t("error", "layer 0–1").done(); double sec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.3)));

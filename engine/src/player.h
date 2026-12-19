@@ -245,10 +245,11 @@ static void plMix(float* M, int N) {
   for (int k = 0; k < PL_N; k++) { Player* P = gPl[k]; if (!P || !P->hasA) continue; int st = P->state;
     if (st != 3) { P->pkL *= 0.8f; P->pkR *= 0.8f; continue; }
     float g = P->mute ? 0.f : P->vol.load(); if (P->afv) g *= std::min(1.f, plVis(SRC_PL0 + k));
-    size_t want = (size_t)N * 2, got = 0; float pl = 0, pr = 0;
+    size_t want = (size_t)N * 2, got = 0; float pl = 0, pr = 0; std::vector<float> t(want, 0.f);
     { std::lock_guard<std::mutex> l(P->m); got = std::min(want, P->aq.size());
-      for (size_t s = 0; s < got; s += 2) { float a = P->aq[s] * g, b = P->aq[s + 1] * g; M[s] += a; M[s + 1] += b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
+      for (size_t s = 0; s < got; s += 2) { t[s] = P->aq[s]; t[s + 1] = P->aq[s + 1]; pl = std::max(pl, std::fabs(t[s] * g)); pr = std::max(pr, std::fabs(t[s + 1] * g)); }
       P->aq.erase(P->aq.begin(), P->aq.begin() + got); P->cv.notify_all(); }
+    busIn(SRC_PL0 + k, t.data(), N, g); (void)M;   // über den Kanalzug in den Mischer
     if (got < want && !P->decEnd) P->aUnder++;
     P->pkL = std::max(pl, P->pkL * 0.85f); P->pkR = std::max(pr, P->pkR * 0.85f); }
 }

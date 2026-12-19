@@ -30,15 +30,25 @@ jobs:
           if (-not $h) { Write-Error 'ASIO-SDK: common\asio.h nicht gefunden – Download-Adresse von Steinberg prüfen'; exit 1 }
           $root = $h.Directory.Parent.FullName; Write-Host "ASIO-SDK: $root"; Get-Content (Join-Path $root 'changes.txt') -TotalCount 5 -ErrorAction SilentlyContinue
           "ASIO=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: RNNoise (Xiph, BSD-Lizenz) für den KI-Entrauscher
+        shell: bash
+        run: |
+          git clone -q --depth 1 https://github.com/xiph/rnnoise "$RUNNER_TEMP/rnnoise"
+          cd "$RUNNER_TEMP/rnnoise"; h=$(cat model_version); curl -sSL -o model.tgz "https://media.xiph.org/rnnoise/models/rnnoise_data-$h.tar.gz"
+          echo "$h  model.tgz" | sha256sum -c -; tar xzf model.tgz; ls src/rnnoise_data.*
+          echo "RNN=$RUNNER_TEMP\\rnnoise" | sed 's#/#\\#g' >> $GITHUB_ENV
       - name: Videomaschine als eigener Prozess bauen (C++/Direct3D 12, Medien-Player mit FFmpeg)
         working-directory: engine
         shell: cmd
         run: |
           set FFS=%RUNNER_TEMP%\ffs
+          rem RNNoise (C) als Objekte
+          cl /nologo /c /O2 /DNDEBUG /DRNNOISE_BUILD /I"%RNN%\include" /I"%RNN%\src" "%RNN%\src\denoise.c" "%RNN%\src\rnn.c" "%RNN%\src\pitch.c" "%RNN%\src\kiss_fft.c" "%RNN%\src\celt_lpc.c" "%RNN%\src\nnet.c" "%RNN%\src\nnet_default.c" "%RNN%\src\parse_lpcnet_weights.c" "%RNN%\src\rnnoise_data.c" "%RNN%\src\rnnoise_tables.c"
+          if errorlevel 1 exit /b 1
           rem ASIO-SDK ohne UNICODE übersetzen (der Steinberg-Code nutzt die ANSI-Registry-Funktionen)
           cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\common\asio.cpp" /Foasio_sdk.obj && cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\host\asiodrivers.cpp" /Foasiodrivers.obj && cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\host\pc\asiolist.cpp" /Foasiolist.obj
           if errorlevel 1 exit /b 1
-          cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE /DFZ_ASIO /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" /I..\app\native\macadam\decklink\Win\include /I%FFS%\include src\engine.cpp asio_sdk.obj asiodrivers.obj asiolist.obj ..\app\native\macadam\decklink\Win\include\DeckLinkAPI_i.c /Fe:flitzi-engine.exe /link /LIBPATH:%FFS%\lib d3d12.lib dxgi.lib d3dcompiler.lib avrt.lib winmm.lib ole32.lib advapi32.lib pdh.lib psapi.lib oleaut32.lib user32.lib gdi32.lib avformat.lib avcodec.lib avutil.lib swscale.lib swresample.lib delayimp.lib /DELAYLOAD:avformat-62.dll /DELAYLOAD:avcodec-62.dll /DELAYLOAD:avutil-60.dll /DELAYLOAD:swscale-9.dll /DELAYLOAD:swresample-6.dll
+          cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE /DFZ_ASIO /DFZ_RNNOISE /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" /I..\app\native\macadam\decklink\Win\include /I%FFS%\include src\engine.cpp asio_sdk.obj asiodrivers.obj asiolist.obj denoise.obj rnn.obj pitch.obj kiss_fft.obj celt_lpc.obj nnet.obj nnet_default.obj parse_lpcnet_weights.obj rnnoise_data.obj rnnoise_tables.obj ..\app\native\macadam\decklink\Win\include\DeckLinkAPI_i.c /Fe:flitzi-engine.exe /link /LIBPATH:%FFS%\lib d3d12.lib dxgi.lib d3dcompiler.lib avrt.lib winmm.lib ole32.lib advapi32.lib pdh.lib psapi.lib oleaut32.lib user32.lib gdi32.lib avformat.lib avcodec.lib avutil.lib swscale.lib swresample.lib delayimp.lib /DELAYLOAD:avformat-62.dll /DELAYLOAD:avcodec-62.dll /DELAYLOAD:avutil-60.dll /DELAYLOAD:swscale-9.dll /DELAYLOAD:swresample-6.dll
           if errorlevel 1 exit /b 1
           flitzi-engine.exe --test
           if errorlevel 1 exit /b 1
@@ -50,6 +60,10 @@ jobs:
           Invoke-WebRequest -Uri 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip' -OutFile "$env:RUNNER_TEMP\ff.zip"
           Expand-Archive "$env:RUNNER_TEMP\ff.zip" -DestinationPath "$env:RUNNER_TEMP\ffx" -Force
           $d = Get-ChildItem "$env:RUNNER_TEMP\ffx" -Directory | Select-Object -First 1; Move-Item $d.FullName "$env:RUNNER_TEMP\ff"
+      - name: Mischpult (Kanalzug, Subgruppe, Aux, N-1, Ducking, Lautheit, Limiter, Laufzeitausgleich, KI-Entrauscher)
+        working-directory: engine
+        shell: pwsh
+        run: node test/mix-test.js
       - name: Dauertest
         working-directory: engine
         shell: pwsh

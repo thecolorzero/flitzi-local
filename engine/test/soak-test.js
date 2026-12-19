@@ -59,6 +59,6 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     ok(hg < 60 && hs < 200, 'Handles wachsen nicht stetig');
     ok(vg < 64 && vs < 160, 'Grafikspeicher wächst nicht stetig'); }
   aud.destroy(); await call({ c: 'quit' }); await sleep(800); try { eng.kill(); } catch (e) {}
-  try { const L = fs.readFileSync(f('eng-soak.log'), 'utf8').split('\n'); console.log('Protokoll: ' + L.length + ' Zeilen'); console.log(L.slice(0, 40).join('\n')); console.log('…'); console.log(L.slice(-60).join('\n')); } catch (e) {}
+  try { const L = fs.readFileSync(f('eng-soak.log'), 'utf8').split('\n'); console.log('Protokoll: ' + L.length + ' Zeilen'); const D = L.filter(l => /Takt langsam|Dekoder beendet|Dekoder nach/.test(l)); console.log('Diagnose-Zeilen: ' + D.length); console.log(D.slice(0, 40).join('\n')); console.log(L.slice(0, 40).join('\n')); console.log('…'); console.log(L.slice(-60).join('\n')); } catch (e) {}
   console.log(fails ? fails + ' Fehler' : 'Dauertest OK'); process.exit(fails ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

@@ -55,7 +55,7 @@ struct Player {
   std::string err, codec; double dur = 0, fps = 0; int w = 0, h = 0; bool hasA = false, alpha = false, still = false, hwUsed = false, hw12 = false;
   std::deque<PFrame*> q; std::vector<PFrame*> pool; bool decEnd = false; int gen = 0; double seekTo = -1; bool stop = false;
   std::deque<float> aq;   // Ton ab Abspielkopf (Stereo verschachtelt, 48 kHz)
-  std::thread th; std::function<void(std::string)> loadReply;
+  std::thread th; std::function<void(std::string)> loadReply; std::atomic<bool> decDone{false}; std::atomic<int> where{0};   // where: Schritt des Dekoders (Diagnose bei Hängern)
   // ---- Abspielkopf (nur Takt-Faden) ----
   double ph = 0; bool wasOn = false; uint64_t under = 0, aUnder = 0; int64_t endTick = -1;
   float pkL = 0, pkR = 0;
@@ -63,7 +63,9 @@ struct Player {
   Tex yuv, rgb; ID3D12Resource* up[FRAMES] = {}; UINT upPitch = 0; int upFmt = -1, upW = 0, upH = 0, upBits = 0; bool hasImg = false; PFrame* show = nullptr; int srvY = -1, srvR = -1; int texW = 0, texH = 0;
 };
 static Player* gPl[PL_N] = {};
-static std::mutex gPlM;   // schützt das Anlegen/Entfernen von Playern
+static std::mutex gPlM;
+static std::mutex gPlAliveM; static std::set<Player*> gPlAlive;   // lebende Player (für den Lade-Wächter: nie auf einen gelöschten zugreifen)
+static const char* plWhere(int w) { static const char* N[] = {"–", "wartet", "liest Datei", "dekodiert Bild", "holt Bild", "wandelt Bild", "dekodiert Ton", "HAP", "spult", "reiht ein", "antwortet"}; return w >= 0 && w <= 10 ? N[w] : "?"; }   // schützt das Anlegen/Entfernen von Playern
 
 static inline bool isPl(int src) { return src >= SRC_PL0 && src < SRC_PL0 + PL_N; }
 static inline Player* plOf(int src) { return isPl(src) ? gPl[src - SRC_PL0] : nullptr; }
@@ -84,6 +86,7 @@ static PFrame* plGetFrame(Player* P) { std::lock_guard<std::mutex> l(P->m); if (
 static void plFreeFrame(Player* P, PFrame* f) { if (!f) return; std::lock_guard<std::mutex> l(P->m); if (P->pool.size() < 8) { f->drop(); P->pool.push_back(f); } else delete f; }
 
 static void plDecode(Player* P) {
+  struct Done { Player* P; ~Done() { P->where = 0; P->decDone = true; } } done{P};
   std::string file; { std::lock_guard<std::mutex> l(P->m); file = P->file; }
   auto fail = [&](const std::string& e) { { std::lock_guard<std::mutex> l(P->m); P->err = e; } P->state = 6; logf("Player %d: %s (%s)", P->k + 1, e.c_str(), file.c_str());
     std::function<void(std::string)> rp; { std::lock_guard<std::mutex> l(P->m); rp.swap(P->loadReply); } if (rp) rp(JW().b("ok", false).t("error", e).done()); };
@@ -112,7 +115,7 @@ static void plDecode(Player* P) {
   AVPacket* pk = av_packet_alloc(); AVFrame* fr = av_frame_alloc(); AVFrame* sw = av_frame_alloc(); AVFrame* af = av_frame_alloc();
   int myGen = -1; double base = 0, tlBase = 0, aNext = 0; bool needSeek = true, firstDone = false, eof = false; double segIn = 0, segOut = 0;
   for (;;) {
-    { std::unique_lock<std::mutex> l(P->m);
+    P->where = 1; { std::unique_lock<std::mutex> l(P->m);
       // genug Vorrat → warten (bei Standbild: ein Bild reicht)
       P->cv.wait(l, [&] { if (P->stop || P->gen != myGen || P->seekTo >= 0) return true; if (P->decEnd) return false;
         double vA = P->q.empty() ? 0 : P->q.back()->t - P->ph; double aA = (double)P->aq.size() / 96000.0; bool vFull = !vc || P->q.size() >= (size_t)(hw12 ? 12 : 25) || vA > 0.6 || (isStill && !P->q.empty()); bool aFull = !ac || aA > 0.6 || P->aq.size() > 96000 * 3;
@@ -121,9 +124,9 @@ static void plDecode(Player* P) {
       if (P->gen != myGen || P->seekTo >= 0) { myGen = P->gen; double st = P->seekTo >= 0 ? P->seekTo : P->in; P->seekTo = -1; segIn = P->in; segOut = P->out > 0 ? P->out : 1e18;
         for (PFrame* f : P->q) { if (P->pool.size() < 8) { f->drop(); P->pool.push_back(f); } else delete f; } P->q.clear(); P->aq.clear(); P->decEnd = false;
         base = st; tlBase = st - segIn; aNext = tlBase; needSeek = true; eof = false; } }
-    if (needSeek) { needSeek = false; int64_t ts = (int64_t)((base + t0) * AV_TIME_BASE); if (base > 0.001 || !firstDone) avformat_seek_file(fc, -1, INT64_MIN, ts, ts, 0);
+    if (needSeek) { P->where = 8; needSeek = false; int64_t ts = (int64_t)((base + t0) * AV_TIME_BASE); if (base > 0.001 || !firstDone) avformat_seek_file(fc, -1, INT64_MIN, ts, ts, 0);
       if (vc) avcodec_flush_buffers(vc); if (ac) avcodec_flush_buffers(ac); if (swr) { swr_free(&swr); AVChannelLayout outL; av_channel_layout_default(&outL, 2); AVChannelLayout inL; if (ac->ch_layout.nb_channels > 0) av_channel_layout_copy(&inL, &ac->ch_layout); else av_channel_layout_default(&inL, 2); swr_alloc_set_opts2(&swr, &outL, AV_SAMPLE_FMT_FLT, 48000, &inL, ac->sample_fmt, ac->sample_rate, 0, nullptr); swr_init(swr); av_channel_layout_uninit(&inL); } }
-    int rr = eof ? AVERROR_EOF : av_read_frame(fc, pk);
+    P->where = 2; int rr = eof ? AVERROR_EOF : av_read_frame(fc, pk);
     bool flushing = rr < 0; if (flushing) eof = true;
     auto queueFrame = [&](PFrame* pf, double pts) -> bool {
       pf->t = tlBase + (pts - segIn);
@@ -176,9 +179,9 @@ static void plDecode(Player* P) {
       return end; };
     bool vEnd = false, aEnd = false; int hapR = 0;
     if (!flushing) {
-      if (pk->stream_index == vi && hapOn && (hapR = handleHap(pk)) >= 0) { if (hapR == 1) vEnd = true; }
-      else if (vc && pk->stream_index == vi) { if (avcodec_send_packet(vc, pk) >= 0) while (avcodec_receive_frame(vc, fr) >= 0) { if (handleVideo(fr)) vEnd = true; av_frame_unref(fr); } }
-      else if (ac && pk->stream_index == ai) { if (avcodec_send_packet(ac, pk) >= 0) while (avcodec_receive_frame(ac, af) >= 0) { if (handleAudio(af)) aEnd = true; av_frame_unref(af); } }
+      if (pk->stream_index == vi && hapOn && (P->where = 7) && (hapR = handleHap(pk)) >= 0) { if (hapR == 1) vEnd = true; }
+      else if (vc && pk->stream_index == vi) { P->where = 3; if (avcodec_send_packet(vc, pk) >= 0) { P->where = 4; while (avcodec_receive_frame(vc, fr) >= 0) { P->where = 5; if (handleVideo(fr)) vEnd = true; av_frame_unref(fr); P->where = 4; } } }
+      else if (ac && pk->stream_index == ai) { P->where = 6; if (avcodec_send_packet(ac, pk) >= 0) while (avcodec_receive_frame(ac, af) >= 0) { if (handleAudio(af)) aEnd = true; av_frame_unref(af); } }
       av_packet_unref(pk);
     } else {
       if (vc) { avcodec_send_packet(vc, nullptr); while (avcodec_receive_frame(vc, fr) >= 0) { handleVideo(fr); av_frame_unref(fr); } }
@@ -199,12 +202,19 @@ static void plDecode(Player* P) {
   if (vc) avcodec_free_context(&vc); if (ac) avcodec_free_context(&ac); if (hwDev) av_buffer_unref(&hwDev); avformat_close_input(&fc);
 }
 
+/* Player abbauen, ohne dass der Steuerkanal wartet: Faden nebenher beenden, GPU-Teil im Takt freigeben.
+   Hängt ein Dekoder (Datei, Codec, Treiber), läuft die Maschine weiter, und im Protokoll steht, wo er steht. */
+static void plReap(Player* P) {
+  { std::lock_guard<std::mutex> l(P->m); P->stop = true; } P->cv.notify_all();
+  std::thread([P] { double t0 = qnow(); bool warned = false;
+    while (!P->decDone.load()) { Sleep(10); if (!warned && qnow() - t0 > 2) { warned = true; logf("Player %d: Dekoder beendet sich nicht (Schritt: %s) – Maschine läuft weiter", P->k + 1, plWhere(P->where.load())); } }
+    if (P->th.joinable()) P->th.join(); if (warned) logf("Player %d: Dekoder nach %.1f s beendet", P->k + 1, qnow() - t0);
+    post([P] { flushGpu(); rel(P->yuv.r); rel(P->rgb.r); for (auto& u : P->up) rel(u); srvFree(P->srvY); srvFree(P->srvR);
+      for (PFrame* f : P->q) delete f; for (PFrame* f : P->pool) delete f; delete P->show; { std::lock_guard<std::mutex> l(gPlAliveM); gPlAlive.erase(P); } delete P; }); }).detach(); }
 static void plClose(int k) {   // Faden beenden, Speicher freigeben (GPU-Teil im Takt-Faden)
   // Sofort aus der Liste nehmen (unter gPlM): ein gleich danach folgendes Laden in denselben Platz sieht den alten Player nicht mehr
   // und gibt ihn nicht ein zweites Mal frei (Dauertest 19.12.: Schließen + Neuladen → doppeltes Freigeben → Absturz).
-  Player* P; { std::lock_guard<std::mutex> l(gPlM); P = gPl[k]; gPl[k] = nullptr; } if (!P) return; { std::lock_guard<std::mutex> l(P->m); P->stop = true; } P->cv.notify_all(); if (P->th.joinable()) P->th.join();
-  post([P] { flushGpu(); rel(P->yuv.r); rel(P->rgb.r); for (auto& u : P->up) rel(u); srvFree(P->srvY); srvFree(P->srvR);
-    for (PFrame* f : P->q) delete f; for (PFrame* f : P->pool) delete f; delete P->show; delete P; });
+  Player* P; { std::lock_guard<std::mutex> l(gPlM); P = gPl[k]; gPl[k] = nullptr; } if (!P) return; plReap(P);
 }
 
 /* ---------- im Takt: sichtbar? Abspielkopf, Bild wählen, hochladen ---------- */
@@ -347,12 +357,11 @@ static std::string plHandle(const std::string& c, const JObj& o, std::function<v
     { std::wstring wf; int n = MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, nullptr, 0); wf.resize(n > 0 ? n - 1 : 0); if (n > 0) MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, &wf[0], n); if (GetFileAttributesW(wf.c_str()) == INVALID_FILE_ATTRIBUTES) return JW().b("ok", false).t("error", "Datei nicht gefunden").done(); }
     if (k < 0) { for (int q = 0; q < PL_N; q++) if (!gPl[q]) { k = q; break; } if (k < 0) return JW().b("ok", false).t("error", "alle 16 Player belegt").done(); }
     if (k >= PL_N) return JW().b("ok", false).t("error", "Player 0–15").done();
-    if (gPl[k]) { std::mutex mm; std::condition_variable cv; bool d = false; Player* old = gPl[k]; { std::lock_guard<std::mutex> l(old->m); old->stop = true; } old->cv.notify_all(); if (old->th.joinable()) old->th.join();
-      post([&, old, k] { flushGpu(); rel(old->yuv.r); rel(old->rgb.r); for (auto& u : old->up) rel(u); srvFree(old->srvY); srvFree(old->srvR); for (PFrame* f : old->q) delete f; for (PFrame* f : old->pool) delete f; delete old->show; { std::lock_guard<std::mutex> l(gPlM); if (gPl[k] == old) gPl[k] = nullptr; } delete old; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
-      std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(5), [&] { return d; }); }
     Player* P = new Player(); P->k = k; P->file = file; plApply(P, o); P->state = 1; P->loadReply = reply;
-    { std::lock_guard<std::mutex> l(gPlM); gPl[k] = P; } P->th = std::thread(plDecode, P); logf("Player %d: lade %s", k + 1, file.c_str());
-    std::thread([P] { Sleep(15000); std::function<void(std::string)> rp; { std::lock_guard<std::mutex> l(P->m); rp.swap(P->loadReply); } if (rp) rp(JW().b("ok", false).t("error", "Laden dauert zu lange").done()); }).detach();
+    { std::lock_guard<std::mutex> l(gPlAliveM); gPlAlive.insert(P); }
+    Player* old = nullptr; { std::lock_guard<std::mutex> l(gPlM); old = gPl[k]; gPl[k] = P; } if (old) plReap(old);   // alter Player im selben Platz: nebenher abbauen
+    P->th = std::thread(plDecode, P); logf("Player %d: lade %s", k + 1, file.c_str());
+    std::thread([P] { Sleep(15000); std::lock_guard<std::mutex> a(gPlAliveM); if (!gPlAlive.count(P)) return; std::function<void(std::string)> rp; { std::lock_guard<std::mutex> l(P->m); rp.swap(P->loadReply); } if (rp) rp(JW().b("ok", false).t("error", "Laden dauert zu lange").done()); }).detach();
     return ""; }
   if (k < 0 || k >= PL_N || !gPl[k]) return JW().b("ok", false).t("error", "Player nicht geladen").done();
   Player* P = gPl[k];

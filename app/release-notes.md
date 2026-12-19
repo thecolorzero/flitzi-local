@@ -1,7 +1,17 @@
+Flitzi Local 2.4.0 – Mischpult 2, Jingles, Soundcheck
+
+- Neues Mischpult (Taste M): feste Kanalnummern mit eigenem Namen, Farbe und Symbol, Subgruppen als Kanalzüge, 6-Band-EQ mit Spektrum, Solo (PFL/AFL) auf den Kopfhörer, Mute-Gruppen, VCA, Automix, „Nur Pegel“-Ansicht, eigene Ebenen
+- N-1 für Anrufer: wie die Sendung ohne den Anrufer oder als eigene Mischung, Talkback nur an die Gegenstelle
+- Szenen mit Überblendung, „Szene sicher“ je Kanal, Setlisten; Assistent „Neue Show“ mit 8 Vorlagen
+- Jingle-Palette: 9 Tasten je Bank auf dem Ziffernblock, Lautheit angeglichen, einmal/Schleife/halten, an Ablauf-Punkte koppelbar, Stream Deck/MIDI anlernbar
+- Virtueller Soundcheck: alle Kanäle aufnehmen und später statt live durchs Pult abspielen
+- Handy als eigene Ohr-Mischung oder als ganzes Pult (verschlüsselt), Behringer X-Touch (Mackie Control)
+- ASIO-Geräte werden in einem der nächsten Updates unterstützt; bis dahin Ton über Windows-Ton, SDI und NDI
+
 Flitzi Local 2.3.0 – Mischpult, NDI, Feed-Mapping
 
 - Mischpult in der Maschine: Kanalzug je Quelle (Trittschall, Noise Gate, Rauschminderung klassisch oder KI/RNNoise, De-Esser, EQ, Kompressor, Stimm-Effekte, Limiter), jede Funktion mit Erklärung und Verzögerung
-- Subgruppen 1–4, Aux 1–4 mit Sends vor/nach Fader, N-1 für Videocalls, Ducking (Hart/Mittel/Weich), Aux auf eigene ASIO-Ausgänge
+- Subgruppen 1–4, Aux 1–4 mit Sends vor/nach Fader, N-1 für Videocalls, Ducking (Hart/Mittel/Weich)
 - Summe: Kompressor, Lautheits-Automatik (EBU R128 / Stream / Social), True-Peak-Limiter, Laufzeitausgleich mit dem Bild
 - NDI 6: Quellen im Netzwerk als Kacheln, Program/Preview als NDI senden – Ton aus Summe oder Aux (N-1)
 - Clips direkt aus dem D3D12-Videodekoder auf der Grafikkarte (H.264/HEVC/AV1/VP9 ohne Kopie, 8/10 Bit)

@@ -544,7 +544,10 @@ static void encWriter(EncOut* E) {
     if (!E->run) { CancelIo(p); CloseHandle(ov.hEvent); CloseHandle(p); break; }
     { std::lock_guard<std::mutex> l(E->m); for (auto* b : E->q) E->pool.push_back(b); E->q.clear(); } E->conn = true; logf("Encoder %d: ffmpeg verbunden", E->id);
     while (E->run) { std::vector<uint8_t>* b = nullptr; { std::unique_lock<std::mutex> l(E->m); E->cv.wait_for(l, std::chrono::milliseconds(200), [&] { return !E->q.empty() || !E->run; }); if (E->q.empty()) continue; b = E->q.front(); E->q.pop_front(); }
-      bool ok = true; size_t off = 0; while (ok && off < b->size()) { DWORD wr = 0; ResetEvent(ov.hEvent); BOOL r = WriteFile(p, b->data() + off, (DWORD)std::min<size_t>(b->size() - off, 1 << 22), &wr, &ov); if (!r && GetLastError() == ERROR_IO_PENDING) r = GetOverlappedResult(p, &ov, &wr, TRUE); if (!r || !wr) ok = false; off += wr; }
+      bool ok = true; size_t off = 0; while (ok && off < b->size()) { DWORD wr = 0; ResetEvent(ov.hEvent); BOOL r = WriteFile(p, b->data() + off, (DWORD)std::min<size_t>(b->size() - off, 1 << 22), &wr, &ov);
+        if (!r && GetLastError() == ERROR_IO_PENDING) { while (E->run && WaitForSingleObject(ov.hEvent, 200) == WAIT_TIMEOUT) {}   // nie unbegrenzt warten: liest ffmpeg nicht mehr, kann trotzdem geschlossen werden
+          if (!E->run) { CancelIoEx(p, &ov); GetOverlappedResult(p, &ov, &wr, TRUE); ok = false; break; } r = GetOverlappedResult(p, &ov, &wr, FALSE); }
+        if (!r || !wr) ok = false; off += wr; }
       { std::lock_guard<std::mutex> l(E->m); E->pool.push_back(b); } if (!ok) break; E->sent++; }
     E->conn = false; logf("Encoder %d: ffmpeg getrennt", E->id); CancelIo(p); DisconnectNamedPipe(p); CloseHandle(ov.hEvent); CloseHandle(p);
   }
@@ -919,7 +922,10 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     post([&] { EncOut* E = new EncOut(); E->id = id; E->src = sr == 1 ? 0 : sr; E->pipe = nm; E->want10 = w10; encOpen(E); v10 = E->v210; E->th = std::thread(encWriter, E); gEnc[id] = E; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; });
     return r.n("win", id).t("pipe", narrow(nm.c_str())).n("w", gW).n("h", gH).n("fps", (double)gFpsN / gFpsD).b("inter", gInter).b("v210", v10).n("bits", v10 ? 10 : 8).done(); }
-  if (c == "encclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gEnc.find(id); if (it == gEnc.end()) return; EncOut* E = it->second; gEnc.erase(it); encClose(E); delete E; }); return r.done(); }
+  if (c == "encclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0));   // Takt-Faden gibt nur die GPU-Teile frei; auf den Schreib-Faden wartet ein eigener Faden (ein hängendes ffmpeg hält nie das Bild an)
+    post([=] { auto it = gEnc.find(id); if (it == gEnc.end()) return; EncOut* E = it->second; gEnc.erase(it); E->run = false; E->cv.notify_all(); encFreeGpu(E);
+      std::thread([E] { { HANDLE h = CreateFileW(E->pipe.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); } if (E->th.joinable()) E->th.join();
+        { std::lock_guard<std::mutex> l(E->m); for (auto* b : E->pool) delete b; for (auto* b : E->q) delete b; E->pool.clear(); E->q.clear(); } delete E; }).detach(); }); return r.done(); }
   if (c == "dlymode") { if (o.count("mode")) { gDlyMode = std::max(0, std::min(2, (int)jnum(o, "mode", 0))); gDlyGen++; }   // 0 automatisch, 1 Grafikspeicher, 2 Arbeitsspeicher
     int64_t vu = 0, vb = 0; if (gAd3) { DXGI_QUERY_VIDEO_MEMORY_INFO vi = {}; if (SUCCEEDED(gAd3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vi))) { vu = (int64_t)vi.CurrentUsage; vb = (int64_t)vi.Budget; } }
     MEMORYSTATUSEX ms = {}; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);

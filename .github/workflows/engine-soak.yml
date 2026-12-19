@@ -53,4 +53,4 @@ jobs:
       - name: Dauertest
         working-directory: engine
         shell: pwsh
-        run: node test/soak-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe" 4
+        run: node test/soak-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe" 8

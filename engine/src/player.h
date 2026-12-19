@@ -293,7 +293,7 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
     P->hasImg = true;
   }
 }
-static Tex* plTex(int src) { Player* P = plOf(src); return P && P->hasImg && P->rgb.r ? &P->rgb : nullptr; }
+static Tex* plTex(int src) { if (src >= 4000 && src < 4008) return ndiTex(src);   /* NDI-Eingänge (ndi.h) */ Player* P = plOf(src); return P && P->hasImg && P->rgb.r ? &P->rgb : nullptr; }
 
 /* ---------- Ton der Player in die Summe (aus amixTick, gleicher Block) ---------- */
 static void plMix(float* M, int N) {

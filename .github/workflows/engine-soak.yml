@@ -48,7 +48,7 @@ jobs:
           rem ASIO-SDK ohne UNICODE übersetzen (der Steinberg-Code nutzt die ANSI-Registry-Funktionen)
           cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\common\asio.cpp" /Foasio_sdk.obj && cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\host\asiodrivers.cpp" /Foasiodrivers.obj && cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\host\pc\asiolist.cpp" /Foasiolist.obj
           if errorlevel 1 exit /b 1
-          cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE /DFZ_ASIO /DFZ_RNNOISE /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" /I..\app\native\macadam\decklink\Win\include /I%FFS%\include src\engine.cpp asio_sdk.obj asiodrivers.obj asiolist.obj denoise.obj rnn.obj pitch.obj kiss_fft.obj celt_lpc.obj nnet.obj nnet_default.obj parse_lpcnet_weights.obj rnnoise_data.obj rnnoise_tables.obj ..\app\native\macadam\decklink\Win\include\DeckLinkAPI_i.c /Fe:flitzi-engine.exe /link /LIBPATH:%FFS%\lib d3d12.lib dxgi.lib d3dcompiler.lib avrt.lib winmm.lib ole32.lib advapi32.lib pdh.lib psapi.lib oleaut32.lib user32.lib gdi32.lib avformat.lib avcodec.lib avutil.lib swscale.lib swresample.lib delayimp.lib /DELAYLOAD:avformat-62.dll /DELAYLOAD:avcodec-62.dll /DELAYLOAD:avutil-60.dll /DELAYLOAD:swscale-9.dll /DELAYLOAD:swresample-6.dll
+          cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE /DFZ_ASIO /DFZ_RNNOISE /I"third_party\ndi" /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" /I..\app\native\macadam\decklink\Win\include /I%FFS%\include src\engine.cpp asio_sdk.obj asiodrivers.obj asiolist.obj denoise.obj rnn.obj pitch.obj kiss_fft.obj celt_lpc.obj nnet.obj nnet_default.obj parse_lpcnet_weights.obj rnnoise_data.obj rnnoise_tables.obj ..\app\native\macadam\decklink\Win\include\DeckLinkAPI_i.c /Fe:flitzi-engine.exe /link /LIBPATH:%FFS%\lib d3d12.lib dxgi.lib d3dcompiler.lib avrt.lib winmm.lib ole32.lib advapi32.lib pdh.lib psapi.lib oleaut32.lib user32.lib gdi32.lib avformat.lib avcodec.lib avutil.lib swscale.lib swresample.lib delayimp.lib /DELAYLOAD:avformat-62.dll /DELAYLOAD:avcodec-62.dll /DELAYLOAD:avutil-60.dll /DELAYLOAD:swscale-9.dll /DELAYLOAD:swresample-6.dll
           if errorlevel 1 exit /b 1
           flitzi-engine.exe --test
           if errorlevel 1 exit /b 1
@@ -64,6 +64,18 @@ jobs:
         working-directory: engine
         shell: pwsh
         run: node test/player-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
+      - name: NDI-Laufzeit (nur für den Test; die App lädt die installierte Laufzeit wie von NDI empfohlen)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "http://ndi.link/NDIRedistV6" -OutFile "$env:RUNNER_TEMP\ndi-rt.exe" -MaximumRedirection 10
+          Start-Process "$env:RUNNER_TEMP\ndi-rt.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait
+          $d = Get-ChildItem "C:\Program Files\NDI" -Recurse -Filter "Processing.NDI.Lib.x64.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($d) { "NDI_RUNTIME_DIR_V6=$($d.DirectoryName)" >> $env:GITHUB_ENV; Write-Host "NDI-Laufzeit: $($d.FullName)" } else { Write-Host "NDI-Laufzeit nicht gefunden" }
+      - name: NDI (Sender → eigener Empfänger → Program, Farbe prüfen)
+        working-directory: engine
+        shell: pwsh
+        run: node test/ndi-test.js
       - name: Mischpult (Kanalzug, Subgruppe, Aux, N-1, Ducking, Lautheit, Limiter, Laufzeitausgleich, KI-Entrauscher)
         working-directory: engine
         shell: pwsh

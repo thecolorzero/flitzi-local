@@ -41,7 +41,7 @@ static void logf(const char* fmt, ...) { std::lock_guard<std::mutex> l(gLogM); i
   if (++gLogN % 200 == 0 && !gLogPath.empty() && _ftelli64(gLog) > (20ll << 20)) { fclose(gLog); std::wstring old = gLogPath + L".1"; _wremove(old.c_str()); _wrename(gLogPath.c_str(), old.c_str()); gLog = _wfopen(gLogPath.c_str(), L"a"); } }
 
 static const int SRC_BLACK = -1, SRC_BARS = 1000;
-struct Tex; static Tex* plTex(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
+struct Tex; static Tex* ndiTex(int src); static void ndiMix(int N, float (*vis)(int)); static void ndiAudio(const float* M, int N); static Tex* plTex(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
 static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N); static void asioPush(const float* M, int N); static void asioAux(int a, const float* X, int N);
 static const int FRAMES = 2;  // Bilder gleichzeitig in Arbeit
 
@@ -65,14 +65,15 @@ static D3D12_CPU_DESCRIPTOR_HANDLE rtv(int i) { auto h = rtvHeap->GetCPUDescript
 
 /* Verarbeitungstiefe: 8 Bit (RGBA8) oder 10 Bit (R10G10B10A2 – 10 Bit je Farbe, gleicher Speicher wie 8 Bit; wie Broadcast-Server intern) */
 static std::atomic<int> gCompF{0};   // Laufzeitausgleich: Bilder, um die alle Programm-Ausgänge mitverzögert werden (Ton-Filter mit Vorausschau)
-static int gBits = 8; static DXGI_FORMAT gMixFmt = DXGI_FORMAT_R8G8B8A8_UNORM; static DXGI_FORMAT gRtvFmt[256] = {};
+static int gBits = 8; static DXGI_FORMAT gMixFmt = DXGI_FORMAT_R8G8B8A8_UNORM; static const int RTV_HEAP = 384, RTV_PACK0 = 300;   // 300–363: Bildpakete der SDI-Ausgänge und Encoder (eigener Bereich, nicht mehr über Player-Zielen)
+static DXGI_FORMAT gRtvFmt[RTV_HEAP] = {};
 struct Tex { ID3D12Resource* r = nullptr; int w = 0, h = 0; D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COMMON; int srv = -1, rtv = -1; };
 static void barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES to) {
   if (cur == to) return; D3D12_RESOURCE_BARRIER b = {}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition.pResource = r; b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; b.Transition.StateBefore = cur; b.Transition.StateAfter = to; cl->ResourceBarrier(1, &b); cur = to; }
 static bool mkTex(Tex& t, int w, int h, int srv, int rtvI, D3D12_RESOURCE_STATES st, DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM) {
   rel(t.r); D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = w; d.Height = h; d.DepthOrArraySize = 1; d.MipLevels = 1; d.Format = fmt; d.SampleDesc.Count = 1;
   d.Flags = rtvI >= 0 ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
-  D3D12_CLEAR_VALUE cv = {}; cv.Format = fmt; cv.Color[3] = 1; if (rtvI >= 0 && rtvI < 256) gRtvFmt[rtvI] = fmt;
+  D3D12_CLEAR_VALUE cv = {}; cv.Format = fmt; cv.Color[3] = 1; if (rtvI >= 0 && rtvI < RTV_HEAP) gRtvFmt[rtvI] = fmt;
   if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, rtvI >= 0 ? &cv : nullptr, __uuidof(ID3D12Resource), (void**)&t.r))) return false;
   t.w = w; t.h = h; t.st = st; t.srv = srv; t.rtv = rtvI;
   if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM) { D3D12_SHADER_RESOURCE_VIEW_DESC sd = {}; sd.Format = fmt; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;   // 2-Bit-Alpha nie benutzen: immer deckend lesen
@@ -187,7 +188,7 @@ static bool initGpu(std::string& err, bool forceWarp) {
   dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0], nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&cl); cl->Close();
   dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&fence); fenceEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = SRV_HEAP; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE; dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&srvHeap);
-  hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 256; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE; dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&rtvHeap);
+  hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = RTV_HEAP; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE; dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&rtvHeap);
   srvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); rtvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
   { D3D12_SHADER_RESOURCE_VIEW_DESC sd = {}; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1; for (int i = 0; i < SRV_HEAP; i++) dev->CreateShaderResourceView(nullptr, &sd, srvCpu(i)); }
   // Wurzel-Signatur: 12 Konstanten + 2 Texturen (t0, t1: zweite nur für NV12/P010 – Helligkeit und Farbe getrennt) + 2 feste Sampler
@@ -212,7 +213,7 @@ static bool initGpu(std::string& err, bool forceWarp) {
 static float gUvr[4] = {0, 0, 1, 1};   // Ausschnitt der Quelle für den nächsten draw (Bild-im-Bild füllt sein Fenster)
 static void draw(D3D12_CPU_DESCRIPTOR_HANDLE target, int tw, int th, int srv, ID3D12PipelineState* pso, float x, float y, float w, float h, float alpha, float wipe, float srcW) {
   D3D12_VIEWPORT vp = {0, 0, (float)tw, (float)th, 0, 1}; D3D12_RECT sc = {0, 0, tw, th}; cl->RSSetViewports(1, &vp); cl->RSSetScissorRects(1, &sc); cl->OMSetRenderTargets(1, &target, FALSE, nullptr);
-  { SIZE_T base = rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr; int ri = target.ptr >= base ? (int)((target.ptr - base) / rtvInc) : -1; if (ri >= 0 && ri < 256) pso = psoFor(pso, gRtvFmt[ri]); }
+  { SIZE_T base = rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr; int ri = target.ptr >= base ? (int)((target.ptr - base) / rtvInc) : -1; if (ri >= 0 && ri < RTV_HEAP) pso = psoFor(pso, gRtvFmt[ri]); }
   cl->SetPipelineState(pso); CB c = {{x, y, w, h}, {gUvr[0], gUvr[1], gUvr[2], gUvr[3]}, alpha, wipe, srcW, gPad}; gPad = 0; gUvr[0] = 0; gUvr[1] = 0; gUvr[2] = 1; gUvr[3] = 1; cl->SetGraphicsRoot32BitConstants(0, 12, &c, 0); cl->SetGraphicsRootDescriptorTable(1, srvGpu(srv < 0 ? SRV_NULL : srv));
   cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); cl->DrawInstanced(4, 1, 0, 0);
 }
@@ -451,8 +452,8 @@ static BMDDisplayMode modeFor(int w, int h, int fpsN, int fpsD, bool inter) {
 static bool gInter = false;
 /* Bildpaket für SDI/Encoder: 8 Bit UYVY oder 10 Bit v210 (Zeilen auf 48 Bildpunkte / 128 Byte gerundet, wie DeckLink es will) */
 static void packSetup(Tex& t, int id, bool v210, UINT& rowB, int& texW, UINT& pitch) {
-  if (v210) { rowB = (UINT)((gW + 47) / 48) * 128; texW = (int)(rowB / 4); mkTex(t, texW, gH, 200 + id % 40, 200 + id % 40, D3D12_RESOURCE_STATE_RENDER_TARGET, DXGI_FORMAT_R10G10B10A2_UNORM); }
-  else { rowB = (UINT)gW * 2; texW = gW / 2; mkTex(t, texW, gH, 200 + id % 40, 200 + id % 40, D3D12_RESOURCE_STATE_RENDER_TARGET); }
+  if (v210) { rowB = (UINT)((gW + 47) / 48) * 128; texW = (int)(rowB / 4); mkTex(t, texW, gH, -1, RTV_PACK0 + id % 64, D3D12_RESOURCE_STATE_RENDER_TARGET, DXGI_FORMAT_R10G10B10A2_UNORM); }
+  else { rowB = (UINT)gW * 2; texW = gW / 2; mkTex(t, texW, gH, -1, RTV_PACK0 + id % 64, D3D12_RESOURCE_STATE_RENDER_TARGET); }
   pitch = (rowB + 255) & ~255u; }
 static void packDraw(Tex& t, Tex* S, bool v210, int texW, int w, int h) {
   if (v210) { draw(rtv(t.rtv), texW, h, S ? S->srv : pgm.srv, psoToV210, 0, 0, 1, 1, S ? 1.f : 0.f, -1, (float)w); return; }   // alpha 0 = Schwarz
@@ -704,10 +705,11 @@ static void amixTick() {
   plMix(M, N);   // Medien-Player: gleicher Block, gleicher Takt
   ainMix(M, N, plVis);   // Mikrofone / USB / Line (WASAPI), an den Maschinen-Takt angeglichen
   if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) { std::vector<float> t((size_t)N * 2); for (int k = 0; k < N; k++) { float v = 0.1f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * 1000 / 48000; t[2 * k] = v; t[2 * k + 1] = v; } busIn(SRC_BARS, t.data(), N, f); } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
+  ndiMix(N, plVis);   // NDI-Eingänge über ihre Kanalzüge
   busFinish(M, N, gAMaster);   // Gruppen, Ducking, Aux/N-1, Master (Kompressor, Lautheit, True-Peak-Limiter)
   float pl = 0, pr = 0; for (int k = 0; k < N; k++) { float a = std::max(-1.f, std::min(1.f, M[2 * k])), b = std::max(-1.f, std::min(1.f, M[2 * k + 1])); M[2 * k] = a; M[2 * k + 1] = b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
   gMpkL = std::max(pl, gMpkL * 0.85f); gMpkR = std::max(pr, gMpkR * 0.85f);
-  amonPush(M, N); asioPush(M, N); for (int a = 0; a < MIX_A; a++) if (!gAuxOut[a].empty()) asioAux(a, gAuxOut[a].data(), N);   // Aux 1–4 / N-1 auf ihre ASIO-Kanäle   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
+  amonPush(M, N); asioPush(M, N); ndiAudio(M, N); for (int a = 0; a < MIX_A; a++) if (!gAuxOut[a].empty()) asioAux(a, gAuxOut[a].data(), N);   // Aux 1–4 / N-1 auf ihre ASIO-Kanäle   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
   // Abhören in der Regie: genau die Summe, die auch auf SDI / Stream / Aufnahme geht
   if (gAudConn) { std::lock_guard<std::mutex> l(gAudM); if (gAudQ.size() < 50) { gAudQ.push_back(B.s); gAudCv.notify_one(); } }
   gTick++;
@@ -735,10 +737,11 @@ static void pipDraw(Tex& dst) {
 #include "player.h"
 #include "audio_dev.h"
 #include "asio_host.h"
+#include "ndi.h"
 #define ENGS_W() (pgm.w)
 #define ENGS_H() (pgm.h)
 #include "gfx_gpu.h"
-static bool plIsSrc(int src) { return isPl(src); }
+static bool plIsSrc(int src) { return isPl(src) || isNdi(src); }   // Medien-Player und NDI-Eingänge: gleiche Wege überall
 static void takeTo(int to, int tr, double sec) {   // wie „take“: Preview → Program mit Übergang (läuft im Takt-Faden)
   int from = gPgm; gPvw = to; if (!tr || sec <= 0) { tOn = false; gPgm = to; } else { tFrom = from; tTo = to; tKind = tr; tDur = sec; tT0 = qnow(); tOn = true; } gPvw = from; }
 static void compose() {
@@ -780,7 +783,7 @@ static void readbackCheck() {
   gRb.pending = false; gRb.fv = 0; gRb.done = nullptr;
 }
 
-static int histNeed() { int m = 0, c = gCompF; for (auto& kv : gWins) if (!kv.second->dead && kv.second->which == 0) m = std::max(m, kv.second->delay + c); for (auto& kv : gDl) if (!kv.second->dead && kv.second->src == 0) m = std::max(m, kv.second->delay + c); for (auto& kv : gEnc) if (!kv.second->dead && kv.second->src == 0) m = std::max(m, kv.second->delay + c); return m; }
+static int histNeed() { int m = 0, c = gCompF; for (auto& kv : gWins) if (!kv.second->dead && kv.second->which == 0) m = std::max(m, kv.second->delay + c); for (auto& kv : gDl) if (!kv.second->dead && kv.second->src == 0) m = std::max(m, kv.second->delay + c); for (auto& kv : gEnc) if (!kv.second->dead && kv.second->src == 0) m = std::max(m, kv.second->delay + c); { std::lock_guard<std::mutex> l(gNdiOutM); for (auto& kv : gNdiOut) if (kv.second->src == 0) m = std::max(m, c); } return m; }
 static void histRecord() {   // Programmbild in den Ring (nach compose), danach je verzögertem Ausgang sein Bild holen
   int need = histNeed(); if (need <= 0) { if (gPR.n) ringFree(gPR); return; }
   if (!ringSize(gPR, need + 1, pgm.w, pgm.h)) return; ringHarvest(gPR, fi); ringRecord(gPR, pgm);
@@ -788,6 +791,7 @@ static void histRecord() {   // Programmbild in den Ring (nach compose), danach 
   for (auto& kv : gWins) { Win* W = kv.second; if (!W->dead && W->which == 0 && W->delay + c > 0) W->dly.ok = ringFetch(gPR, W->delay + c, W->dly); }
   for (auto& kv : gDl) { DlOut* O = kv.second; if (!O->dead && O->src == 0 && O->delay + c > 0) O->dly.ok = ringFetch(gPR, O->delay + c, O->dly); }
   for (auto& kv : gEnc) { EncOut* E = kv.second; if (!E->dead && E->src == 0 && E->delay + c > 0) E->dly.ok = ringFetch(gPR, E->delay + c, E->dly); }
+  { std::lock_guard<std::mutex> l(gNdiOutM); for (auto& kv : gNdiOut) { NdiOut* O = kv.second; if (O->src == 0 && c > 0) O->dly.ok = ringFetch(gPR, c, O->dly); } }
 }
 
 /* ---------- Takt-Schleife ---------- */
@@ -816,11 +820,11 @@ static void renderLoop() {
     double t0 = qnow();
     waitFence(frameFence[fi]);   // Puffer dieses Platzes ist frei
     { UINT64* ts = nullptr; D3D12_RANGE rr = {(SIZE_T)fi * 16, (SIZE_T)fi * 16 + 16}; if (frameFence[fi] && SUCCEEDED(tsBuf->Map(0, &rr, (void**)&ts))) { double g = (double)(ts[fi * 2 + 1] - ts[fi * 2]) / tsFreq * 1000; if (g >= 0 && g < 1000) { sumG += g; if (g > mxG) mxG = g; gN++; } D3D12_RANGE none = {0, 0}; tsBuf->Unmap(0, &none); } }
-    readbackCheck(); dlSend(); encSend();
+    readbackCheck(); dlSend(); encSend(); ndiSend();
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
     // Ton zuerst: Block gTick-1 gehört zu diesem Bild
-    uploadInputs(); inHist(); gfxUpload(); plTick(); amixTick(); compose(); fillKey(); histRecord(); outputs(); dlRecord(); encRecord(); readbackRecord();
+    uploadInputs(); inHist(); gfxUpload(); plTick(); ndiTick(); amixTick(); compose(); fillKey(); histRecord(); outputs(); dlRecord(); encRecord(); ndiRecord(); readbackRecord();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);
@@ -911,6 +915,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "adevs" || c == "ain" || c == "amon") return adHandle(c, o);
   if (c == "asiolist" || c == "asio" || c == "asiopanel") return asioHandle(c, o);
   if (c == "strip" || c == "bus" || c == "mastercfg" || c == "mixstate") return mixHandle(c, o);
+  if (c == "ndilist" || c == "ndiin" || c == "ndiout" || c == "ndistate") return ndiHandle(c, o);
   if (c.rfind("pl", 0) == 0 && (c == "pllist" || c == "plload" || c == "plplay" || c == "plpause" || c == "plcue" || c == "plseek" || c == "plset" || c == "plclose")) return plHandle(c, o, reply);
   if (c == "ovl") {   // Overlay-Ebene 0/1: src (Player, Eingang; -1 = aus), on, sec (Blende)
     int L = (int)jnum(o, "layer", 0); if (L < 0 || L > 1) return JW().b("ok", false).t("error", "layer 0–1").done(); double sec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.3)));

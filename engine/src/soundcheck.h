@@ -15,7 +15,7 @@ static void scHeader(FILE* f, uint64_t frames) { uint32_t data = (uint32_t)std::
 
 /* Aus busIn: Roh-Ton mitschneiden oder durch die Aufnahme ersetzen */
 static void scTap(int src, float* raw, int N) {
-  int m = gScMode.load(); if (!m || src == 5000) return;   // Jingles bleiben immer live size_t n2 = (size_t)N * 2; std::lock_guard<std::mutex> l(gScM);
+  int m = gScMode.load(); if (!m || src == 5000) return; /* Jingles bleiben immer live */ size_t n2 = (size_t)N * 2; std::lock_guard<std::mutex> l(gScM);
   if (m == 1) { auto it = gScT.find(src); ScTrack* T = it != gScT.end() ? it->second : nullptr;
     if (!T) { if (gScT.size() >= 64) return; T = new ScTrack(); T->src = src; std::wstring p = gScDir + L"\\ch_" + std::to_wstring(src) + L".wav"; T->f = _wfopen(p.c_str(), L"wb"); if (!T->f) { delete T; gScErr = "Aufnahme-Datei lässt sich nicht anlegen"; return; }
       scHeader(T->f, 0); T->pad = gScFrames; T->frames = gScFrames; gScT[src] = T; }   // spät dazugekommen: vorne Stille (schreibt der Faden), damit alle Spuren gleich lang sind

@@ -1,7 +1,7 @@
 /* Flitzi Local – App-Fenster um die Flitzi-Live-Regie.
    Startet den lokalen Flitzi-Server (läuft auch ohne Internet), öffnet die Regie in einem eigenen Fenster,
    erlaubt Kamera, Mikro und Bildschirme ohne Nachfragen und legt Ausgabe-Fenster auf anderen Monitoren direkt ins Vollbild. */
-const { app, BrowserWindow, session, screen, shell, dialog, desktopCapturer, Menu, ipcMain } = require('electron');
+const { app, BrowserWindow, session, screen, shell, dialog, desktopCapturer, Menu, ipcMain, powerSaveBlocker } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -18,6 +18,11 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 /* Immer die starke Grafikkarte (RTX statt Onboard): Chromium-Schalter + Windows-Grafikeinstellung nur für diese App */
 app.commandLine.appendSwitch('force_high_performance_gpu');
+/* Feste Hardware-Wahl (Einstellungen → Grafikkarte): Maschine und Chromium laufen auf derselben Karte, nichts springt live um */
+const HWS = { adapter: '', adapterName: '', gfxPath: 'gpu' };
+try { Object.assign(HWS, JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'hardware.json'), 'utf8'))); } catch (e) {}
+if (/^-?\d+,\d+$/.test(HWS.adapter || '')) app.commandLine.appendSwitch('use-adapter-luid', HWS.adapter);   // Chromium-Format: hoch,tief
+function hwsSave() { try { fs.writeFileSync(path.join(app.getPath('userData'), 'hardware.json'), JSON.stringify(HWS, null, 1)); } catch (e) {} }
 app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 function gpuPref() {
@@ -27,16 +32,16 @@ function gpuPref() {
     require('child_process').execFile('reg', ['add', 'HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences', '/v', exe, '/t', 'REG_SZ', '/d', 'GpuPreference=2;', '/f'], { windowsHide: true }, err => log(err ? 'Grafik-Vorgabe nicht gesetzt: ' + err.message : 'Grafik-Vorgabe: Hohe Leistung für ' + exe));
   } catch (e) { log('Grafik-Vorgabe Fehler', e.message); }
 }
-let GPU = { name: '', vendor: '', integrated: false, all: [] };
+let GPU = { name: '', vendor: '', integrated: false, all: [], ven: 0, dev: 0 };
 async function gpuCheck() {
   try {
     let I = await app.getGPUInfo('basic'); try { const C = await app.getGPUInfo('complete'); if (C && C.gpuDevice && C.gpuDevice.some(d => d.deviceString)) I = C; } catch (e) {} const D = (I && I.gpuDevice) || [];
     const ven = v => ({ 0x10de: 'NVIDIA', 0x1002: 'AMD', 0x8086: 'Intel', 0x1414: 'Microsoft' }[v] || ('0x' + (v || 0).toString(16)));
     const act = D.find(d => d.active) || D[0] || {};
-    GPU = { name: act.deviceString || ven(act.vendorId), vendor: ven(act.vendorId), integrated: act.vendorId === 0x8086, all: D.map(d => (d.deviceString || ven(d.vendorId)) + (d.active ? ' (aktiv)' : '')) };
+    GPU = { ven: act.vendorId || 0, dev: act.deviceId || 0, name: act.deviceString || ven(act.vendorId), vendor: ven(act.vendorId), integrated: act.vendorId === 0x8086, all: D.map(d => (d.deviceString || ven(d.vendorId)) + (d.active ? ' (aktiv)' : '')) };
     log('Grafikkarte:', GPU.name, '| alle:', GPU.all.join(', '));
     const strong = D.find(d => d.vendorId === 0x10de || d.vendorId === 0x1002);
-    if (GPU.integrated && strong && mainWin) dialog.showMessageBox(mainWin, { type: 'warning', title: 'Falsche Grafikkarte', message: 'Flitzi läuft gerade auf der Onboard-Grafik.', detail: 'Die starke Karte (' + (strong.deviceString || ven(strong.vendorId)) + ') ist jetzt eingestellt und wird nach einem Neustart von Flitzi Local benutzt. Wichtig: alle Monitore an die Grafikkarte anschließen, nicht ans Mainboard.', buttons: ['OK'] });
+    if (GPU.integrated && strong && mainWin && !HWS.adapter) dialog.showMessageBox(mainWin, { type: 'warning', title: 'Falsche Grafikkarte', message: 'Flitzi läuft gerade auf der Onboard-Grafik.', detail: 'Die starke Karte (' + (strong.deviceString || ven(strong.vendorId)) + ') ist jetzt eingestellt und wird nach einem Neustart von Flitzi Local benutzt. Wichtig: alle Monitore an die Grafikkarte anschließen, nicht ans Mainboard.', buttons: ['OK'] });
   } catch (e) { log('Grafik-Info Fehler', e.message); }
 }
 
@@ -44,7 +49,9 @@ if (process.env.FLITZI_USERDATA) app.setPath('userData', process.env.FLITZI_USER
 if (!app.requestSingleInstanceLock()) { app.quit(); }
 app.on('second-instance', () => { if (mainWin) { if (mainWin.isMinimized()) mainWin.restore(); mainWin.focus(); } });
 
-function log(...a) { try { fs.appendFileSync(path.join(app.getPath('userData'), 'flitzi-local.log'), new Date().toISOString() + ' ' + a.join(' ') + '\n'); } catch (e) {} if (TEST) console.log(...a); }
+let LOGN = 0;
+function log(...a) { try { const f = path.join(app.getPath('userData'), 'flitzi-local.log'); fs.appendFileSync(f, new Date().toISOString() + ' ' + a.join(' ') + '\n');
+    if (++LOGN % 200 === 0 && fs.statSync(f).size > 20 * 1048576) { try { fs.rmSync(f + '.1', { force: true }); } catch (e) {} fs.renameSync(f, f + '.1'); } } catch (e) {} if (TEST) console.log(...a); }   // ab 20 MB umschalten (10 Tage Betrieb)
 
 /* ---------- lokaler Server ---------- */
 function ping() { return new Promise(r => { const q = http.get(ORIGIN + '/box/status', res => { res.resume(); r(res.statusCode === 200); }); q.on('error', () => r(false)); q.setTimeout(1500, () => { q.destroy(); r(false); }); }); }
@@ -54,6 +61,8 @@ function serverExe() {
   const c = [path.join(process.resourcesPath || '', 'server', n), path.join(__dirname, 'server', n)];
   return c.find(f => fs.existsSync(f));
 }
+/* Feste Show-Version: die Oberfläche liegt der App bei (resources/ui) – ändert sich nur mit einem App-Update */
+let UIV = null; function uiDir() { const d = path.join(process.resourcesPath || __dirname, 'ui'); if (!fs.existsSync(path.join(d, 'index.html'))) return null; try { UIV = JSON.parse(fs.readFileSync(path.join(d, 'ui-version.json'), 'utf8')); } catch (e) {} return d; }
 async function startServer() {
   if (await ping()) { log('Server läuft schon auf', PORT); return true; }
   const exe = serverExe(); if (!exe) { log('Server-Datei fehlt'); return false; }
@@ -61,7 +70,8 @@ async function startServer() {
   /* Test-Builds von Feature-Branches: vorschau-quelle.txt (vom Build angelegt) zeigt auf die passende Vorschau der Seite – nur *-titler-core-Vorschauen erlaubt */
   let up = null; try { const t = fs.readFileSync(path.join(__dirname, 'vorschau-quelle.txt'), 'utf8').trim(); if (/^https:\/\/[a-z0-9-]+-titler-core\.cihan-hazar\.workers\.dev$/.test(t)) up = t; } catch (e) {}
   if (up) log('Seite kommt aus der Vorschau', up);
-  server = spawn(exe, process.env.FLITZI_VORSCHAU ? ['--vorschau'] : [], { env: Object.assign({}, process.env, { FLITZI_NOOPEN: '1', FLITZI_BOX_DIR: dir, FLITZI_PORT: String(PORT) }, up ? { FLITZI_UP: up } : {}), windowsHide: true, stdio: 'ignore' });
+  const ui = uiDir(); if (ui) log('Oberfläche aus der App (feste Show-Version):', UIV ? UIV.stand + ' · ' + UIV.app : ui);
+  server = spawn(exe, process.env.FLITZI_VORSCHAU ? ['--vorschau'] : [], { env: Object.assign({}, process.env, { FLITZI_NOOPEN: '1', FLITZI_BOX_DIR: dir, FLITZI_PORT: String(PORT) }, up ? { FLITZI_UP: up } : {}, ui ? { FLITZI_UI_DIR: ui } : {}), windowsHide: true, stdio: 'ignore' });
   server.on('exit', c => { log('Server beendet', c); server = null; if (!quitting && mainWin) mainWin.webContents.send('fz-server', 'weg'); });
   for (let i = 0; i < 60; i++) { if (await ping()) return true; await new Promise(r => setTimeout(r, 500)); }
   return false;
@@ -105,6 +115,10 @@ function wire(wc) {
   wc.on('console-message', (e, level, msg, line, src) => { if (level >= 3) log('Seite-Fehler:', String(msg).slice(0, 500), src ? '(' + String(src).split('/').pop() + ':' + line + ')' : ''); });
   wc.on('did-fail-load', (e, code, desc, url) => log('Laden fehlgeschlagen', code, desc, url));
   wc.on('render-process-gone', (e, d) => { log('Fenster abgestürzt', d.reason, d.exitCode); if (d.reason !== 'clean-exit' && !quitting) setTimeout(() => { try { wc.reload(); } catch (x) {} }, 800); });
+  /* Ablauf-Kern: hängt die Oberfläche, läuft das Bild in der Maschine weiter (Player, NEXT, Uhrzeit-Auslöser übernimmt KERN).
+     Hängt sie länger als 8 s, wird sie neu geladen – sie holt sich danach den Zustand aus der Maschine. */
+  wc.on('unresponsive', () => { log('Oberfläche antwortet nicht – Maschine läuft weiter'); clearTimeout(wc._fzHang); wc._fzHang = setTimeout(() => { if (quitting) return; log('Oberfläche hängt seit 8 s – lade neu'); try { wc.forcefullyCrashRenderer(); } catch (x) {} setTimeout(() => { try { wc.reload(); } catch (x) {} }, 500); }, 8000); });
+  wc.on('responsive', () => { clearTimeout(wc._fzHang); log('Oberfläche antwortet wieder'); });
   wc.on('before-input-event', (e, i) => {
     if (i.type !== 'keyDown') return;
     if (i.key === 'F11') { const w = BrowserWindow.fromWebContents(wc); if (w) w.setFullScreen(!w.isFullScreen()); e.preventDefault(); }
@@ -129,7 +143,33 @@ async function createMain() {
 }
 
 /* Regie öffnen, sobald die Seite bereit ist (Hinweis aus dem Preload) */
-ipcMain.handle('fz-info', () => ({ version: app.getVersion(), port: PORT, test: TEST, gpu: GPU }));
+ipcMain.handle('fz-info', () => ({ version: app.getVersion(), port: PORT, test: TEST, gpu: GPU, ui: UIV }));
+/* ===== Updates (Installer + Updater + Zurück auf eine frühere Version) =====
+   Versionen liegen als Releases auf GitHub (thecolorzero/flitzi-local), behalten werden die letzten 2 (später mehr).
+   Nichts passiert automatisch: prüfen ja, laden und installieren nur auf Knopfdruck – und nie im Live- oder Show-Modus. */
+const UPD = { st: 'idle', v: '', notes: '', pct: 0, err: '', list: null, au: null, target: '' };
+const UPD_REPO = 'thecolorzero/flitzi-local', UPD_LATEST = 'https://github.com/' + UPD_REPO + '/releases/latest/download';
+function updAu() { if (UPD.au !== null) return UPD.au; try { const { autoUpdater } = require('electron-updater'); autoUpdater.autoDownload = false; autoUpdater.autoInstallOnAppQuit = false; autoUpdater.logger = { info: m => log('Update:', String(m).slice(0, 200)), warn: m => log('Update (Warnung):', String(m).slice(0, 200)), error: m => log('Update (Fehler):', String(m).slice(0, 200)), debug: () => {} };
+    autoUpdater.on('checking-for-update', () => updSet({ st: 'checking' })); autoUpdater.on('update-not-available', () => updSet({ st: 'none' }));
+    autoUpdater.on('update-available', i => updSet({ st: 'available', v: i.version, notes: typeof i.releaseNotes === 'string' ? i.releaseNotes.replace(/<[^>]+>/g, '').slice(0, 2000) : '' }));
+    autoUpdater.on('download-progress', p => updSet({ st: 'downloading', pct: Math.round(p.percent || 0) })); autoUpdater.on('update-downloaded', i => updSet({ st: 'ready', v: i.version }));
+    autoUpdater.on('error', e => updSet({ st: 'error', err: String(e && e.message || e).slice(0, 300) })); UPD.au = autoUpdater; } catch (e) { log('Updater fehlt in diesem Build:', e.message); UPD.au = false; } return UPD.au; }
+function updSet(o) { Object.assign(UPD, o); for (const w of BrowserWindow.getAllWindows()) try { w.webContents.send('fz-upd', updInfo()); } catch (e) {} }
+function updInfo() { return { st: UPD.st, v: UPD.v, notes: UPD.notes, pct: UPD.pct, err: UPD.err, cur: app.getVersion(), ui: UIV, target: UPD.target, mode: KERN.mode || '', can: !!updAu() }; }
+function updFeed(ver) { const au = updAu(); if (!au) return false; au.allowDowngrade = !!ver; au.setFeedURL({ provider: 'generic', url: ver ? 'https://github.com/' + UPD_REPO + '/releases/download/v' + ver : UPD_LATEST }); UPD.target = ver || ''; return true; }
+function updBusy() { if (KERN.mode === 'live' || KERN.mode === 'show') return 'Im Live- oder Show-Modus wird nicht aktualisiert – erst auf „Vorbereiten“ stellen.'; if ([...STR.values()].some(S => S.state === 'live')) return 'Stream oder Aufnahme läuft – erst beenden.'; return ''; }
+function updVersions() { return new Promise(ok => { require('https').get('https://api.github.com/repos/' + UPD_REPO + '/releases?per_page=20', { headers: { 'user-agent': 'flitzi-local', accept: 'application/vnd.github+json' } }, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => {
+  try { const L = JSON.parse(b); ok(Array.isArray(L) ? L.filter(x => /^v\d+\.\d+\.\d+$/.test(x.tag_name) && !x.draft).map(x => ({ v: x.tag_name.slice(1), date: x.published_at, notes: String(x.body || '').slice(0, 1500), pre: !!x.prerelease })) : []); } catch (e) { ok([]); } }); }).on('error', () => ok([])); }); }
+ipcMain.handle('fz-upd', async (e, c) => { const au = updAu(); c = c || {};
+  if (c.c === 'info') return updInfo();
+  if (!au) return Object.assign(updInfo(), { error: 'Updates gibt es nur in der installierten App (ab Version 2.2).' });
+  if (c.c === 'versions') return { ok: true, list: await updVersions(), cur: app.getVersion() };
+  if (c.c === 'check') { updFeed(c.v || ''); try { await au.checkForUpdates(); } catch (err) { updSet({ st: 'error', err: err.message }); } return updInfo(); }
+  if (c.c === 'download') { const b = updBusy(); if (b) return Object.assign(updInfo(), { error: b }); try { au.downloadUpdate().catch(err => updSet({ st: 'error', err: err.message })); updSet({ st: 'downloading', pct: 0 }); } catch (err) { updSet({ st: 'error', err: err.message }); } return updInfo(); }
+  if (c.c === 'install') { const b = updBusy(); if (b) return Object.assign(updInfo(), { error: b }); if (UPD.st !== 'ready') return Object.assign(updInfo(), { error: 'Update ist noch nicht geladen.' });
+    log('Update: installiere ' + UPD.v + ' und starte neu'); quitting = true; ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} setTimeout(() => au.quitAndInstall(false, true), 600); return { ok: true }; }
+  return { ok: false, error: 'unbekannt' }; });
+setTimeout(() => { if (TEST || !updAu()) return; updFeed(''); updAu().checkForUpdates().catch(() => {}); setInterval(() => { if (UPD.st === 'idle' || UPD.st === 'none' || UPD.st === 'error') { updFeed(''); updAu().checkForUpdates().catch(() => {}); } }, 6 * 3600 * 1000); }, 30000);
 /* ===== Videomaschine (eigener Prozess, Direct3D 12) – Start, Steuerkanal, Wiederanlauf =====
    Die Maschine läuft getrennt von der Oberfläche: hängt oder lädt die Oberfläche neu, läuft das Bild weiter.
    Stürzt die Maschine ab, startet sie hier sofort neu; die Oberfläche bekommt 'restart' und schickt ihren Zustand neu. */
@@ -145,15 +185,16 @@ function engConnect(tries) { return new Promise((ok, no) => { const net = requir
 function engStart() {
   if (ENG.starting) return ENG.starting; const exe = engExe(); if (!exe) return Promise.reject(new Error('Videomaschine fehlt in dieser App-Version'));
   ENG.want = true; ENG.starting = new Promise((ok, no) => {
-    const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')], { windowsHide: true, stdio: 'ignore' });
-    ENG.proc = p; log('Videomaschine gestartet (pid ' + p.pid + ')');
+    const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : []), { windowsHide: true, stdio: 'ignore' }); ENG.fatal = '';
+    ENG.proc = p; log('Videomaschine gestartet (pid ' + p.pid + ')'); setTimeout(() => { try { showProf().engineStarted(); } catch (e) {} }, 500);
     p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
+      if (code === 3) { ENG.fatal = 'Die eingestellte Grafikkarte (' + (HWS.adapterName || HWS.adapter) + ') ist nicht da. Einstellungen → Grafikkarte.'; log(ENG.fatal); engEvent({ t: 'fatal', error: ENG.fatal }); return; }   // kein stilles Ausweichen
       if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } });
     engConnect(60).then(ok, e => { ENG.starting = null; no(e); });
   }); return ENG.starting;
 }
 /* Zustand merken, damit die Maschine nach einem Absturz genau so weiterläuft (Format, Eingänge, Ausgänge mit Sync, Programm/Vorschau) */
-const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null };
+const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null, pl: new Map(), plpos: new Map(), ovl: {} };
 /* ---------- Langzeit-Protokoll (z. B. 8-h-Test): alle 10 s eine Zeile CSV mit Takt, Bildern, Drift, Last, Ton, Notbetrieb ---------- */
 const PROT = { on: false, file: '', t0: 0, f0: 0, n: 0, last: null, sum: null, tm: null };
 function protDir() { const d = path.join(app.getPath('userData'), 'protokolle'); try { fs.mkdirSync(d, { recursive: true }); } catch (e) {} return d; }
@@ -191,9 +232,30 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
     if (cmd.i != null && cmd.i >= 0) { const x = ATON.in[cmd.i] || (ATON.in[cmd.i] = {}); for (const k of K) if (k in cmd) { x[k] = cmd[k]; ch = true; } }
     for (const k of ['master', 'tone']) if (k in cmd) { ATON.g[k] = cmd[k]; ch = true; } if (ch) atonSave(); return; }
   if (c === 'pip') { ENGS.pip = ENGS.pip || {}; ENGS.pip[cmd.slot | 0] = Object.assign({}, cmd, { cut: 1 }); return; }
+  if (c === 'plload') { const k = res.p != null ? res.p : cmd.p; const o = Object.assign({}, cmd); delete o.id; o.p = k; ENGS.pl.set(k, o); return; }
+  if (c === 'plset') { const o = ENGS.pl.get(cmd.p); if (o) { const x = Object.assign({}, cmd); delete x.id; delete x.c; Object.assign(o, x); } return; }
+  if (c === 'plclose') { ENGS.pl.delete(cmd.p); ENGS.plpos.delete(cmd.p); return; }
+  if (c === 'ovl') { ENGS.ovl[cmd.layer | 0] = Object.assign({}, cmd, { sec: 0 }); return; }
+  // Mischpult: Kanalzüge, Gruppen/Aux und Summe merken (Feld für Feld, flach – wie die Maschine sie bekommt)
+  if (c === 'strip' && cmd.src != null) { const M = ATON.mix = ATON.mix || { s: {}, b: {}, m: {} }; const x = M.s[cmd.src] || (M.s[cmd.src] = {}); for (const [k, v] of Object.entries(cmd)) if (k !== 'c' && k !== 'id' && k !== 'src') x[k] = v; atonSave(); return; }
+  if (c === 'bus' && cmd.bus != null) { const M = ATON.mix = ATON.mix || { s: {}, b: {}, m: {} }; const x = M.b[cmd.bus] || (M.b[cmd.bus] = {}); for (const [k, v] of Object.entries(cmd)) if (k !== 'c' && k !== 'id' && k !== 'bus' && k !== 'talk') x[k] = v; atonSave(); return; }   // Talkback ist ein Tastendruck – nie speichern
+  // NDI: Eingänge und Ausgänge merken (kommen nach einem Neustart der Maschine wieder)
+  if (c === 'ndiin' && cmd.k != null && 'src' in cmd) { const N = ATON.ndi = ATON.ndi || { in: {}, out: {} }; if (cmd.src) N.in[cmd.k] = { src: cmd.src, name: cmd.name || '' }; else delete N.in[cmd.k]; atonSave(); return; }
+  if (c === 'ndiout' && cmd.out != null) { const N = ATON.ndi = ATON.ndi || { in: {}, out: {} }; if (cmd.close) delete N.out[cmd.out]; else N.out[cmd.out] = Object.assign(N.out[cmd.out] || {}, ...['name', 'src', 'audio'].filter(q => q in cmd).map(q => ({ [q]: cmd[q] }))); atonSave(); return; }
+  if (c === 'talk') { const M = ATON.mix = ATON.mix || { s: {}, b: {}, m: {} }; M.t = Object.assign(M.t || {}, ...['src', 'dimDb'].filter(q => q in cmd).map(q => ({ [q]: cmd[q] }))); atonSave(); return; }
+  if (c === 'jload' && cmd.slot != null) { const J = ATON.jin = ATON.jin || { s: {}, v: {} }; if (cmd.file) J.s[cmd.slot] = Object.assign(J.s[cmd.slot] || {}, { file: cmd.file, name: cmd.name || '' }); else delete J.s[cmd.slot]; atonSave(); return; }
+  if (c === 'jcfg' && cmd.slot != null) { const J = ATON.jin = ATON.jin || { s: {}, v: {} }; const x = J.s[cmd.slot]; if (x) { x.cfg = x.cfg || {}; for (const [k, v] of Object.entries(cmd)) if (!['c', 'id', 'slot'].includes(k)) x.cfg[k] = v; atonSave(); } return; }
+  if (c === 'jvol') { const J = ATON.jin = ATON.jin || { s: {}, v: {} }; for (const q of ['gain', 'mute']) if (q in cmd) J.v[q] = cmd[q]; atonSave(); return; }
+  if (c === 'mastercfg') { const M = ATON.mix = ATON.mix || { s: {}, b: {}, m: {} }; for (const [k, v] of Object.entries(cmd)) if (k !== 'c' && k !== 'id' && k !== 'loudReset') M.m[k] = v; atonSave(); return; }
+  if (c === 'asio') { const A = ATON.asio = ATON.asio || {}; for (const q of ['driver', 'master', 'monitor', 'mongain', 'aux0', 'aux1', 'aux2', 'aux3']) if (q in cmd) A[q] = cmd[q]; if (cmd.driver === '') ATON.asio = null; atonSave(); return; }
+  if (c === 'ain' && 'asio' in cmd) { const k = cmd.k | 0; if (cmd.asio) ATON.ain = Object.assign(ATON.ain || {}, { [k]: { asio: 1, ch: cmd.ch, name: cmd.name || '' } }); else if (ATON.ain) delete ATON.ain[k]; atonSave(); return; }
+  if (c === 'ain' && 'dev' in cmd) { const k = cmd.k | 0; if (cmd.dev) ATON.ain = Object.assign(ATON.ain || {}, { [k]: { dev: cmd.dev, name: cmd.name || '' } }); else if (ATON.ain) delete ATON.ain[k]; atonSave(); }
+  if (c === 'ain' && cmd.k != null) { const x = (ATON.ain || {})[cmd.k | 0]; if (x) { for (const q of ['gain', 'mute', 'delay', 'follow']) if (q in cmd) x[q] = cmd[q]; atonSave(); } return; }
+  if (c === 'amon') { if (cmd.off) ATON.amon = null; else ATON.amon = Object.assign(ATON.amon || {}, ...['dev', 'name', 'gain'].filter(q => q in cmd).map(q => ({ [q]: cmd[q] }))); atonSave(); return; }
   if (c === 'open') setTimeout(() => atonApply(cmd.i), 50);
   if (c === 'format') setTimeout(() => notPush().catch(() => {}), 80);
   if (c === 'format' && Object.keys(ATON.g).length) setTimeout(() => engRaw(Object.assign({ c: 'audio' }, ATON.g)).catch(() => {}), 50);
+  if (c === 'format' && !ENGS._devs) { ENGS._devs = true; setTimeout(() => atonDevs().catch(() => {}), 120); }
   if (c === 'format') { ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter }; if (GFX.cfg && (GFX.w !== cmd.w || GFX.h !== cmd.h)) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 300); }
   else if (c === 'dlout') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.dls.set(res.win, { dev: cmd.dev, master: !!cmd.master, src: cmd.src | 0 }); ENGS.map.set(res.win, res.win); }
   else if (c === 'dlclose') ENGS.dls.delete(cmd._orig || cmd.id);
@@ -204,14 +266,30 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
   else if (c === 'open') ENGS.inputs.add(cmd.i); else if (c === 'close') ENGS.inputs.delete(cmd.i);
   else if (c === 'win') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.wins.set(res.win, { mon: cmd.mon, which: cmd.which, master: !!cmd.master }); ENGS.map.set(res.win, res.win); }
   else if (c === 'winclose') ENGS.wins.delete(cmd._orig || cmd.id);
+  else if (c === 'map' && cmd.win != null) { const id = cmd._orig || cmd.win, w = ENGS.wins.get(id) || ENGS.dls.get(id); if (w) w.crop = { x: cmd.x, y: cmd.y, w: cmd.w, h: cmd.h, mode: cmd.mode | 0 }; }   // Feed-Mapping: Ausschnitt merken
   else if (c === 'state') { ENGS.pgm = res.program; ENGS.pvw = res.preview; }
   else if (c === 'cut') ENGS.pgm = cmd.src; else if (c === 'pvw') ENGS.pvw = cmd.src; }
+/* Player nach einem Maschinen-Absturz: gleiche Datei, gleicher Platz, an der letzten Stelle weiter (wie vMix nach einem Neustart) */
+async function plRestore() {
+  for (const [k, o] of ENGS.pl) { const r = await engRaw(Object.assign({}, o, { c: 'plload', p: k }), 20000); const P = ENGS.plpos.get(k);
+    if (r && r.ok && P) { const lost = P.state === 'läuft' ? (Date.now() - P.t) / 1000 : 0; if (P.pos > 0.05 || lost > 0) await engRaw({ c: 'plseek', p: k, t: P.pos + lost }); if (P.state === 'läuft') await engRaw({ c: 'plplay', p: k }); } }
+  for (const o of Object.values(ENGS.ovl)) await engRaw(o);
+  await atonDevs(); }
+async function atonDevs() {   // Ton-Geräte (ASIO, Mikrofone, Abhören) – auch nach App-Neustart
+  if (ATON.asio && ATON.asio.driver) { const r = await engRaw(Object.assign({ c: 'asio' }, ATON.asio), 20000); log('ASIO:', ATON.asio.driver, r && r.state, r && r.error || ''); }
+  for (const [k, x] of Object.entries(ATON.ain || {})) if (x && (x.dev || x.asio)) await engRaw(Object.assign({ c: 'ain', k: +k }, x));
+  if (ATON.amon) await engRaw(Object.assign({ c: 'amon' }, ATON.amon));
+  const MX = ATON.mix; if (MX) { for (const [id, x] of Object.entries(MX.b || {})) await engRaw(Object.assign({ c: 'bus', bus: +id }, x)); for (const [src, x] of Object.entries(MX.s || {})) await engRaw(Object.assign({ c: 'strip', src: +src }, x)); if (MX.m && Object.keys(MX.m).length) await engRaw(Object.assign({ c: 'mastercfg' }, MX.m)); if (MX.t) await engRaw(Object.assign({ c: 'talk' }, MX.t)); }
+  const JN = ATON.jin; if (JN) { for (const [k, x] of Object.entries(JN.s || {})) if (x && x.file) { await engRaw({ c: 'jload', slot: +k, file: x.file, name: x.name || '' }); if (x.cfg) await engRaw(Object.assign({ c: 'jcfg', slot: +k }, x.cfg)); } if (JN.v && Object.keys(JN.v).length) await engRaw(Object.assign({ c: 'jvol' }, JN.v)); }
+  const ND = ATON.ndi; if (ND) { for (const [k, x] of Object.entries(ND.in || {})) await engRaw({ c: 'ndiin', k: +k, src: x.src, name: x.name }); for (const [o, x] of Object.entries(ND.out || {})) await engRaw(Object.assign({ c: 'ndiout', out: +o }, x)); } }
+setInterval(async () => { if (!ENG.sock || !ENGS.pl.size) return; const r = await engRaw({ c: 'pllist' }, 1500); if (!r || !r.ok) return; const now = Date.now(); for (const x of r.list || []) ENGS.plpos.set(x.p, { pos: x.pos, state: x.state, t: now }); }, 1000);
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
   await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }
   if (Object.keys(ATON.g).length) await engRaw(Object.assign({ c: 'audio' }, ATON.g)); await notPush().catch(() => {});
-  for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); } }
-  for (const [orig, d] of ENGS.dls) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0 }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); } }
+  for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); if (w.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, w.crop)); } }
+  for (const [orig, d] of ENGS.dls) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0 }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); if (d.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, d.crop)); } }
   if (ENGS.pgm != null) await engRaw({ c: 'cut', src: ENGS.pgm }); for (const p of Object.values(ENGS.pip || {})) await engRaw(p); if (ENGS.pvw != null) await engRaw({ c: 'pvw', src: ENGS.pvw });
+  await plRestore();
   if (GFX.cfg) await gfxOpen(GFX.cfg).catch(() => {});
   for (const S of STR.values()) { S.encId = 0; try { S.proc && S.proc.kill(); } catch (e) {} if (!S.proc) strRun(S); } }
 function engRaw(cmd, tmo) { if (!ENG.sock) return Promise.resolve({ ok: false, error: 'Maschine läuft nicht' });
@@ -219,7 +297,7 @@ function engRaw(cmd, tmo) { if (!ENG.sock) return Promise.resolve({ ok: false, e
 setInterval(() => { if (ENG.sock && ENGS.fmt) engRaw({ c: 'state' }).then(r => engTrack({ c: 'state' }, r)).catch(() => {}); }, 1000);
 /* ---------- Flitzi-Grafik als Ebene in der Videomaschine ----------
    Unsichtbare Grafik-Seite (#out=…, transparent) rendert offscreen; jeder geänderte Bereich geht als BGRA über die Grafik-Pipe in die Maschine. */
-const GFX = { win: null, sock: null, w: 0, h: 0, full: true, sent: 0, skipped: 0, cfg: null };
+const GFX = { win: null, sock: null, w: 0, h: 0, full: true, sent: 0, skipped: 0, cfg: null, gpu: true, busyTex: false, gpuOk: 0, gpuFail: 0, gpuDrop: 0, mode: '' };
 function gfxClose() { const w = GFX.win; GFX.win = null; try { w && !w.isDestroyed() && w.destroy(); } catch (e) {} try { GFX.sock && GFX.sock.destroy(); } catch (e) {} GFX.sock = null; }
 function gfxSend(x, y, w, h, px, clear) { const s = GFX.sock; if (!s || s.destroyed) return false;
   if (s.writableLength > 48 * 1024 * 1024) { GFX.skipped++; GFX.full = true; return false; }   // Maschine kommt nicht hinterher: Bild auslassen, danach ganzes Bild
@@ -230,9 +308,23 @@ async function gfxOpen(cfg) {
   const r = await engRaw({ c: 'gfx', on: true, clear: 1 }); if (!r || !r.ok || !r.pipe) return { ok: false, error: (r && r.error) || 'Maschine kennt die Grafik-Ebene nicht (alte Version?)' };
   await new Promise((ok, no) => { const net = require('net'); const s = net.connect(r.pipe); s.once('connect', () => { GFX.sock = s; ok(); }); s.once('error', no); s.on('close', () => { if (GFX.sock === s) GFX.sock = null; }); s.on('error', () => {}); }).catch(e => { log('Grafik-Pipe:', e.message); });
   if (!GFX.sock) return { ok: false, error: 'Grafik-Pipe nicht erreichbar' };
-  const w = new BrowserWindow({ show: false, width: GFX.w, height: GFX.h, useContentSize: true, frame: false, transparent: true, backgroundColor: '#00000000', webPreferences: { offscreen: true, backgroundThrottling: false, contextIsolation: true, sandbox: true } });
+  /* GPU-Weg (wie CasparCG/Aximmetry): Chromium rendert in eine geteilte D3D11-Textur, die Maschine kopiert sie auf der Grafikkarte.
+     Klappt das auf diesem Rechner nicht (andere Grafikkarte, alter Treiber), geht es automatisch über den CPU-Weg (Pipe) weiter. */
+  const useGpu = HWS.gfxPath !== 'cpu' && process.platform === 'win32' && !process.env.FLITZI_GFX_CPU; GFX.err = ''; GFX.mode = useGpu ? 'gpu' : 'cpu';
+  const w = new BrowserWindow({ show: false, width: GFX.w, height: GFX.h, useContentSize: true, frame: false, transparent: true, backgroundColor: '#00000000', webPreferences: { offscreen: useGpu ? { useSharedTexture: true } : true, backgroundThrottling: false, contextIsolation: true, sandbox: true } });
   GFX.win = w; w.webContents.setFrameRate(Math.max(10, Math.min(60, Math.round((f.fps || 50) * (f.inter ? 2 : 1)))));
   w.webContents.on('paint', (e, dirty, image) => { try {
+    const tex = e && e.texture;
+    if (tex) {   // GPU-Weg: Handle an die Maschine, sofort nach dem Kopieren zurückgeben
+      if (GFX.busyTex || !ENG.sock) { GFX.gpuDrop++; try { tex.release(); } catch (x) {} return; }
+      const inf = tex.textureInfo || {}; let hd = 0; try { const hb = inf.sharedTextureHandle; hd = Buffer.isBuffer(hb) ? Number(hb.length >= 8 ? hb.readBigUInt64LE(0) : hb.readUInt32LE(0)) : Number(hb || 0); } catch (x) {}
+      const vr = inf.visibleRect || inf.contentRect || { x: 0, y: 0, width: (inf.codedSize || {}).width || GFX.w, height: (inf.codedSize || {}).height || GFX.h };
+      GFX.busyTex = true;
+      engRaw({ c: 'gfxtex', hd, x: vr.x | 0, y: vr.y | 0, cw: vr.width | 0, ch: vr.height | 0 }, 400).then(r => { try { tex.release(); } catch (x) {} GFX.busyTex = false;
+        if (r && r.ok) { GFX.gpuOk++; return; } GFX.gpuFail++;
+        if (r && r.fallback && !GFX.err) { GFX.err = 'Grafik über die Grafikkarte klappt hier nicht (' + (r.error || '?') + '). Die Maschine hält das letzte Grafikbild. Einstellungen → Grafikkarte: gleiche Karte für alles wählen oder „Kompatibel (über Prozessor)“.';
+          log('Grafik-Ebene:', GFX.err); engEvent({ t: 'gfx-error', error: GFX.err }); } });   // kein automatischer Wechsel des Weges – Entscheidung liegt beim Bediener
+      return; }
     let img = image; const sz = img.getSize(); if (sz.width !== GFX.w || sz.height !== GFX.h) { img = img.resize({ width: GFX.w, height: GFX.h, quality: 'good' }); GFX.full = true; }
     let d = GFX.full ? { x: 0, y: 0, width: GFX.w, height: GFX.h } : { x: dirty.x, y: dirty.y, width: dirty.width, height: dirty.height };
     if (d.width * d.height > GFX.w * GFX.h * 0.6) d = { x: 0, y: 0, width: GFX.w, height: GFX.h };
@@ -240,12 +332,13 @@ async function gfxOpen(cfg) {
     if (gfxSend(d.x, d.y, d.width, d.height, px, false)) GFX.full = false; } catch (err) { log('Grafik-Ebene:', err.message); } });
   w.webContents.on('render-process-gone', () => { log('Grafik-Seite abgestürzt – lade neu'); setTimeout(() => { if (GFX.win === w && !w.isDestroyed()) w.webContents.reload(); }, 500); });
   w.loadURL(cfg.url).catch(e => log('Grafik-Seite:', e.message)); w.webContents.setAudioMuted(true); log('Grafik-Ebene an', GFX.w + 'x' + GFX.h, cfg.url.replace(/#.*$/, '#…'));
-  return { ok: true, w: GFX.w, h: GFX.h };
+  return { ok: true, w: GFX.w, h: GFX.h, mode: GFX.mode };
 }
 /* ---------- Stream + Aufnahme: Maschine → Pipe (UYVY) → ffmpeg (NVENC, sonst Media Foundation) ----------
    ffmpeg (LGPL-Build von BtbN) wird beim ersten Mal nach %APPDATA%/Flitzi Local/ffmpeg geladen. Stream-Schlüssel landen nie im Protokoll. */
 const FF = { busy: null }; const STR = new Map(); let strN = 0;
-function ffExe() { const f = path.join(app.getPath('userData'), 'ffmpeg', 'bin', 'ffmpeg.exe'); return fs.existsSync(f) ? f : null; }
+function ffExe() { const b = path.join(__dirname, 'engine', 'ffmpeg.exe'); if (fs.existsSync(b)) return b;   // mitgeliefert (offline-fest, gleiche Version wie der Player)
+  const f = path.join(app.getPath('userData'), 'ffmpeg', 'bin', 'ffmpeg.exe'); return fs.existsSync(f) ? f : null; }
 function ffGet() { if (ffExe()) return Promise.resolve(ffExe()); if (FF.busy) return FF.busy;
   FF.busy = new Promise((ok, no) => { const https = require('https'); const zip = path.join(app.getPath('temp'), 'flitzi-ffmpeg.zip'), dir = path.join(app.getPath('userData'), 'ffmpeg-tmp');
     const get = (u, n) => https.get(u, { headers: { 'User-Agent': 'Flitzi-Local' } }, res => { if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && n < 6) { res.resume(); return get(res.headers.location, n + 1); }
@@ -259,14 +352,19 @@ function ffGet() { if (ffExe()) return Promise.resolve(ffExe()); if (FF.busy) re
 const strMask = u => String(u || '').replace(/(\/\/[^/]+\/[^?]*\/)[^/?]+$/, '$1••••').replace(/(streamid|passphrase|key)=[^&]+/gi, '$1=••••');
 function strArgs(S, e, enc) {
   const C = S.cfg, fps = e.fps || 50, g = String(Math.round(fps * 2)), vb = Math.max(500, Math.min(80000, +C.vb || (C.kind === 'file' ? 40000 : 6000))), ab = String(Math.max(64, Math.min(320, +C.ab || 160))) + 'k';
-  const a = ['-hide_banner', '-loglevel', 'warning', '-nostats', '-progress', 'pipe:1', '-f', 'rawvideo', '-pix_fmt', 'uyvy422', '-video_size', `${e.w}x${e.h}`, '-framerate', String(fps), '-use_wallclock_as_timestamps', '1', '-i', e.pipe,   // kein -thread_queue_size: neues ffmpeg kennt es nur noch am Ausgang („Invalid argument“, Test 18.12.)
+  const inF = e.v210 ? ['-f', 'v210'] : ['-f', 'rawvideo', '-pix_fmt', 'uyvy422'];   // 10-Bit-Aufnahme: v210 aus der Maschine
+  const a = ['-hide_banner', '-loglevel', 'warning', '-nostats', '-progress', 'pipe:1', ...inF, '-video_size', `${e.w}x${e.h}`, '-framerate', String(fps), '-use_wallclock_as_timestamps', '1', '-i', e.pipe,   // kein -thread_queue_size: neues ffmpeg kennt es nur noch am Ausgang („Invalid argument“, Test 18.12.)
     ];
   /* Ton kommt immer vom Ton-Bus (Regie + Audio-Eingang, gemischt und verzögert in der App) über eine lokale TCP-Verbindung */
   a.push('-f', 'f32le', '-ar', '48000', '-ac', '2', '-use_wallclock_as_timestamps', '1', '-i', `tcp://127.0.0.1:${AB.port}`, '-map', '0:v', '-map', '1:a', '-af', 'aresample=async=1000', '-ac', '2', '-fps_mode', 'cfr', '-r', String(fps));
-  if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', '-preset', C.kind === 'file' ? 'p5' : 'p4', '-tune', C.kind === 'file' ? 'hq' : 'll', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-bf', '2', '-profile:v', 'high', '-pix_fmt', 'yuv420p');
+  const cod = C.kind === 'file' ? (C.codec || 'h264') : 'h264';
+  if (cod === 'prores') a.push('-c:v', 'prores_ks', '-profile:v', '3', '-vendor', 'apl0', '-pix_fmt', e.v210 ? 'yuv422p10le' : 'yuv422p10le');   // ProRes 422 HQ, immer 10 Bit (Profi-Schnitt)
+  else if (cod === 'hevc10' && enc === 'nvenc') a.push('-c:v', 'hevc_nvenc', '-preset', 'p5', '-tune', 'hq', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-profile:v', 'main10', '-pix_fmt', 'p010le');
+  else if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', '-preset', C.kind === 'file' ? 'p5' : 'p4', '-tune', C.kind === 'file' ? 'hq' : 'll', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-bf', '2', '-profile:v', 'high', '-pix_fmt', 'yuv420p');
   else a.push('-c:v', 'h264_mf', '-rate_control', 'cbr', '-b:v', vb + 'k', '-g', g, '-pix_fmt', 'nv12');
-  a.push('-c:a', 'aac', '-b:a', ab, '-ar', '48000');
-  if (C.kind === 'file') a.push('-f', 'matroska', S.file); else if (C.kind === 'srt') a.push('-f', 'mpegts', C.url); else a.push('-flvflags', 'no_duration_filesize', '-f', 'flv', String(C.url || '').replace(/\/+$/, '') + (C.key ? '/' + C.key : ''));
+  a.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv');   // Kennzeichnung: so liefert die Maschine (BT.709, begrenzter Bereich)
+  if (cod === 'prores') a.push('-c:a', 'pcm_s24le', '-ar', '48000'); else a.push('-c:a', 'aac', '-b:a', ab, '-ar', '48000');
+  if (C.kind === 'file') a.push('-f', cod === 'prores' ? 'mov' : 'matroska', S.file); else if (C.kind === 'srt') a.push('-f', 'mpegts', C.url); else a.push('-flvflags', 'no_duration_filesize', '-f', 'flv', String(C.url || '').replace(/\/+$/, '') + (C.key ? '/' + C.key : ''));
   return a; }
 /* ---------- Ton-Bus: Regie-Ton (aus dem Browser) + Audio-Eingang (DirectShow über ffmpeg) → mischen → Delay (bis 20 s, live einstellbar) → alle Encoder ----------
    Takt: Uhr des Rechners (48 kHz). Hängt eine Quelle hinterher oder läuft voraus, wird nachgefüllt bzw. gekürzt (höchstens 250 ms Vorrat). */
@@ -302,7 +400,7 @@ setInterval(() => { if (!AB.srv) return; const due = Number((process.hrtime.bigi
 async function strRun(S) {
   await abStart();
   if (S.stop) return; const exe = await ffGet().catch(e => { S.state = 'error'; S.err = 'ffmpeg ließ sich nicht laden: ' + e.message; return null; }); if (!exe || S.stop) return;
-  if (!S.encId) { const e = await engRaw({ c: 'enc', src: S.cfg.src | 0 }); if (!e || !e.ok) { S.state = 'error'; S.err = (e && e.error) || 'Encoder-Ausgang ging nicht'; return; } S.e = e; S.encId = e.win; }
+  if (!S.encId) { const e = await engRaw({ c: 'enc', src: S.cfg.src | 0, bits: S.cfg.kind === 'file' && (S.cfg.codec === 'prores' || S.cfg.codec === 'hevc10') ? 10 : 8 }); if (!e || !e.ok) { S.state = 'error'; S.err = (e && e.error) || 'Encoder-Ausgang ging nicht'; return; } S.e = e; S.encId = e.win; }
   const args = strArgs(S, S.e, S.enc); S.state = 'start'; S.t0 = Date.now(); S.err = ''; S.prog = {}; log('Stream/Aufnahme', S.id, S.cfg.kind, S.enc, S.cfg.kind === 'file' ? S.file : strMask(S.cfg.url));
   const p = spawn(exe, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); S.proc = p; let errTxt = '';
   p.stdout.on('data', d => { for (const l of String(d).split(/\r?\n/)) { const m = l.match(/^(\w+)=(.*)$/); if (m) S.prog[m[1]] = m[2].trim(); if (l === 'progress=continue') S.state = 'live'; } });
@@ -345,11 +443,38 @@ async function syncMeasure(sec, src) {
   } catch (x) { return { ok: false, error: String(x.message || x) } }
   finally { SYNC_BUSY = false; if (encId && ENG.sock) engRaw({ c: 'encclose', id: encId }).catch(() => {}); }
 }
+/* ===== Ablauf-Kern ===== Die Regie meldet alle 0,5 s ihren Puls und die anstehenden Uhrzeit-Auslöser, die die Maschine allein kann
+   (Player, SDI-Eingänge). Bleibt der Puls länger als 1,5 s aus, löst der Hauptprozess sie selbst aus – die Show läuft weiter. */
+const KERN = { hb: 0, sched: [], fired: new Set(), n: 0, mode: '' };
+/* ===== Speicher-Wächter für Dauerbetrieb (10 Tage): jede Minute alle Teile messen, stündlich ins Protokoll, Trend prüfen =====
+   Wächst ein Teil über Stunden stetig (Leck), kommt eine Warnung in die Regie – lange bevor der Rechner eng wird. Es wird nichts automatisch neu gestartet. */
+const MEMW = { hist: [], warn: {}, lastLog: 0 };
+async function memTick() { try {
+    const M = app.getAppMetrics(); const kb = p => (p.memory && (p.memory.privateBytes || p.memory.workingSetSize)) || 0;
+    const ui = M.filter(p => p.type === 'Tab' || p.type === 'Browser' || p.type === 'GPU' || p.type === 'Utility').reduce((a, p) => a + kb(p), 0) / 1024;
+    const S = ENG.sock ? await engRaw({ c: 'stats' }, 2500) : null; const now = Date.now();
+    const row = { t: now, app: Math.round(ui), eng: S && S.ok ? S.ramProc : null, h: S && S.ok ? S.handles : null, vram: S && S.ok ? S.vramProc : null, sys: S && S.ok ? S.ramSys : null };
+    MEMW.hist.push(row); while (MEMW.hist.length > 60 * 48) MEMW.hist.shift();   // 48 Stunden Verlauf
+    if (now - MEMW.lastLog > 3600000) { MEMW.lastLog = now; log('Speicher: App', row.app, 'MB · Maschine', row.eng, 'MB · Handles', row.h, '· VRAM', row.vram, 'MB · System', row.sys, '%'); }
+    const med = a => { const b = a.filter(x => x != null).sort((x, y) => x - y); return b.length ? b[b.length >> 1] : null; };
+    const win = (from, to) => MEMW.hist.filter(r => r.t >= now - from && r.t < now - to);
+    if (MEMW.hist.length > 60 * 6) for (const [k, lim, nm] of [['app', 400, 'Oberfläche'], ['eng', 300, 'Videomaschine'], ['vram', 400, 'Grafikspeicher'], ['h', 500, 'Handles']]) {   // jetzt vs. vor 6 Stunden
+      const a = med(win(6.5 * 3600000, 6 * 3600000).map(r => r[k])), b = med(win(30 * 60000, 0).map(r => r[k])); if (a == null || b == null) continue;
+      const up = b - a; if (up > lim && up > a * 0.25 && !(MEMW.warn[k] > now - 6 * 3600000)) { MEMW.warn[k] = now; const msg = `${nm} wächst seit Stunden (${a} → ${b}${k === 'h' ? '' : ' MB'}). Läuft weiter – bei Gelegenheit (Pause) App neu starten.`; log('Speicher-Warnung:', msg); engEvent({ t: 'mem-warn', error: msg }); } }
+    if (row.sys != null && row.sys > 92 && !(MEMW.warn.sys > now - 600000)) { MEMW.warn.sys = now; const msg = `Arbeitsspeicher des Rechners fast voll (${row.sys} %).`; log('Speicher-Warnung:', msg); engEvent({ t: 'mem-warn', error: msg }); }
+  } catch (e) {} }
+setInterval(memTick, 60000);
+function kernDay(d) { return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
+setInterval(async () => { if (!KERN.sched.length || !ENG.sock) return; const now = new Date(), day = kernDay(now); if (Date.now() - KERN.hb < 1500) return;
+  for (const x of KERN.sched) { const m = String(x.at || '').match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/); if (!m) continue; const t = new Date(now); t.setHours(+m[1], +m[2], +(m[3] || 0), 0); const key = day + '|' + x.id + '|' + x.at;
+    if (now >= t && now - t < 5000 && !KERN.fired.has(key)) { KERN.fired.add(key); KERN.n++; log('Ablauf-Kern: Oberfläche hängt – löse „' + (x.name || x.id) + '“ (' + x.at + ') selbst aus');
+      await engRaw({ c: 'pvw', src: x.src }); await engRaw({ c: 'take', tr: x.tr | 0, sec: +x.sec || 0 }); } } }, 100);
 async function engCall(cmd) {
+  if (cmd.c === 'kern') { KERN.hb = Date.now(); if (cmd.mode) KERN.mode = String(cmd.mode); if (Array.isArray(cmd.sched)) KERN.sched = cmd.sched.slice(0, 200).map(x => ({ id: String(x.id), at: String(x.at), src: x.src | 0, tr: x.tr | 0, sec: +x.sec || 0, name: String(x.name || '').slice(0, 60) })); return { ok: true, n: KERN.n }; }
   if (cmd.c === 'strstart') { if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; const C = cmd.cfg || {}; if (!['rtmp', 'srt', 'file'].includes(C.kind)) return { ok: false, error: 'Ziel fehlt' };
     if (C.kind !== 'file' && !/^(rtmps?|srt):\/\//i.test(String(C.url || ''))) return { ok: false, error: 'Adresse muss mit rtmp://, rtmps:// oder srt:// beginnen' };
     const S = { id: 's' + (++strN), cfg: { kind: C.kind, url: String(C.url || ''), key: String(C.key || ''), vb: +C.vb || 0, ab: +C.ab || 0, src: C.src | 0, name: String(C.name || '').slice(0, 40), audio: String(C.audio || '').replace(/["\r\n]/g, '').slice(0, 200), adelay: +C.adelay || 0, regie: C.regie !== false }, enc: C.enc === 'mf' ? 'mf' : 'nvenc', state: 'load' };
-    if (C.kind === 'file') { const dir = path.join(app.getPath('videos'), 'Flitzi'); fs.mkdirSync(dir, { recursive: true }); const d = new Date(), z = n => String(n).padStart(2, '0'); S.file = path.join(dir, `Aufnahme ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}-${z(d.getMinutes())}-${z(d.getSeconds())}${C.iso ? ' ' + String(C.name || '').replace(/[^\w äöüÄÖÜß-]/g, '').slice(0, 30) : ''}.mkv`); }
+    if (C.kind === 'file') { const dir = path.join(app.getPath('videos'), 'Flitzi'); fs.mkdirSync(dir, { recursive: true }); const d = new Date(), z = n => String(n).padStart(2, '0'); S.file = path.join(dir, `Aufnahme ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}-${z(d.getMinutes())}-${z(d.getSeconds())}${C.iso ? ' ' + String(C.name || '').replace(/[^\w äöüÄÖÜß-]/g, '').slice(0, 30) : ''}.${C.codec === 'prores' ? 'mov' : 'mkv'}`); }
     STR.set(S.id, S); strRun(S); return { ok: true, id: S.id, file: S.file || null }; }
   if (cmd.c === 'strstop') { const S = STR.get(cmd.id); if (S) strStop(S); return { ok: true }; }
   if (cmd.c === 'strlist') return { ok: true, regie: AB.cfg.regie && (STR.size > 0 || Date.now() < AB.listenT), ff: !!ffExe(), loading: !!FF.busy, list: [...STR.values()].map(S => ({ id: S.id, kind: S.cfg.kind, name: S.cfg.name, url: S.cfg.kind === 'file' ? S.file : strMask(S.cfg.url), state: S.state, err: S.err || '', enc: S.enc, t0: S.t0 || 0, restarts: S.restarts || 0, fps: +(S.prog && S.prog.fps) || 0, kbps: parseFloat((S.prog && S.prog.bitrate) || 0) || 0, size: +(S.prog && S.prog.total_size) || 0, speed: (S.prog && S.prog.speed) || '' })) };
@@ -380,16 +505,30 @@ async function engCall(cmd) {
     if (!cmd.on) { GFX.cfg = null; gfxClose(); if (ENG.sock) await engRaw({ c: 'gfx', on: false, clear: 1 }); return { ok: true, on: false }; }
     if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; if (!isLocal(String(cmd.url || '').replace(/#.*$/, ''))) return { ok: false, error: 'Nur der lokale Flitzi-Server ist erlaubt' };
     return gfxOpen({ url: String(cmd.url) }); }
-  if (cmd.c === 'gfxstat') return { ok: true, on: !!GFX.win, sent: GFX.sent, skipped: GFX.skipped, w: GFX.w, h: GFX.h, pipe: !!GFX.sock };
+  if (cmd.c === 'hw') { const A = ENG.sock ? await engRaw({ c: 'adapters' }, 3000) : null, H = ENG.sock ? await engRaw({ c: 'hello' }, 2000) : null;
+    const same = H && H.ok && GPU.ven ? (GPU.ven === H.vendor && GPU.dev === H.device) : null;
+    return { ok: true, cfg: HWS, adapters: (A && A.list) || [], engine: H && H.ok ? { name: H.gpu, luid: H.luid, vramMB: H.vramMB, warp: H.warp } : null, chrome: { name: GPU.name, ven: GPU.ven, dev: GPU.dev }, same, fatal: ENG.fatal || '', gfx: { mode: GFX.mode, err: GFX.err || '' } }; }
+  if (cmd.c === 'hwset') { if (cmd.adapter != null) { HWS.adapter = String(cmd.adapter || ''); HWS.adapterName = String(cmd.name || ''); } if (cmd.gfxPath === 'gpu' || cmd.gfxPath === 'cpu') HWS.gfxPath = cmd.gfxPath; hwsSave(); log('Hardware-Einstellung:', JSON.stringify(HWS)); return { ok: true, cfg: HWS, restart: true }; }
+  if (cmd.c === 'relaunch') { if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, error: 'Im Live- oder Show-Modus wird nicht neu gestartet – erst auf „Vorbereiten“ stellen.' }; log('Neustart auf Wunsch (Hardware-Einstellung)'); quitting = true; ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} setTimeout(() => { app.relaunch(); app.exit(0); }, 700); return { ok: true }; }
+  // Windows-Show-Profil (Energie, Bildschirmschoner, Benachrichtigungen, Windows Update, Priorität) – an/aus/Status
+  if (cmd.c === 'winprof') { const P = showProf(); if (cmd.on === true) return P.on({ updates: !!cmd.updates }); if (cmd.on === false) return P.off(); return P.status(); }
+  if (cmd.c === 'health') return { ok: true, hist: MEMW.hist.slice(-(cmd.n | 0 || 120)), warn: MEMW.warn, up: Math.round(process.uptime()) };
+  if (cmd.c === 'gfxstat') return { ok: true, err: GFX.err || '', on: !!GFX.win, sent: GFX.sent, skipped: GFX.skipped, w: GFX.w, h: GFX.h, pipe: !!GFX.sock, mode: GFX.mode, gpuOk: GFX.gpuOk, gpuFail: GFX.gpuFail, gpuDrop: GFX.gpuDrop };
 
   /* nur „Starten“ (format/start) startet die Maschine – alle anderen Abfragen wecken eine gestoppte Maschine nicht auf */
   if (!ENG.sock) { if (cmd.c !== 'format' && cmd.c !== 'start') return { ok: false, error: 'Maschine läuft nicht', off: true }; await engStart(); }
   if ((cmd.c === 'winclose' || cmd.c === 'dlclose' || cmd.c === 'master' || cmd.c === 'delay' || cmd.c === 'src') && ENGS.map.has(cmd.id)) cmd = Object.assign({}, cmd, { _orig: cmd.id, id: ENGS.map.get(cmd.id) });
+  if (cmd.c === 'map' && cmd.win != null && ENGS.map.has(cmd.win)) cmd = Object.assign({}, cmd, { _orig: cmd.win, win: ENGS.map.get(cmd.win) });
   if (cmd.c === 'start') return { ok: true };
-  const res = await engRaw(cmd); engTrack(cmd, res); return res;
+  const res = await engRaw(cmd, cmd.c === 'asio' || cmd.c === 'asiolist' ? 20000 : undefined); engTrack(cmd, res); return res;
 }
 ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; GFX.cfg = null; gfxClose(); for (const S of [...STR.values()]) strStop(S); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
 ipcMain.handle('fz-eng-has', () => !!engExe());
+/* Medien für die Maschine: liegt eine Datei nur in der Regie-Datenbank, schreiben wir sie einmal nach %APPDATA%/Flitzi Local/medien */
+ipcMain.handle('fz-media-save', async (e, a) => { try { const crypto = require('crypto'); const buf = Buffer.from(a.data); const h = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
+  const ext = (String(a.name || '').match(/\.[a-z0-9]{1,5}$/i) || [''])[0].toLowerCase() || '.bin'; const dir = path.join(app.getPath('userData'), 'medien'); fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, h + ext); if (!fs.existsSync(f) || fs.statSync(f).size !== buf.length) fs.writeFileSync(f, buf); return { ok: true, path: f }; } catch (err) { return { ok: false, error: err.message }; } });
+ipcMain.handle('fz-media-exists', (e, f) => { try { return fs.existsSync(String(f)); } catch (x) { return false; } });
 ipcMain.handle('fz-eng-up', () => !!ENG.sock);
 app.on('before-quit', () => { ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });
 /* Ausgabe-Fenster umsetzen: die Regie ruft moveTo/resizeTo/focus auf dem Fenster auf (über preload weitergereicht).
@@ -418,6 +557,7 @@ const menu = Menu.buildFromTemplate([
   { label: 'Bearbeiten', submenu: [{ role: 'undo', label: 'Rückgängig' }, { role: 'redo', label: 'Wiederholen' }, { type: 'separator' }, { role: 'cut', label: 'Ausschneiden' }, { role: 'copy', label: 'Kopieren' }, { role: 'paste', label: 'Einfügen' }, { role: 'selectAll', label: 'Alles auswählen' }] }
 ]);
 
+let SP = null; function showProf() { if (!SP) SP = require('./showprof').create({ userData: app.getPath('userData'), enginePid: () => ENG.proc && ENG.proc.pid, blocker: { start: () => powerSaveBlocker.start('prevent-display-sleep'), stop: id => powerSaveBlocker.stop(id) } }); return SP; }
 app.whenReady().then(() => { Menu.setApplicationMenu(menu); gpuPref(); createMain(); setTimeout(gpuCheck, 2500); });
 app.on('before-quit', () => { quitting = true; if (server) try { server.kill(); } catch (e) {} });
 app.on('window-all-closed', () => app.quit());

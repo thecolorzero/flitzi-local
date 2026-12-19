@@ -2,10 +2,13 @@ name: Windows-App bauen
 on:
   push:
     branches: [main]
-    paths: ['app/**', 'engine/**', '.github/workflows/app-windows.yml']
+    paths: ['app/**', 'engine/**', 'server/**', 'tools/**', '.github/workflows/app-windows.yml']
   workflow_dispatch: {}
 permissions:
   contents: write
+env:
+  # ASIO (Steinberg-SDK) erst einschalten, wenn Cihan die Steinberg-Lizenz unterschrieben hat ('1'). Bis dahin ohne ASIO (19.12.2026, Cihan).
+  FZ_ASIO_ON: '0'
 jobs:
   build:
     runs-on: windows-2022
@@ -14,6 +17,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.1.38
       - name: Abhängigkeiten
         working-directory: app
         run: npm install --no-audit --no-fund
@@ -32,14 +38,53 @@ jobs:
           npx --yes node-gyp@11 rebuild --target=$EV --arch=x64 --dist-url=https://electronjs.org/headers
           cp build/Release/fzengine.node ../fzengine.node
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Videomaschine als eigener Prozess bauen (C++/Direct3D 12)
+      - name: FFmpeg 8.1 (LGPL, geteilte Bibliotheken) für den Medien-Player der Maschine
+        shell: pwsh
+        run: |
+          $u = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip'
+          Invoke-WebRequest -Uri $u -OutFile "$env:RUNNER_TEMP\ffs.zip"
+          Expand-Archive "$env:RUNNER_TEMP\ffs.zip" -DestinationPath "$env:RUNNER_TEMP\ffsx" -Force
+          $d = Get-ChildItem "$env:RUNNER_TEMP\ffsx" -Directory | Select-Object -First 1; Move-Item $d.FullName "$env:RUNNER_TEMP\ffs"
+          Get-ChildItem "$env:RUNNER_TEMP\ffs\bin" | Select-Object Name, Length
+      - name: ASIO-SDK von Steinberg (Profi-Ton; Lizenz vor Veröffentlichung unterschreiben)
+        if: env.FZ_ASIO_ON == '1'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://www.steinberg.net/asiosdk' -OutFile "$env:RUNNER_TEMP\asio.zip" -MaximumRedirection 10
+          Expand-Archive "$env:RUNNER_TEMP\asio.zip" -DestinationPath "$env:RUNNER_TEMP\asiox" -Force
+          $h = Get-ChildItem "$env:RUNNER_TEMP\asiox" -Recurse -Filter asio.h | Where-Object { $_.Directory.Name -eq 'common' } | Select-Object -First 1
+          if (-not $h) { Write-Error 'ASIO-SDK: common\asio.h nicht gefunden – Download-Adresse von Steinberg prüfen'; exit 1 }
+          $root = $h.Directory.Parent.FullName; Write-Host "ASIO-SDK: $root"; Get-Content (Join-Path $root 'changes.txt') -TotalCount 5 -ErrorAction SilentlyContinue
+          "ASIO=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: RNNoise (Xiph, BSD-Lizenz) für den KI-Entrauscher
+        shell: bash
+        run: |
+          git clone -q --depth 1 https://github.com/xiph/rnnoise "$RUNNER_TEMP/rnnoise"
+          cd "$RUNNER_TEMP/rnnoise"; h=$(cat model_version); curl -sSL -o model.tgz "https://media.xiph.org/rnnoise/models/rnnoise_data-$h.tar.gz"
+          echo "$h  model.tgz" | sha256sum -c -; tar xzf model.tgz; ls src/rnnoise_data.*
+          echo "RNN=$RUNNER_TEMP\\rnnoise" | sed 's#/#\\#g' >> $GITHUB_ENV
+      - name: Videomaschine als eigener Prozess bauen (C++/Direct3D 12, Medien-Player mit FFmpeg)
         working-directory: engine
         shell: cmd
         run: |
-          cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE /I..\app\native\macadam\decklink\Win\include src\engine.cpp ..\app\native\macadam\decklink\Win\include\DeckLinkAPI_i.c /Fe:flitzi-engine.exe /link d3d12.lib dxgi.lib d3dcompiler.lib avrt.lib winmm.lib ole32.lib oleaut32.lib user32.lib gdi32.lib
+          set FFS=%RUNNER_TEMP%\ffs
+          rem RNNoise (C) als Objekte
+          cl /nologo /c /O2 /DNDEBUG /DRNNOISE_BUILD /I"%RNN%\include" /I"%RNN%\src" "%RNN%\src\denoise.c" "%RNN%\src\rnn.c" "%RNN%\src\pitch.c" "%RNN%\src\kiss_fft.c" "%RNN%\src\celt_lpc.c" "%RNN%\src\nnet.c" "%RNN%\src\nnet_default.c" "%RNN%\src\parse_lpcnet_weights.c" "%RNN%\src\rnnoise_data.c" "%RNN%\src\rnnoise_tables.c"
+          if errorlevel 1 exit /b 1
+          rem ASIO-SDK ohne UNICODE übersetzen (der Steinberg-Code nutzt die ANSI-Registry-Funktionen)
+          set ASO=& set ASD=
+          if not "%FZ_ASIO_ON%"=="1" goto noasio
+          cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\common\asio.cpp" /Foasio_sdk.obj && cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\host\asiodrivers.cpp" /Foasiodrivers.obj && cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\host\pc\asiolist.cpp" /Foasiolist.obj
+          if errorlevel 1 exit /b 1
+          set ASO=asio_sdk.obj asiodrivers.obj asiolist.obj
+          set ASD=/DFZ_ASIO /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc"
+          :noasio
+          cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE /DFZ_RNNOISE /I"third_party\ndi" %ASD% /I..\app\native\macadam\decklink\Win\include /I%FFS%\include src\engine.cpp %ASO% denoise.obj rnn.obj pitch.obj kiss_fft.obj celt_lpc.obj nnet.obj nnet_default.obj parse_lpcnet_weights.obj rnnoise_data.obj rnnoise_tables.obj ..\app\native\macadam\decklink\Win\include\DeckLinkAPI_i.c /Fe:flitzi-engine.exe /link /LIBPATH:%FFS%\lib d3d12.lib dxgi.lib d3dcompiler.lib avrt.lib winmm.lib ole32.lib advapi32.lib pdh.lib psapi.lib oleaut32.lib user32.lib gdi32.lib avformat.lib avcodec.lib avutil.lib swscale.lib swresample.lib delayimp.lib /DELAYLOAD:avformat-62.dll /DELAYLOAD:avcodec-62.dll /DELAYLOAD:avutil-60.dll /DELAYLOAD:swscale-9.dll /DELAYLOAD:swresample-6.dll
           if errorlevel 1 exit /b 1
           flitzi-engine.exe --test
           if errorlevel 1 exit /b 1
+          copy /Y %FFS%\bin\*.dll . >nul
+          copy /Y %FFS%\bin\ffmpeg.exe . >nul
       - name: Encoder-Test (Maschine → Pipe → ffmpeg)
         working-directory: engine
         shell: pwsh
@@ -48,28 +93,66 @@ jobs:
         working-directory: engine
         shell: pwsh
         run: node test/app-path-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
-      - name: Flitzi-Server dazulegen
+      - name: Medien-Player der Maschine (laden, Takt, Ton, HOLD/LOOP/NEXT, Alpha-Overlay)
+        working-directory: engine
+        shell: pwsh
+        run: node test/player-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
+      - name: NDI-Laufzeit (nur für den Test; die App lädt die installierte Laufzeit wie von NDI empfohlen)
+        continue-on-error: true
         shell: pwsh
         run: |
-          Expand-Archive -Path Flitzi-Local-Windows.zip -DestinationPath srvtmp -Force
-          New-Item -ItemType Directory -Force -Path app/server | Out-Null
-          Copy-Item srvtmp/Flitzi-Local/flitzi-local.exe app/server/flitzi-local.exe
-      - name: App packen
+          Invoke-WebRequest -Uri "http://ndi.link/NDIRedistV6" -OutFile "$env:RUNNER_TEMP\ndi-rt.exe" -MaximumRedirection 10
+          Start-Process "$env:RUNNER_TEMP\ndi-rt.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait
+          $d = Get-ChildItem "C:\Program Files\NDI" -Recurse -Filter "Processing.NDI.Lib.x64.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($d) { "NDI_RUNTIME_DIR_V6=$($d.DirectoryName)" >> $env:GITHUB_ENV; Write-Host "NDI-Laufzeit: $($d.FullName)" } else { Write-Host "NDI-Laufzeit nicht gefunden" }
+      - name: NDI (Sender → eigener Empfänger → Program, Farbe prüfen)
+        working-directory: engine
+        shell: pwsh
+        run: node test/ndi-test.js
+      - name: Windows-Show-Profil (an, prüfen, aus – alles wie vorher)
+        working-directory: app
+        shell: pwsh
+        run: node test/showprof-test.js
+      - name: Mischpult (Kanalzug, Subgruppe, Aux, N-1, Ducking, Lautheit, Limiter, Laufzeitausgleich, KI-Entrauscher)
+        working-directory: engine
+        shell: pwsh
+        run: node test/mix-test.js
+      - name: Jingle-Palette (Laden, Lautheit, Abspielen, Ausblenden, Schleife, Stopp)
+        working-directory: engine
+        shell: pwsh
+        run: node test/jingle-test.js
+      - name: Dauertest (12 Minuten Dauerlast, Leck-Prüfung für Speicher, Handles, VRAM)
+        working-directory: engine
+        shell: pwsh
+        timeout-minutes: 20
+        run: node test/soak-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe" 12
+      - name: Flitzi-Server aus dem Quelltext bauen (Bun)
+        shell: bash
+        run: |
+          mkdir -p app/server
+          bun build server/box.js --compile --target=bun-windows-x64 --outfile app/server/flitzi-local.exe
+          ls -la app/server
+      - name: Oberfläche mitliefern (feste Show-Version)
+        shell: bash
+        run: |
+          SRC=https://flitzi.app; if [ "$GITHUB_REF_NAME" != "main" ]; then SRC="https://${GITHUB_REF_NAME}-titler-core.cihan-hazar.workers.dev"; fi
+          node tools/ui-bundle.js "$SRC" ui
+          du -sh ui
+      - name: App packen (Installer mit electron-builder)
         working-directory: app
         shell: bash
         run: |
-          # nur die Dateien, die die App wirklich braucht (vorher landeten node_modules, Test und ein zweiter Server mit im Paket)
           rm -rf ../stage && mkdir -p ../stage/native
           cp main.js preload.js decklink.js ptz.js osc.js icon.ico icon.png LIESMICH.md ../stage/
           if [ "$GITHUB_REF_NAME" != "main" ]; then echo "https://${GITHUB_REF_NAME}-titler-core.cihan-hazar.workers.dev" > ../stage/vorschau-quelle.txt; fi
           cp native/macadam.node native/fzengine.node ../stage/native/
-          mkdir -p ../stage/engine && cp ../engine/flitzi-engine.exe ../stage/engine/
+          mkdir -p ../stage/engine && cp ../engine/flitzi-engine.exe ../engine/*.dll ../engine/ffmpeg.exe ../stage/engine/   # Maschine + FFmpeg (Player, Stream, Aufnahme – auch ohne Internet)
           node -e "const p=require('./package.json'); delete p.devDependencies; delete p.scripts; require('fs').writeFileSync('../stage/package.json', JSON.stringify(p,null,2))"
+          (cd ../stage && npm install --omit=dev --no-audit --no-fund)
           EV=$(node -p "require('./node_modules/electron/package.json').version")
-          npx @electron/packager ../stage "Flitzi Local" --platform=win32 --arch=x64 --out=out --overwrite --icon=icon.ico \
-            --electron-version=$EV --prune=false --extra-resource=server \
-            --app-copyright="diefarbenull" --win32metadata.CompanyName="diefarbenull" --win32metadata.ProductName="Flitzi Local" --win32metadata.FileDescription="Flitzi Local"
-          ls "out/Flitzi Local-win32-x64/resources" "out/Flitzi Local-win32-x64/resources/app"
+          npx electron-builder --win --x64 --config electron-builder.json --publish never -c.electronVersion=$EV
+          ls ../dist-installer ../dist-installer/win-unpacked/resources
+          mkdir -p out && rm -rf "out/Flitzi Local-win32-x64" && cp -r ../dist-installer/win-unpacked "out/Flitzi Local-win32-x64"
       - name: Kurztest (Modul lädt, Server startet)
         working-directory: app/out/Flitzi Local-win32-x64
         shell: bash
@@ -85,6 +168,8 @@ jobs:
           Rename-Item "app/out/Flitzi Local-win32-x64" "Flitzi Local"
           Compress-Archive -Path "app/out/Flitzi Local" -DestinationPath dist/Flitzi-Local-App-Windows.zip -CompressionLevel Optimal
           Get-Item dist/Flitzi-Local-App-Windows.zip | Select-Object Name, Length
+          Copy-Item dist-installer/Flitzi-Local-Setup-*.exe dist/
+          Get-ChildItem dist | Select-Object Name, Length
       - name: App-Dateien auf Branch app-build (zum schnellen Austauschen am Testrechner, ohne Release)
         shell: bash
         run: |
@@ -93,7 +178,7 @@ jobs:
           echo "${GITHUB_SHA}" > BUILD.txt
           # Lokaler Server (Flitzi Local) gepackt dazu – die exe selbst ist größer als 100 MB (GitHub-Grenze).
           # Zum Tauschen: _server/Flitzi-Local-Windows.zip entpacken, Flitzi-Local/flitzi-local.exe nach resources/server/ kopieren.
-          mkdir -p _server && cp ../Flitzi-Local-Windows.zip _server/ && printf 'Server tauschen: Flitzi-Local-Windows.zip entpacken und Flitzi-Local/flitzi-local.exe nach "Flitzi Local/resources/server/flitzi-local.exe" kopieren (App vorher schließen).\n' > _server/LIESMICH.txt
+          mkdir -p _server && (cd "../app/server" && 7z a -tzip -mx=9 "../../ab/_server/Flitzi-Local-Windows.zip" flitzi-local.exe >/dev/null) && printf 'Server tauschen: Flitzi-Local-Windows.zip entpacken und Flitzi-Local/flitzi-local.exe nach "Flitzi Local/resources/server/flitzi-local.exe" kopieren (App vorher schließen).\n' > _server/LIESMICH.txt
           git init -q && git checkout -q -b app-build
           rm -f .gitignore && git -c user.name=ci -c user.email=ci@local add -A -f && git -c user.name=ci -c user.email=ci@local commit -qm "Build ${GITHUB_SHA}"
           T=app-build; if [ "$GITHUB_REF_NAME" != "main" ] && [ "$GITHUB_REF_NAME" != "bausteine" ]; then T="app-build-$GITHUB_REF_NAME"; fi   # andere Branches stören den laufenden Test nicht
@@ -101,5 +186,18 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Flitzi-Local-App-Windows
-          path: dist/Flitzi-Local-App-Windows.zip
+          path: |
+            dist/Flitzi-Local-App-Windows.zip
+            dist/Flitzi-Local-Setup-*.exe
           retention-days: 30
+      - name: Version veröffentlichen (nur main) – die letzten 2 bleiben auf dem Server
+        if: github.ref_name == 'main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP: 2
+        run: |
+          VER=$(node -p "require('./app/package.json').version")
+          if gh release view "v$VER" >/dev/null 2>&1; then echo "Version $VER ist schon veröffentlicht – nichts zu tun"; exit 0; fi
+          gh release create "v$VER" dist-installer/Flitzi-Local-Setup-$VER.exe dist-installer/Flitzi-Local-Setup-$VER.exe.blockmap dist-installer/latest.yml dist/Flitzi-Local-App-Windows.zip --title "Flitzi Local $VER" --notes-file app/release-notes.md --target "$GITHUB_SHA"
+          gh release list --limit 50 --json tagName,createdAt --jq '[.[]|select(.tagName|test("^v[0-9]+[.][0-9]+[.][0-9]+$"))]|sort_by(.createdAt)|reverse|.['"$KEEP"':][]|.tagName' | while read -r T; do echo "entferne alte Version $T"; gh release delete "$T" --yes --cleanup-tag; done

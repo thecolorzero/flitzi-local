@@ -40,7 +40,7 @@ static void busFinish(float* M, int N, float masterFader) {
   if (gMasterVer >= 0) gMaster.cfg = gMasterCfg;
   gN1sum.assign(n2, 0.f); std::fill(M, M + n2, 0.f);
   // Kanäle verteilen
-  for (auto& kv : gChan) { Chan& C = kv.second; if (!C.used) { C.lvl *= 0.8; C.st.activity = 0; continue; }   // Quelle ist weg (Clip entladen, Testton aus): gilt als still – Ducking gibt frei C.used = false; auto it = gChanCfg.find(kv.first); const ChanCfg* cf = it != gChanCfg.end() ? &it->second : nullptr;
+  for (auto& kv : gChan) { Chan& C = kv.second; if (!C.used) { C.lvl *= 0.8; C.st.activity = 0; continue; }   /* Quelle ist weg (Clip entladen, Testton aus): gilt als still – Ducking gibt frei */ C.used = false; auto it = gChanCfg.find(kv.first); const ChanCfg* cf = it != gChanCfg.end() ? &it->second : nullptr;
     int g = cf ? cf->group : -1; float* dst = g >= 0 && g < MIX_G && gGrpCfg[g].on ? gGrp[g].buf.data() : M; for (size_t k = 0; k < n2; k++) dst[k] += C.post[k];
     for (size_t k = 0; k < n2; k++) gN1sum[k] += C.post[k];
     if (cf) for (int a = 0; a < MIX_A; a++) { if (cf->send[a] <= -89) continue; float sg = fzdsp::db2g(cf->send[a]); const std::vector<float>& s = cf->pre[a] ? C.pre : C.post; for (size_t k = 0; k < n2; k++) gAux[a].buf[k] += s[k] * sg; } }

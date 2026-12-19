@@ -43,7 +43,7 @@ static void logf(const char* fmt, ...) { std::lock_guard<std::mutex> l(gLogM); i
 
 static const int SRC_BLACK = -1, SRC_BARS = 1000;
 struct Tex; static Tex* ndiTex(int src); static void ndiMix(int N, float (*vis)(int)); static void ndiAudio(const float* M, int N); static Tex* plTex(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
-static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N); static void asioPush(const float* M, const float* Mon, int N); static void asioAux(int a, const float* X, int N);
+static void jinMix(int N); static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N); static void asioPush(const float* M, const float* Mon, int N); static void asioAux(int a, const float* X, int N);
 static const int FRAMES = 2;  // Bilder gleichzeitig in Arbeit
 
 /* ---------- Grafikkarte ---------- */
@@ -724,6 +724,7 @@ static void amixTick() {
     float f = g * (I->afv ? afvGain(I->idx) : 1.f); busIn(I->idx, tmp.data(), N, f); }   // über den Kanalzug in den Mischer
   plMix(M, N);   // Medien-Player: gleicher Block, gleicher Takt
   ainMix(M, N, plVis);   // Mikrofone / USB / Line (WASAPI), an den Maschinen-Takt angeglichen
+  jinMix(N);   // Jingle-Palette (Quelle 5000)
   if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) { std::vector<float> t((size_t)N * 2); for (int k = 0; k < N; k++) { float v = 0.1f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * 1000 / 48000; t[2 * k] = v; t[2 * k + 1] = v; } busIn(SRC_BARS, t.data(), N, f); } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
   ndiMix(N, plVis);   // NDI-Eingänge über ihre Kanalzüge
   busFinish(M, N, gAMaster);   // Gruppen, Ducking, Aux/N-1, Master (Kompressor, Lautheit, True-Peak-Limiter)
@@ -758,6 +759,7 @@ static void pipDraw(Tex& dst) {
 #include "audio_dev.h"
 #include "asio_host.h"
 #include "ndi.h"
+#include "jingle.h"
 #define ENGS_W() (pgm.w)
 #define ENGS_H() (pgm.h)
 #include "gfx_gpu.h"
@@ -941,6 +943,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "adevs" || c == "ain" || c == "amon") return adHandle(c, o);
   if (c == "asiolist" || c == "asio" || c == "asiopanel") return asioHandle(c, o);
   if (c == "strip" || c == "bus" || c == "mastercfg" || c == "mixstate" || c == "solo" || c == "talk" || c == "spec") return mixHandle(c, o);
+  if (c == "jload" || c == "jcfg" || c == "jplay" || c == "jstop" || c == "jfade" || c == "jvol" || c == "jstate") return jinHandle(c, o);
   if (c == "ndilist" || c == "ndiin" || c == "ndiout" || c == "ndistate") return ndiHandle(c, o);
   if (c.rfind("pl", 0) == 0 && (c == "pllist" || c == "plload" || c == "plplay" || c == "plpause" || c == "plcue" || c == "plseek" || c == "plset" || c == "plclose")) return plHandle(c, o, reply);
   if (c == "ovl") {   // Overlay-Ebene 0/1: src (Player, Eingang; -1 = aus), on, sec (Blende)

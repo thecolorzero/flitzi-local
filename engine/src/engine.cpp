@@ -39,7 +39,7 @@ static void logf(const char* fmt, ...) { if (!gLog) return; va_list a; va_start(
 
 static const int SRC_BLACK = -1, SRC_BARS = 1000;
 struct Tex; static Tex* plTex(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
-static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N);
+static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N); static void asioPush(const float* M, int N);
 static const int FRAMES = 2;  // Bilder gleichzeitig in Arbeit
 
 /* ---------- Grafikkarte ---------- */
@@ -632,7 +632,8 @@ static void amixTick() {
   if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) for (int k = 0; k < N; k++) { float v = 0.1f * f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * 1000 / 48000; M[2 * k] += v; M[2 * k + 1] += v; } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
   float mg = gAMaster, pl = 0, pr = 0; for (int k = 0; k < N; k++) { float a = std::max(-1.f, std::min(1.f, M[2 * k] * mg)), b = std::max(-1.f, std::min(1.f, M[2 * k + 1] * mg)); M[2 * k] = a; M[2 * k + 1] = b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
   gMpkL = std::max(pl, gMpkL * 0.85f); gMpkR = std::max(pr, gMpkR * 0.85f);
-  amonPush(M, N);   // Abhören in der Regie: genau die Summe, die auch auf SDI / Stream / Aufnahme geht
+  amonPush(M, N); asioPush(M, N);   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
+  // Abhören in der Regie: genau die Summe, die auch auf SDI / Stream / Aufnahme geht
   if (gAudConn) { std::lock_guard<std::mutex> l(gAudM); if (gAudQ.size() < 50) { gAudQ.push_back(B.s); gAudCv.notify_one(); } }
   gTick++;
 }
@@ -658,6 +659,7 @@ static void pipDraw(Tex& dst) {
 #include "sysmon.h"
 #include "player.h"
 #include "audio_dev.h"
+#include "asio_host.h"
 #define ENGS_W() (pgm.w)
 #define ENGS_H() (pgm.h)
 #include "gfx_gpu.h"
@@ -831,6 +833,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "cut") { int s = (int)jnum(o, "src", -1); post([=] { tOn = false; gPgm = s; }); return r.done(); }
   if (c == "take") { int tr = (int)jnum(o, "tr", 0); double sec = jnum(o, "sec", 0); post([=] { takeTo(gPvw, tr, sec); }); return r.done(); }
   if (c == "adevs" || c == "ain" || c == "amon") return adHandle(c, o);
+  if (c == "asiolist" || c == "asio" || c == "asiopanel") return asioHandle(c, o);
   if (c.rfind("pl", 0) == 0 && (c == "pllist" || c == "plload" || c == "plplay" || c == "plpause" || c == "plcue" || c == "plseek" || c == "plset" || c == "plclose")) return plHandle(c, o, reply);
   if (c == "ovl") {   // Overlay-Ebene 0/1: src (Player, Eingang; -1 = aus), on, sec (Blende)
     int L = (int)jnum(o, "layer", 0); if (L < 0 || L > 1) return JW().b("ok", false).t("error", "layer 0–1").done(); double sec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.3)));
@@ -972,7 +975,7 @@ int wmain(int argc, wchar_t** argv) {
   SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);   // kein Standby, kein Bildschirm-Aus, solange die Maschine läuft
   { PROCESS_POWER_THROTTLING_STATE pt = {}; pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION; pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED; pt.StateMask = 0; SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt); }
   std::string err; if (!initGpu(err, warp)) { printf("Fehler: %s\n", err.c_str()); logf("Fehler: %s", err.c_str()); return gAdWant ? 3 : 2; }   // 3 = gewählte Karte fehlt: App startet nicht endlos neu
-  std::thread(sysmonThread).detach();
+  std::thread(sysmonThread).detach(); std::thread(asioWatch).detach();
   logf("Grafikkarte: %s", gGpuName.c_str()); printf("Grafikkarte: %s\n", gGpuName.c_str());
   if (test) { gW = 640; gH = 360; gFpsN = 25; } mkTex(pgm, gW, gH, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); mkTex(pvw, gW, gH, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   if (test) { int r = selfTest(); printf(r == 0 ? "Selbsttest OK\n" : "Selbsttest FEHLER\n"); return r; }
@@ -980,6 +983,7 @@ int wmain(int argc, wchar_t** argv) {
   if (parent) std::thread([parent] { HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, parent); if (h) { WaitForSingleObject(h, INFINITE); CloseHandle(h); } logf("App beendet – Maschine geht aus"); gRun = false; }).detach();
   gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread notT(notThread); notT.detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
+  Sleep(400);   // ASIO-Faden gibt den Treiber frei (sonst bleibt er für andere Programme belegt)
   flushGpu(); for (auto& kv : gEnc) encClose(kv.second); for (auto& kv : gDl) dlClose(kv.second); for (size_t i = 0; i < gIn.size(); i++) closeInput((int)i, true);
   { HANDLE h = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
   if (ipc.joinable()) ipc.join(); for (auto& kv : gWins) winClose(kv.second); timeEndPeriod(1); logf("Ende"); return 0;

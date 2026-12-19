@@ -7,7 +7,7 @@
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
 
-static const int AIN_N = 8, SRC_AIN0 = 3000;   // Ton-Eingang k hat die Quellen-Nummer 3000+k (nur Ton)
+static const int AIN_N = 16, SRC_AIN0 = 3000;   // Ton-Eingang k hat die Quellen-Nummer 3000+k (nur Ton)
 
 static WAVEFORMATEXTENSIBLE fmtF32() { WAVEFORMATEXTENSIBLE f = {}; f.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE; f.Format.nChannels = 2; f.Format.nSamplesPerSec = 48000; f.Format.wBitsPerSample = 32;
   f.Format.nBlockAlign = 8; f.Format.nAvgBytesPerSec = 48000 * 8; f.Format.cbSize = 22; f.Samples.wValidBitsPerSample = 32; f.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
@@ -35,10 +35,12 @@ struct ARing { std::mutex m; std::deque<float> q; double pos = 0; uint64_t xrun 
     size_t used = std::min((size_t)pos, q.size() / 2); q.erase(q.begin(), q.begin() + used * 2); pos -= used; } };
 
 /* ---------- Eingänge ---------- */
-struct AIn { int k = 0; std::string id, name, err; std::thread th; std::atomic<bool> run{false}; std::atomic<int> st{0};   // st: 0 aus, 1 läuft, 2 Fehler
+struct AIn { int k = 0; std::string id, name, err; std::thread th; bool asio = false; int chL = -1, chR = -1;   // asio: Kanäle des ASIO-Geräts statt WASAPI-Gerät
+  std::atomic<bool> run{false}; std::atomic<int> st{0};   // st: 0 aus, 1 läuft, 2 Fehler
   ARing ring; std::atomic<float> gain{1}; std::atomic<bool> mute{false}; std::atomic<int> follow{-999}; std::atomic<int> delayMs{0}; std::vector<float> dl; size_t dlw = 0; float pkL = 0, pkR = 0; double ratio = 1; uint64_t pkts = 0; };
 static AIn* gAIn[AIN_N] = {}; static std::mutex gAInM;
 
+static bool asioRunning();
 static void ainThread(AIn* A) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED); DWORD ti = 0; HANDLE av = AvSetMmThreadCharacteristicsW(L"Pro Audio", &ti);
   IMMDeviceEnumerator* en = nullptr; IMMDevice* d = nullptr; IAudioClient* ac = nullptr; IAudioCaptureClient* cc = nullptr; HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -58,6 +60,7 @@ static void ainThread(AIn* A) {
   rel(cc); rel(ac); rel(d); rel(en); CloseHandle(ev); if (av) AvRevertMmThreadCharacteristics(av); CoUninitialize(); if (A->st == 1) A->st = 0;
 }
 static void ainClose(int k) { AIn* A; { std::lock_guard<std::mutex> l(gAInM); A = gAIn[k]; gAIn[k] = nullptr; } if (!A) return; A->run = false; if (A->th.joinable()) A->th.join();
+  if (A->asio) { std::thread([A] { Sleep(1000); post([A] { delete A; }); }).detach(); return; }   // der ASIO-Rückruf könnte den Zeiger gerade noch halten
   post([A] { delete A; }); }   // löschen im Takt-Faden (dort wird gemischt)
 
 // aus amixTick: alle Ton-Eingänge in die Summe (gleicher Block)
@@ -102,13 +105,16 @@ static std::string adHandle(const std::string& c, const JObj& o) {
   if (c == "ain") {   // k (0–7), dev (ID aus adevs; leer = schließen), name, gain (dB), mute, delay (ms), follow (Quelle, -999 = immer hörbar)
     int k = (int)jnum(o, "k", -1);
     if (k >= 0 && k < AIN_N) {
-      if (o.count("dev")) { std::string dv = jstr(o, "dev"); ainClose(k);
+      if (o.count("asio")) { ainClose(k); auto it = o.find("ch"); int l = -1, r2 = -1; if (it != o.end() && it->second.a.size()) { l = (int)it->second.a[0]; r2 = it->second.a.size() > 1 ? (int)it->second.a[1] : -1; }
+        if (jnum(o, "asio", 0) && l >= 0) { AIn* A = new AIn(); A->k = k; A->asio = true; A->chL = l; A->chR = r2; A->id = "asio:" + std::to_string(l) + (r2 >= 0 ? "," + std::to_string(r2) : ""); A->name = jstr(o, "name", "ASIO"); A->st = asioRunning() ? 1 : 2; if (A->st == 2) A->err = "ASIO-Gerät nicht offen";
+          std::lock_guard<std::mutex> l2(gAInM); gAIn[k] = A; } }
+      else if (o.count("dev")) { std::string dv = jstr(o, "dev"); ainClose(k);
         if (!dv.empty()) { CoInitializeEx(nullptr, COINIT_MULTITHREADED); AIn* A = new AIn(); A->k = k; A->id = dv; A->name = jstr(o, "name", "Gerät"); A->run = true; { std::lock_guard<std::mutex> l(gAInM); gAIn[k] = A; } A->th = std::thread(ainThread, A); Sleep(150); } }
       std::lock_guard<std::mutex> l(gAInM); AIn* A = gAIn[k];
       if (A) { if (o.count("gain")) A->gain = (float)std::pow(10.0, std::max(-90.0, std::min(24.0, jnum(o, "gain", 0))) / 20); if (o.count("mute")) A->mute = jnum(o, "mute", 0) != 0;
         if (o.count("delay")) A->delayMs = std::max(0, std::min(2000, (int)jnum(o, "delay", 0))); if (o.count("follow")) A->follow = (int)jnum(o, "follow", -999); } }
     std::string a = "["; std::lock_guard<std::mutex> l(gAInM); bool f = true; for (int q = 0; q < AIN_N; q++) { AIn* A = gAIn[q]; if (!A) continue; if (!f) a += ","; f = false;
-      a += JW().n("k", q).n("src", SRC_AIN0 + q).t("dev", A->id).t("name", A->name).t("state", A->st == 1 ? "läuft" : A->st == 2 ? "fehler" : "aus").t("error", A->err).n("gain", std::lround(db(A->gain) * 10) / 10.0).b("mute", A->mute).n("delay", A->delayMs).n("follow", A->follow)
+      a += JW().n("k", q).n("src", SRC_AIN0 + q).b("asio", A->asio).n("chL", A->chL).n("chR", A->chR).t("dev", A->id).t("name", A->name).t("state", A->st == 1 ? "läuft" : A->st == 2 ? "fehler" : "aus").t("error", A->err).n("gain", std::lround(db(A->gain) * 10) / 10.0).b("mute", A->mute).n("delay", A->delayMs).n("follow", A->follow)
         .n("L", std::lround(db(A->pkL))).n("R", std::lround(db(A->pkR))).n("drift", std::lround((A->ratio - 1) * 1e6)).n("xrun", (double)A->ring.xrun).done(); }
     return r.k("list").raw(a + "]").done(); }
   if (c == "amon") {   // dev (ID; "" = Standardgerät), off, gain (dB)

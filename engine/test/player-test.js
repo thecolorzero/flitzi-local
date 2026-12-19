@@ -60,6 +60,12 @@ const f = n => path.join(TMP, n);
   const ai = await call({ c: 'ain', k: 0, dev: '{nicht-da}', name: 'Test' }); await sleep(400); const ai2 = await call({ c: 'ain' }); console.log('ain', JSON.stringify(ai2));
   ok(ai2.ok && ai2.list && ai2.list[0] && ai2.list[0].state === 'fehler', 'unbekanntes Ton-Gerät → Fehlermeldung, Maschine läuft weiter');
   await call({ c: 'ain', k: 0, dev: '' });
+  { const al = await call({ c: 'asiolist' }); console.log('ASIO-Treiber', JSON.stringify(al)); ok(al.ok && al.avail && Array.isArray(al.list), 'ASIO eingebaut, Treiberliste lesbar');
+    const ao = await call({ c: 'asio', driver: 'Gibt Es Nicht ASIO' }); console.log('ASIO falsch', JSON.stringify(ao).slice(0, 200)); ok(ao.ok && ao.state === 'fehler' && ao.error, 'unbekannter ASIO-Treiber → Fehlermeldung, Maschine läuft weiter');
+    const ac = await call({ c: 'ain', k: 9, asio: 1, ch: [0, 1], name: 'Pult 1/2' }); ok(ac.ok && ac.list.some(x => x.k === 9 && x.asio && x.state === 'fehler'), 'ASIO-Eingang ohne offenes Gerät → klarer Fehler');
+    await call({ c: 'ain', k: 9, asio: 0 }); await call({ c: 'asio', driver: '' });
+    const st = await call({ c: 'stats' }); console.log('stats', JSON.stringify(st).slice(0, 400)); ok(st.ok && st.vramTotal >= 0 && st.ramProc > 0 && st.handles > 0, 'Messwerte (VRAM, RAM, Handles) da');
+    const adp = await call({ c: 'adapters' }); console.log('Grafikkarten', JSON.stringify(adp)); ok(adp.ok && Array.isArray(adp.list), 'Grafikkarten-Liste'); }
   if (ad.ren && ad.ren.length) { const am = await call({ c: 'amon', dev: '' }); console.log('Abhören', JSON.stringify(am)); await call({ c: 'amon', off: true }); }
   // 6) Grafik-Ebene über die GPU: ungültiger Handle → Rückfall-Hinweis, kein Absturz
   await call({ c: 'gfx', on: true }); const gt = await call({ c: 'gfxtex', hd: 12345, cw: 640, ch: 360 }); console.log('gfxtex', JSON.stringify(gt));

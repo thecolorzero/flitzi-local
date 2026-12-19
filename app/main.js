@@ -234,6 +234,8 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
   if (c === 'plset') { const o = ENGS.pl.get(cmd.p); if (o) { const x = Object.assign({}, cmd); delete x.id; delete x.c; Object.assign(o, x); } return; }
   if (c === 'plclose') { ENGS.pl.delete(cmd.p); ENGS.plpos.delete(cmd.p); return; }
   if (c === 'ovl') { ENGS.ovl[cmd.layer | 0] = Object.assign({}, cmd, { sec: 0 }); return; }
+  if (c === 'asio') { const A = ATON.asio = ATON.asio || {}; for (const q of ['driver', 'master', 'monitor', 'mongain']) if (q in cmd) A[q] = cmd[q]; if (cmd.driver === '') ATON.asio = null; atonSave(); return; }
+  if (c === 'ain' && 'asio' in cmd) { const k = cmd.k | 0; if (cmd.asio) ATON.ain = Object.assign(ATON.ain || {}, { [k]: { asio: 1, ch: cmd.ch, name: cmd.name || '' } }); else if (ATON.ain) delete ATON.ain[k]; atonSave(); return; }
   if (c === 'ain' && 'dev' in cmd) { const k = cmd.k | 0; if (cmd.dev) ATON.ain = Object.assign(ATON.ain || {}, { [k]: { dev: cmd.dev, name: cmd.name || '' } }); else if (ATON.ain) delete ATON.ain[k]; atonSave(); }
   if (c === 'ain' && cmd.k != null) { const x = (ATON.ain || {})[cmd.k | 0]; if (x) { for (const q of ['gain', 'mute', 'delay', 'follow']) if (q in cmd) x[q] = cmd[q]; atonSave(); } return; }
   if (c === 'amon') { if (cmd.off) ATON.amon = null; else ATON.amon = Object.assign(ATON.amon || {}, ...['dev', 'name', 'gain'].filter(q => q in cmd).map(q => ({ [q]: cmd[q] }))); atonSave(); return; }
@@ -259,8 +261,9 @@ async function plRestore() {
     if (r && r.ok && P) { const lost = P.state === 'läuft' ? (Date.now() - P.t) / 1000 : 0; if (P.pos > 0.05 || lost > 0) await engRaw({ c: 'plseek', p: k, t: P.pos + lost }); if (P.state === 'läuft') await engRaw({ c: 'plplay', p: k }); } }
   for (const o of Object.values(ENGS.ovl)) await engRaw(o);
   await atonDevs(); }
-async function atonDevs() {   // Ton-Geräte (Mikrofone, Abhören) – auch nach App-Neustart
-  for (const [k, x] of Object.entries(ATON.ain || {})) if (x && x.dev) await engRaw(Object.assign({ c: 'ain', k: +k }, x));
+async function atonDevs() {   // Ton-Geräte (ASIO, Mikrofone, Abhören) – auch nach App-Neustart
+  if (ATON.asio && ATON.asio.driver) { const r = await engRaw(Object.assign({ c: 'asio' }, ATON.asio), 20000); log('ASIO:', ATON.asio.driver, r && r.state, r && r.error || ''); }
+  for (const [k, x] of Object.entries(ATON.ain || {})) if (x && (x.dev || x.asio)) await engRaw(Object.assign({ c: 'ain', k: +k }, x));
   if (ATON.amon) await engRaw(Object.assign({ c: 'amon' }, ATON.amon)); }
 setInterval(async () => { if (!ENG.sock || !ENGS.pl.size) return; const r = await engRaw({ c: 'pllist' }, 1500); if (!r || !r.ok) return; const now = Date.now(); for (const x of r.list || []) ENGS.plpos.set(x.p, { pos: x.pos, state: x.state, t: now }); }, 1000);
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
@@ -473,7 +476,7 @@ async function engCall(cmd) {
   if (!ENG.sock) { if (cmd.c !== 'format' && cmd.c !== 'start') return { ok: false, error: 'Maschine läuft nicht', off: true }; await engStart(); }
   if ((cmd.c === 'winclose' || cmd.c === 'dlclose' || cmd.c === 'master' || cmd.c === 'delay' || cmd.c === 'src') && ENGS.map.has(cmd.id)) cmd = Object.assign({}, cmd, { _orig: cmd.id, id: ENGS.map.get(cmd.id) });
   if (cmd.c === 'start') return { ok: true };
-  const res = await engRaw(cmd); engTrack(cmd, res); return res;
+  const res = await engRaw(cmd, cmd.c === 'asio' || cmd.c === 'asiolist' ? 20000 : undefined); engTrack(cmd, res); return res;
 }
 ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; GFX.cfg = null; gfxClose(); for (const S of [...STR.values()]) strStop(S); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
 ipcMain.handle('fz-eng-has', () => !!engExe());

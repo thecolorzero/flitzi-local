@@ -2,7 +2,7 @@ name: Videomaschine Dauertest (schnell)
 on:
   push:
     branches: [broadcast-kern]
-    paths: ['engine/**', '.github/workflows/engine-soak.yml']
+    paths: ['engine/**', 'app/showprof.js', 'app/test/showprof-test.js', '.github/workflows/engine-soak.yml']
 jobs:
   soak:
     runs-on: windows-latest
@@ -76,6 +76,10 @@ jobs:
         working-directory: engine
         shell: pwsh
         run: node test/ndi-test.js
+      - name: Windows-Show-Profil (an, prüfen, aus – alles wie vorher)
+        working-directory: app
+        shell: pwsh
+        run: node test/showprof-test.js
       - name: Mischpult (Kanalzug, Subgruppe, Aux, N-1, Ducking, Lautheit, Limiter, Laufzeitausgleich, KI-Entrauscher)
         working-directory: engine
         shell: pwsh

@@ -144,6 +144,23 @@ struct Reverb {   // Freeverb (gemeinfrei): 8 Kammfilter + 4 Allpässe je Seite
   void run(float* x, int N, double room, double wet) { if (!init) { const int C[8] = {1557, 1617, 1491, 1422, 1277, 1356, 1188, 1116}, A[4] = {556, 441, 341, 225}; for (int c = 0; c < 2; c++) { for (int k = 0; k < 8; k++) cb[c][k].b.assign((size_t)((C[k] + c * 23) * 48000 / 44100), 0.f); for (int k = 0; k < 4; k++) ap[c][k].b.assign((size_t)((A[k] + c * 23) * 48000 / 44100), 0.f); } init = true; }
     float fb = (float)(0.7 + room * 0.28), dm = 0.2f; for (int i = 0; i < N; i++) { float in = (x[2 * i] + x[2 * i + 1]) * 0.015f; for (int c = 0; c < 2; c++) { float o = 0; for (auto& k : cb[c]) o += k.run(in, fb, dm); for (auto& a : ap[c]) o = a.run(o); x[2 * i + c] = (float)(x[2 * i + c] * (1 - wet * 0.5) + o * wet); } } } };
 
+/* ---------- Effekt-Rückwege (wie am Pult: Sends → ein Hall bzw. ein Delay für alle, nur Effektsignal) ---------- */
+struct FxHall { Reverb r; Delay pre; Biquad lo, hi;
+  void run(const float* in, float* out, int N, double size, double preMs, double damp) { pre.set((int)(std::max(0.0, std::min(250.0, preMs)) * SR / 1000)); lo.set(0, 180, 0.707, 0); hi.set(1, 9000 - damp * 6000, 0.707, 0);
+    if (!r.init) { std::vector<float> z(2, 0.f); r.run(z.data(), 1, 0.5, 0); }
+    float fb = (float)(0.72 + std::max(0.0, std::min(1.0, size)) * 0.27), dm = (float)(0.15 + damp * 0.5);
+    for (int i = 0; i < N; i++) { float a = in[2 * i], b = in[2 * i + 1]; pre.run(a, b); float m = (lo.run(0, a) + lo.run(1, b)) * 0.015f;
+      for (int c = 0; c < 2; c++) { float o = 0; for (auto& k : r.cb[c]) o += k.run(m, fb, dm); for (auto& ap : r.ap[c]) o = ap.run(o); out[2 * i + c] = hi.run(c, o); } } } };
+struct FxDelay { std::vector<float> b; size_t w = 0; Biquad tone[2]; double cur = 0;
+  void run(const float* in, float* out, int N, double ms, double fb, double toneHz, bool ping) { const size_t L = (size_t)(SR * 2.1); if (b.empty()) b.assign(L * 2, 0.f);
+    double tgt = std::max(10.0, std::min(2000.0, ms)) * SR / 1000.0; if (cur <= 0) cur = tgt; tone[0].set(1, toneHz, 0.707, 0); tone[1].set(1, toneHz, 0.707, 0); float f = (float)std::max(0.0, std::min(0.92, fb));
+    for (int i = 0; i < N; i++) { cur += (tgt - cur) * 0.0005; double rp = (double)w - cur; while (rp < 0) rp += L; size_t i0 = (size_t)rp % L, i1 = (i0 + 1) % L; double fr = rp - std::floor(rp);
+      float dl = (float)(b[i0 * 2] * (1 - fr) + b[i1 * 2] * fr), dr = (float)(b[i0 * 2 + 1] * (1 - fr) + b[i1 * 2 + 1] * fr);
+      float fl = tone[0].run(0, dl), fr2 = tone[1].run(0, dr);   // Klangfarbe im Rücklauf: jede Wiederholung etwas dunkler
+      if (ping) { b[w * 2] = (in[2 * i] + in[2 * i + 1]) * 0.5f + fr2 * f; b[w * 2 + 1] = fl * f; }   // Ping-Pong: links → rechts → links …
+      else { b[w * 2] = in[2 * i] + fl * f; b[w * 2 + 1] = in[2 * i + 1] + fr2 * f; }
+      out[2 * i] = dl; out[2 * i + 1] = dr; w = (w + 1) % L; } } };
+
 /* ---------- Einstellungen eines Kanalzugs ---------- */
 struct StripCfg {
   bool on = true;
@@ -160,6 +177,9 @@ struct StripCfg {
   /* 6-Band-EQ (frei wählbar, wie Pro-Q): ersetzt die vier festen Bänder, wenn peq an ist.
      Typ: 0 Low-Cut, 1 Kuhschwanz tief, 2 Glocke, 3 Kuhschwanz hoch, 4 High-Cut */
   bool peq = false; struct Band { bool on = false; int type = 2; double f = 1000, g = 0, q = 1; } pb[6];
+  /* Reihenfolge der Bausteine (frei sortierbar): 0 Low-Cut, 1 Gate, 2 Entrauscher, 3 De-Esser, 4 EQ, 5 Kompressor, 6 Effekt, 7 Limiter.
+     Standard = Broadcast-Reihenfolge. Ungültige Listen werden verworfen. */
+  int ord[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 };
 static int stripLatency(const StripCfg& c, bool rnnAvail) { if (!c.on) return 0; int L = 0; if (c.nr == 1) L += SpecNR::F; if (c.nr == 2 && rnnAvail) L += 480; if (c.fx >= 1 && c.fx <= 3) L += Pitch::WIN / 2; if (c.lim) L += 72; return L; }
 
@@ -170,19 +190,19 @@ struct Strip { StripCfg cfg; Biquad hpf, eqL, eqM, eqP, eqH, telLo, telHi, peqB[
     static const int T[5] = {0, 3, 2, 4, 1}; for (int k = 0; k < 6; k++) { const auto& B = c.pb[k]; int t = std::max(0, std::min(4, B.type)); double q = t == 0 || t == 4 ? std::max(0.3, std::min(2.0, B.q)) : std::max(0.1, std::min(18.0, B.q)); peqB[k].set(T[t], std::max(20.0, std::min(20000.0, B.f)), q, t == 0 || t == 4 ? 0 : std::max(-24.0, std::min(24.0, B.g))); } }
   void process(float* x, int N, int compTarget) { const StripCfg& c = cfg; double li = 0; for (int i = 0; i < N * 2; i++) li = std::max(li, (double)std::fabs(x[i])); lvlIn = li;
     grGate = grDe = grComp = grLim = 0;
-    if (c.on) {
-      if (c.hpf) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) x[2 * i + ch] = hpf.run(ch, x[2 * i + ch]);
-      if (c.gate) gate.run(x, N, c.gateThr, c.gateRange, grGate);
-      if (c.nr == 1) spec.run(x, N, c.nrAmt); else if (c.nr == 2) rnn.run(x, N, std::min(1.0, c.nrAmt));
-      if (c.deess) de.run(x, N, c.deessThr, c.deessMax, grDe);
-      if (c.peq) { for (int k = 0; k < 6; k++) if (c.pb[k].on) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) x[2 * i + ch] = peqB[k].run(ch, x[2 * i + ch]); }
-      else if (c.eq) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) { float v = x[2 * i + ch]; v = eqL.run(ch, v); v = eqM.run(ch, v); v = eqP.run(ch, v); v = eqH.run(ch, v); x[2 * i + ch] = v; }
-      if (c.comp) comp.run(x, N, c.cThr, c.cRatio, c.cAtk, c.cRel, c.cKnee, c.cMake, grComp);
-      if (c.fx == 1) pitch.run(x, N, c.pitchSemi); else if (c.fx == 2) pitch.run(x, N, 6); else if (c.fx == 3) pitch.run(x, N, -6);
+    if (c.on) for (int step = 0; step < 8; step++) switch (c.ord[step]) {
+      case 0: if (c.hpf) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) x[2 * i + ch] = hpf.run(ch, x[2 * i + ch]); break;
+      case 1: if (c.gate) gate.run(x, N, c.gateThr, c.gateRange, grGate); break;
+      case 2: if (c.nr == 1) spec.run(x, N, c.nrAmt); else if (c.nr == 2) rnn.run(x, N, std::min(1.0, c.nrAmt)); break;
+      case 3: if (c.deess) de.run(x, N, c.deessThr, c.deessMax, grDe); break;
+      case 4: if (c.peq) { for (int k = 0; k < 6; k++) if (c.pb[k].on) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) x[2 * i + ch] = peqB[k].run(ch, x[2 * i + ch]); }
+      else if (c.eq) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) { float v = x[2 * i + ch]; v = eqL.run(ch, v); v = eqM.run(ch, v); v = eqP.run(ch, v); v = eqH.run(ch, v); x[2 * i + ch] = v; } break;
+      case 5: if (c.comp) comp.run(x, N, c.cThr, c.cRatio, c.cAtk, c.cRel, c.cKnee, c.cMake, grComp); break;
+      case 6: if (c.fx == 1) pitch.run(x, N, c.pitchSemi); else if (c.fx == 2) pitch.run(x, N, 6); else if (c.fx == 3) pitch.run(x, N, -6);
       else if (c.fx == 4) { for (int i = 0; i < N; i++) { double m = std::sin(ringPh); ringPh += 2 * PI * 55 / SR; for (int ch = 0; ch < 2; ch++) x[2 * i + ch] = (float)(x[2 * i + ch] * (1 - c.fxAmt) + x[2 * i + ch] * m * c.fxAmt * 1.6); } if (ringPh > 1e6) ringPh = std::fmod(ringPh, 2 * PI); }
       else if (c.fx == 5 || c.fx == 7) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) { float v = telHi.run(ch, telLo.run(ch, x[2 * i + ch])); if (c.fx == 7) v = (float)std::tanh(v * 3.0) * 0.6f; x[2 * i + ch] = v; }
-      else if (c.fx == 6) rev.run(x, N, 0.5 + c.fxAmt * 0.4, c.fxAmt * 0.6);
-      if (c.lim) lim.run(x, N, c.limCeil, 80, grLim);
+      else if (c.fx == 6) rev.run(x, N, 0.5 + c.fxAmt * 0.4, c.fxAmt * 0.6); break;
+      case 7: if (c.lim) lim.run(x, N, c.limCeil, 80, grLim); break;
     }
     // Laufzeitausgleich: auf die langsamste Spur auffüllen
     comp_dl.set(std::max(0, compTarget - lat)); for (int i = 0; i < N; i++) comp_dl.run(x[2 * i], x[2 * i + 1]);

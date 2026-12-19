@@ -49,7 +49,9 @@ if (process.env.FLITZI_USERDATA) app.setPath('userData', process.env.FLITZI_USER
 if (!app.requestSingleInstanceLock()) { app.quit(); }
 app.on('second-instance', () => { if (mainWin) { if (mainWin.isMinimized()) mainWin.restore(); mainWin.focus(); } });
 
-function log(...a) { try { fs.appendFileSync(path.join(app.getPath('userData'), 'flitzi-local.log'), new Date().toISOString() + ' ' + a.join(' ') + '\n'); } catch (e) {} if (TEST) console.log(...a); }
+let LOGN = 0;
+function log(...a) { try { const f = path.join(app.getPath('userData'), 'flitzi-local.log'); fs.appendFileSync(f, new Date().toISOString() + ' ' + a.join(' ') + '\n');
+    if (++LOGN % 200 === 0 && fs.statSync(f).size > 20 * 1048576) { try { fs.rmSync(f + '.1', { force: true }); } catch (e) {} fs.renameSync(f, f + '.1'); } } catch (e) {} if (TEST) console.log(...a); }   // ab 20 MB umschalten (10 Tage Betrieb)
 
 /* ---------- lokaler Server ---------- */
 function ping() { return new Promise(r => { const q = http.get(ORIGIN + '/box/status', res => { res.resume(); r(res.statusCode === 200); }); q.on('error', () => r(false)); q.setTimeout(1500, () => { q.destroy(); r(false); }); }); }
@@ -428,6 +430,24 @@ async function syncMeasure(sec, src) {
 /* ===== Ablauf-Kern ===== Die Regie meldet alle 0,5 s ihren Puls und die anstehenden Uhrzeit-Auslöser, die die Maschine allein kann
    (Player, SDI-Eingänge). Bleibt der Puls länger als 1,5 s aus, löst der Hauptprozess sie selbst aus – die Show läuft weiter. */
 const KERN = { hb: 0, sched: [], fired: new Set(), n: 0, mode: '' };
+/* ===== Speicher-Wächter für Dauerbetrieb (10 Tage): jede Minute alle Teile messen, stündlich ins Protokoll, Trend prüfen =====
+   Wächst ein Teil über Stunden stetig (Leck), kommt eine Warnung in die Regie – lange bevor der Rechner eng wird. Es wird nichts automatisch neu gestartet. */
+const MEMW = { hist: [], warn: {}, lastLog: 0 };
+async function memTick() { try {
+    const M = app.getAppMetrics(); const kb = p => (p.memory && (p.memory.privateBytes || p.memory.workingSetSize)) || 0;
+    const ui = M.filter(p => p.type === 'Tab' || p.type === 'Browser' || p.type === 'GPU' || p.type === 'Utility').reduce((a, p) => a + kb(p), 0) / 1024;
+    const S = ENG.sock ? await engRaw({ c: 'stats' }, 2500) : null; const now = Date.now();
+    const row = { t: now, app: Math.round(ui), eng: S && S.ok ? S.ramProc : null, h: S && S.ok ? S.handles : null, vram: S && S.ok ? S.vramProc : null, sys: S && S.ok ? S.ramSys : null };
+    MEMW.hist.push(row); while (MEMW.hist.length > 60 * 48) MEMW.hist.shift();   // 48 Stunden Verlauf
+    if (now - MEMW.lastLog > 3600000) { MEMW.lastLog = now; log('Speicher: App', row.app, 'MB · Maschine', row.eng, 'MB · Handles', row.h, '· VRAM', row.vram, 'MB · System', row.sys, '%'); }
+    const med = a => { const b = a.filter(x => x != null).sort((x, y) => x - y); return b.length ? b[b.length >> 1] : null; };
+    const win = (from, to) => MEMW.hist.filter(r => r.t >= now - from && r.t < now - to);
+    if (MEMW.hist.length > 60 * 6) for (const [k, lim, nm] of [['app', 400, 'Oberfläche'], ['eng', 300, 'Videomaschine'], ['vram', 400, 'Grafikspeicher'], ['h', 500, 'Handles']]) {   // jetzt vs. vor 6 Stunden
+      const a = med(win(6.5 * 3600000, 6 * 3600000).map(r => r[k])), b = med(win(30 * 60000, 0).map(r => r[k])); if (a == null || b == null) continue;
+      const up = b - a; if (up > lim && up > a * 0.25 && !(MEMW.warn[k] > now - 6 * 3600000)) { MEMW.warn[k] = now; const msg = `${nm} wächst seit Stunden (${a} → ${b}${k === 'h' ? '' : ' MB'}). Läuft weiter – bei Gelegenheit (Pause) App neu starten.`; log('Speicher-Warnung:', msg); engEvent({ t: 'mem-warn', error: msg }); } }
+    if (row.sys != null && row.sys > 92 && !(MEMW.warn.sys > now - 600000)) { MEMW.warn.sys = now; const msg = `Arbeitsspeicher des Rechners fast voll (${row.sys} %).`; log('Speicher-Warnung:', msg); engEvent({ t: 'mem-warn', error: msg }); }
+  } catch (e) {} }
+setInterval(memTick, 60000);
 function kernDay(d) { return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
 setInterval(async () => { if (!KERN.sched.length || !ENG.sock) return; const now = new Date(), day = kernDay(now); if (Date.now() - KERN.hb < 1500) return;
   for (const x of KERN.sched) { const m = String(x.at || '').match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/); if (!m) continue; const t = new Date(now); t.setHours(+m[1], +m[2], +(m[3] || 0), 0); const key = day + '|' + x.id + '|' + x.at;
@@ -474,6 +494,7 @@ async function engCall(cmd) {
     return { ok: true, cfg: HWS, adapters: (A && A.list) || [], engine: H && H.ok ? { name: H.gpu, luid: H.luid, vramMB: H.vramMB, warp: H.warp } : null, chrome: { name: GPU.name, ven: GPU.ven, dev: GPU.dev }, same, fatal: ENG.fatal || '', gfx: { mode: GFX.mode, err: GFX.err || '' } }; }
   if (cmd.c === 'hwset') { if (cmd.adapter != null) { HWS.adapter = String(cmd.adapter || ''); HWS.adapterName = String(cmd.name || ''); } if (cmd.gfxPath === 'gpu' || cmd.gfxPath === 'cpu') HWS.gfxPath = cmd.gfxPath; hwsSave(); log('Hardware-Einstellung:', JSON.stringify(HWS)); return { ok: true, cfg: HWS, restart: true }; }
   if (cmd.c === 'relaunch') { if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, error: 'Im Live- oder Show-Modus wird nicht neu gestartet – erst auf „Vorbereiten“ stellen.' }; log('Neustart auf Wunsch (Hardware-Einstellung)'); quitting = true; ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} setTimeout(() => { app.relaunch(); app.exit(0); }, 700); return { ok: true }; }
+  if (cmd.c === 'health') return { ok: true, hist: MEMW.hist.slice(-(cmd.n | 0 || 120)), warn: MEMW.warn, up: Math.round(process.uptime()) };
   if (cmd.c === 'gfxstat') return { ok: true, err: GFX.err || '', on: !!GFX.win, sent: GFX.sent, skipped: GFX.skipped, w: GFX.w, h: GFX.h, pipe: !!GFX.sock, mode: GFX.mode, gpuOk: GFX.gpuOk, gpuFail: GFX.gpuFail, gpuDrop: GFX.gpuDrop };
 
   /* nur „Starten“ (format/start) startet die Maschine – alle anderen Abfragen wecken eine gestoppte Maschine nicht auf */

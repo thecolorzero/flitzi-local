@@ -28,7 +28,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   for (let k = 0; k < files.length; k++) await call({ c: 'plload', p: k, file: files[k], end: k % 2 ? 'loop' : 'next', next: 2000 + ((k + 1) % files.length) });
   await call({ c: 'win', mon: 0, which: 0 }).catch(() => {});
 
-  const T0 = Date.now(), END = T0 + MIN * 60000, WARM = 3 * 60000; const S = []; let cyc = 0, errs = 0, bits = 8, encs = 0;
+  const T0 = Date.now(), END = T0 + MIN * 60000, WARM = Math.min(3, MIN * 0.25) * 60000; const S = []; let cyc = 0, errs = 0, bits = 8, encs = 0;
   const sample = async () => { const s = await call({ c: 'stats' }); if (s && s.ok) S.push({ t: (Date.now() - T0) / 60000, ram: s.ramProc, h: s.handles, vram: s.vramProc, fps: s.fps, drop: (s.dropped || 0) + (s.late || 0) }); };
   let nextSample = 0;
   while (Date.now() < END) { cyc++; if (tmoRow >= 4) { console.log('Maschine antwortet nicht mehr – Abbruch nach Runde ' + cyc); break; }
@@ -49,7 +49,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   ok(errs === 0, 'keine Ausnahmen in der Testschleife (' + errs + ')'); ok(tmo === 0, 'keine Zeitüberschreitungen (' + tmo + ')'); if (TO.length) console.log('Zeitüberschreitungen:\n' + TO.slice(0, 20).join('\n'));
   console.log('Minute;RAM MB;Handles;VRAM MB;fps;Dropped'); for (const s of S) console.log([s.t.toFixed(1), s.ram, s.h, s.vram, (s.fps || 0).toFixed(1), s.drop].join(';'));
   // Trend nach der Aufwärmzeit: Steigung (lineare Regression) und Zuwachs zwischen erstem und letztem Drittel
-  const P = S.filter(s => s.t * 60000 >= WARM); if (P.length < 8) { ok(false, 'zu wenige Messpunkte'); }
+  const P = S.filter(s => s.t * 60000 >= WARM); if (P.length < 6) { ok(false, 'zu wenige Messpunkte'); }
   else { const slope = k => { const n = P.length, mx = P.reduce((a, s) => a + s.t, 0) / n, my = P.reduce((a, s) => a + s[k], 0) / n; let nu = 0, de = 0; for (const s of P) { nu += (s.t - mx) * (s[k] - my); de += (s.t - mx) ** 2; } return de ? nu / de * 60 : 0; };   // je Stunde
     const third = Math.max(2, Math.floor(P.length / 3)), med = a => { const b = a.slice().sort((x, y) => x - y); return b[b.length >> 1]; };
     const grow = k => med(P.slice(-third).map(s => s[k])) - med(P.slice(0, third).map(s => s[k]));

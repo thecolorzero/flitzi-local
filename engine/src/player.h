@@ -205,8 +205,7 @@ static void plDecode(Player* P) {
 /* Player abbauen, ohne dass der Steuerkanal wartet: Faden nebenher beenden, GPU-Teil im Takt freigeben.
    Hängt ein Dekoder (Datei, Codec, Treiber), läuft die Maschine weiter, und im Protokoll steht, wo er steht. */
 static void plReap(Player* P) {
-  { std::lock_guard<std::mutex> l(P->m); P->stop = true; } P->cv.notify_all();
-  std::thread([P] { double t0 = qnow(); bool warned = false;
+  std::thread([P] { double t0 = qnow(); bool warned = false; { std::lock_guard<std::mutex> l(P->m); P->stop = true; } P->cv.notify_all();
     while (!P->decDone.load()) { Sleep(10); if (!warned && qnow() - t0 > 2) { warned = true; logf("Player %d: Dekoder beendet sich nicht (Schritt: %s) – Maschine läuft weiter", P->k + 1, plWhere(P->where.load())); } }
     if (P->th.joinable()) P->th.join(); if (warned) logf("Player %d: Dekoder nach %.1f s beendet", P->k + 1, qnow() - t0);
     post([P] { flushGpu(); rel(P->yuv.r); rel(P->rgb.r); for (auto& u : P->up) rel(u); srvFree(P->srvY); srvFree(P->srvR);

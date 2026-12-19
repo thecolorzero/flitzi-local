@@ -1,7 +1,8 @@
 name: Videomaschine Dauertest (schnell)
 on:
   push:
-    branches: [broadcast-kern]
+    branches: [broadcast-kern, mischpult-fx]
+  workflow_dispatch: {}
     paths: ['engine/**', 'app/showprof.js', 'app/test/showprof-test.js', '.github/workflows/engine-soak.yml']
 jobs:
   soak:

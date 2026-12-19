@@ -1,10 +1,8 @@
 name: Videomaschine Dauertest (schnell)
 on:
-  workflow_dispatch:
-    inputs:
-      minuten:
-        description: Dauer in Minuten
-        default: '6'
+  push:
+    branches: [broadcast-kern]
+    paths: ['engine/**', '.github/workflows/engine-soak.yml']
 jobs:
   soak:
     runs-on: windows-latest
@@ -55,4 +53,4 @@ jobs:
       - name: Dauertest
         working-directory: engine
         shell: pwsh
-        run: node test/soak-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe" ${{ inputs.minuten }}
+        run: node test/soak-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe" 4

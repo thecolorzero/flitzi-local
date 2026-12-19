@@ -18,7 +18,7 @@ struct Chan { fzdsp::Strip st; int ver = -1; std::vector<float> pre, post, preNC
 struct Bus { fzdsp::Strip st; int ver = -1; std::vector<float> buf; double lvl = 0, lvlL = 0, lvlR = 0; float duck = 1; int lat = 0; fzdsp::Limiter safe; float grSafe = 0; };
 static std::mutex gMixM;
 static std::map<int, ChanCfg> gChanCfg; static GrpCfg gGrpCfg[MIX_G]; static AuxCfg gAuxCfg[MIX_A]; static fzdsp::MasterCfg gMasterCfg; static int gMasterVer = 0;
-static FxrCfg gFxrCfg[MIX_R] = { [] { FxrCfg f; f.name = "Hall"; return f; }(), [] { FxrCfg f; f.name = "Delay"; f.type = 1; return f; }() }; struct Fxr { std::vector<float> in, out; fzdsp::FxHall hall; fzdsp::FxDelay dly; double lvl = 0, lvlL = 0, lvlR = 0; int quiet = 0; };   // quiet: Takte ohne Send und ohne Nachhall – dann ruht der Effekt (spart Rechenzeit) static Fxr gFxr[MIX_R];
+static FxrCfg gFxrCfg[MIX_R] = { [] { FxrCfg f; f.name = "Hall"; return f; }(), [] { FxrCfg f; f.name = "Delay"; f.type = 1; return f; }() }; struct Fxr { std::vector<float> in, out; fzdsp::FxHall hall; fzdsp::FxDelay dly; double lvl = 0, lvlL = 0, lvlR = 0; int quiet = 0; };   /* quiet: Takte ohne Send und ohne Nachhall – dann ruht der Effekt (spart Rechenzeit) */ static Fxr gFxr[MIX_R];
 static std::map<int, Chan> gChan; static Bus gGrp[MIX_G], gAux[MIX_A]; static fzdsp::Master gMaster; static fzdsp::Delay gPostPad; static std::vector<float> gN1sum;
 static int gCompSamples = 0, gLatMax = 0, gSpf = 960;   // gSpf: Samples pro Bild (für die Latenz-Tabelle)
 static std::vector<float> gAuxOut[MIX_A];   // fertige Aux-Mischungen dieses Takts (für ASIO/Windows-Ausgänge)

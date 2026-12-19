@@ -38,14 +38,15 @@ static FILE* gLog = nullptr;
 static void logf(const char* fmt, ...) { if (!gLog) return; va_list a; va_start(a, fmt); fprintf(gLog, "%.3f ", qnow()); vfprintf(gLog, fmt, a); fprintf(gLog, "\n"); fflush(gLog); va_end(a); }
 
 static const int SRC_BLACK = -1, SRC_BARS = 1000;
-struct Tex; static Tex* plTex(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src);
+struct Tex; static Tex* plTex(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
+static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N);
 static const int FRAMES = 2;  // Bilder gleichzeitig in Arbeit
 
 /* ---------- Grafikkarte ---------- */
 static ID3D12Device* dev = nullptr; static ID3D12CommandQueue* queue = nullptr; static IDXGIFactory6* fac = nullptr;
 static ID3D12CommandAllocator* alloc[FRAMES] = {}; static ID3D12GraphicsCommandList* cl = nullptr; static ID3D12Fence* fence = nullptr; static HANDLE fenceEv = nullptr;
 static UINT64 fenceVal = 0, frameFence[FRAMES] = {}; static int fi = 0;
-static ID3D12PipelineState *psoGfx = nullptr, *psoGfxFill = nullptr, *psoGfxKey = nullptr;
+static ID3D12PipelineState *psoGfx = nullptr, *psoGfxFill = nullptr, *psoGfxKey = nullptr, *psoSwz = nullptr;
 static ID3D12RootSignature* rootSig = nullptr; static ID3D12PipelineState *psoTex = nullptr, *psoYuv = nullptr, *psoBars = nullptr, *psoTexNoBlend = nullptr, *psoToUyvy = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr; static UINT srvInc = 0, rtvInc = 0;
 static ID3D12QueryHeap* tsHeap = nullptr; static ID3D12Resource* tsBuf = nullptr; static UINT64 tsFreq = 1;
@@ -79,6 +80,7 @@ V vs_main(uint id : SV_VertexID) { float2 q = float2(id & 1, id >> 1); V o; o.uv
 Texture2D tx : register(t0); SamplerState sl : register(s0); SamplerState sp : register(s1);
 float4 ps_tex(V i) : SV_Target { if (c.wipe >= 0 && i.uv.x > c.wipe) discard; float4 k = tx.Sample(sl, i.uv); return float4(k.rgb, k.a * c.alpha); }
 float4 ps_gfx(V i) : SV_Target { float4 k = tx.Sample(sp, i.uv); return float4(k.b, k.g, k.r, k.a) * c.alpha; }   // Flitzi-Grafik: BGRA, vormultipliziertes Alpha
+float4 ps_swz(V i) : SV_Target { float4 k = tx.Sample(sp, i.uv); return float4(k.b, k.g, k.r, k.a); }   // GPU-Grafik-Ebene → gleiche Kanalfolge wie der CPU-Weg
 float4 ps_gkey(V i) : SV_Target { float a = tx.Sample(sp, i.uv).a; return float4(a, a, a, 1); }   // Key-Signal: Alpha als Graustufe
 float4 ps_yuv(V i) : SV_Target {
   float W = c.srcW; float x = i.uv.x * W; float2 uv2 = float2((floor(x * 0.5) + 0.5) / (W * 0.5), i.uv.y);
@@ -145,6 +147,7 @@ static bool initGpu(std::string& err, bool forceWarp) {
   ID3DBlob *v = nullptr, *p1 = nullptr, *p2 = nullptr, *p3 = nullptr, *p4 = nullptr, *p5 = nullptr, *p6 = nullptr;
   if (!compile("vs_main", "vs_5_1", &v, err) || !compile("ps_tex", "ps_5_1", &p1, err) || !compile("ps_yuv", "ps_5_1", &p2, err) || !compile("ps_bars", "ps_5_1", &p3, err) || !compile("ps_uyvy", "ps_5_1", &p4, err) || !compile("ps_gfx", "ps_5_1", &p5, err) || !compile("ps_gkey", "ps_5_1", &p6, err)) return false;
   psoTex = mkPso(v, p1, true); psoTexNoBlend = mkPso(v, p1, false); psoYuv = mkPso(v, p2, false); psoBars = mkPso(v, p3, false); psoToUyvy = mkPso(v, p4, false); psoGfx = mkPso(v, p5, true, true); psoGfxFill = mkPso(v, p5, false); psoGfxKey = mkPso(v, p6, false); rel(p5); rel(p6); rel(v); rel(p1); rel(p2); rel(p3); rel(p4);
+  { ID3DBlob *vv = nullptr, *ps = nullptr; std::string e2; if (compile("vs_main", "vs_5_1", &vv, e2) && compile("ps_swz", "ps_5_1", &ps, e2)) psoSwz = mkPso(vv, ps, false); rel(vv); rel(ps); }
   if (!psoTex || !psoYuv || !psoBars) { err = "Pipeline ließ sich nicht bauen"; return false; }
   D3D12_QUERY_HEAP_DESC qh = {}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2 * FRAMES; dev->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), (void**)&tsHeap);
   { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = 8 * 2 * FRAMES; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -567,8 +570,10 @@ static void uploadInputs() {
     I->hasImg = true; I->inFlight[fi] = f;   // freigeben, wenn die GPU fertig ist
   }
 }
+static bool ggTick();
 static void gfxUpload() {   // geänderten Bereich der CPU-Kopie in die GPU-Textur
-  if (!gG.on) return; int x0, y0, x1, y1;
+  if (!gG.on) return; if (ggTick()) return;   // GPU-Weg (geteilte Textur) hat Vorrang
+  int x0, y0, x1, y1;
   { std::lock_guard<std::mutex> l(gG.m); if (!gG.dirty || gG.w != pgm.w || gG.h != pgm.h) return;
     if (gG.tex.w != gG.w || gG.tex.h != gG.h || !gG.up[0]) { flushGpu(); mkTex(gG.tex, gG.w, gG.h, SRV_GFX, -1, D3D12_RESOURCE_STATE_COPY_DEST); gG.pitch = ((UINT)gG.w * 4 + 255) & ~255u;
       for (int k = 0; k < FRAMES; k++) { rel(gG.up[k]); D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_UPLOAD; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)gG.pitch * gG.h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -617,9 +622,11 @@ static void amixTick() {
     I->pkL = std::max(pl, I->pkL * 0.85f); I->pkR = std::max(pr, I->pkR * 0.85f);
     float f = g * (I->afv ? afvGain(I->idx) : 1.f); if (f > 0) for (size_t k = 0; k < tmp.size(); k++) M[k] += tmp[k] * f; }
   plMix(M, N);   // Medien-Player: gleicher Block, gleicher Takt
+  ainMix(M, N, plVis);   // Mikrofone / USB / Line (WASAPI), an den Maschinen-Takt angeglichen
   if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) for (int k = 0; k < N; k++) { float v = 0.1f * f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * 1000 / 48000; M[2 * k] += v; M[2 * k + 1] += v; } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
   float mg = gAMaster, pl = 0, pr = 0; for (int k = 0; k < N; k++) { float a = std::max(-1.f, std::min(1.f, M[2 * k] * mg)), b = std::max(-1.f, std::min(1.f, M[2 * k + 1] * mg)); M[2 * k] = a; M[2 * k + 1] = b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
   gMpkL = std::max(pl, gMpkL * 0.85f); gMpkR = std::max(pr, gMpkR * 0.85f);
+  amonPush(M, N);   // Abhören in der Regie: genau die Summe, die auch auf SDI / Stream / Aufnahme geht
   if (gAudConn) { std::lock_guard<std::mutex> l(gAudM); if (gAudQ.size() < 50) { gAudQ.push_back(B.s); gAudCv.notify_one(); } }
   gTick++;
 }
@@ -643,6 +650,10 @@ static void pipDraw(Tex& dst) {
     if (sa > ra) { float u = (float)(ra / sa); gUvr[0] = (1 - u) / 2; gUvr[1] = 0; gUvr[2] = u; gUvr[3] = 1; } else { float v = (float)(sa / ra); gUvr[0] = 0; gUvr[1] = (1 - v) / 2; gUvr[2] = 1; gUvr[3] = v; }
     draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, P.x, P.y, P.w, P.h, P.a, -1, 0); } }
 #include "player.h"
+#include "audio_dev.h"
+#define ENGS_W() (pgm.w)
+#define ENGS_H() (pgm.h)
+#include "gfx_gpu.h"
 static bool plIsSrc(int src) { return isPl(src); }
 static void takeTo(int to, int tr, double sec) {   // wie „take“: Preview → Program mit Übergang (läuft im Takt-Faden)
   int from = gPgm; gPvw = to; if (!tr || sec <= 0) { tOn = false; gPgm = to; } else { tFrom = from; tTo = to; tKind = tr; tDur = sec; tT0 = qnow(); tOn = true; } gPvw = from; }
@@ -810,6 +821,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "pvw") { gPvw = (int)jnum(o, "src", -1); return r.done(); }
   if (c == "cut") { int s = (int)jnum(o, "src", -1); post([=] { tOn = false; gPgm = s; }); return r.done(); }
   if (c == "take") { int tr = (int)jnum(o, "tr", 0); double sec = jnum(o, "sec", 0); post([=] { takeTo(gPvw, tr, sec); }); return r.done(); }
+  if (c == "adevs" || c == "ain" || c == "amon") return adHandle(c, o);
   if (c.rfind("pl", 0) == 0 && (c == "pllist" || c == "plload" || c == "plplay" || c == "plpause" || c == "plcue" || c == "plseek" || c == "plset" || c == "plclose")) return plHandle(c, o, reply);
   if (c == "ovl") {   // Overlay-Ebene 0/1: src (Player, Eingang; -1 = aus), on, sec (Blende)
     int L = (int)jnum(o, "layer", 0); if (L < 0 || L > 1) return JW().b("ok", false).t("error", "layer 0–1").done(); double sec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.3)));
@@ -847,8 +859,10 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = sr0 >= 100 && sr0 < 200 ? sr0 : std::max(0, std::min(3, sr0)); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
   if (c == "gfx") {   // Grafik-Ebene an/aus, Deckkraft; Antwort: Name der Grafik-Pipe
     if (o.count("on")) gG.on = jnum(o, "on", 0) != 0; if (o.count("alpha")) gG.alpha = (float)std::max(0.0, std::min(1.0, jnum(o, "alpha", 1)));
-    if (o.count("clear")) gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true);
-    return r.b("on", gG.on).n("alpha", gG.alpha).t("pipe", narrow(gGfxPipe.c_str())).n("frames", (double)gG.frames).b("has", gG.has).done(); }
+    if (o.count("clear")) { gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true); gGG.on = false; std::lock_guard<std::mutex> l(gGG.m); gGG.latest = gGG.drawn = -1; }
+    if (o.count("gpu") && !jnum(o, "gpu", 1)) gGG.on = false;
+    return r.b("on", gG.on).n("alpha", gG.alpha).t("pipe", narrow(gGfxPipe.c_str())).n("frames", (double)gG.frames).b("has", gG.has).t("mode", gGG.on ? "gpu" : "cpu").n("gpuFrames", (double)gGG.frames).n("gpuFails", (double)gGG.fails).n("copyMs", std::lround(gGG.copyMs * 100) / 100.0).t("gpuError", gGG.err).done(); }
+  if (c == "gfxtex") return ggFrame(jnum(o, "hd", 0), (int)jnum(o, "x", 0), (int)jnum(o, "y", 0), (int)jnum(o, "cw", 0), (int)jnum(o, "ch", 0));   // GPU-Weg: Chromium-Textur übernehmen
   if (c == "delay") {   // Verzögerung je Ausgang in ms → ganze Bilder (Bildtakt des Projekts)
     int id = (int)jnum(o, "out", jnum(o, "id", 0)); double ms = jnum(o, "ms", 0); double per = 1000.0 * gFpsD / gFpsN; int fr = (int)std::lround(std::max(0.0, ms) / per); if (fr > dlyMaxFrames()) fr = dlyMaxFrames();
     post([=] { if (gWins.count(id)) gWins[id]->delay = fr; if (gDl.count(id)) gDl[id]->delay = fr; if (gEnc.count(id)) gEnc[id]->delay = fr; });
@@ -940,7 +954,7 @@ static int selfTest() {
 
 int wmain(int argc, wchar_t** argv) {
   std::wstring pipe = L"\\\\.\\pipe\\flitzi-engine"; DWORD parent = 0; bool test = false, warp = false; std::wstring logPath;
-  for (int i = 1; i < argc; i++) { std::wstring a = argv[i]; if (a == L"--pipe" && i + 1 < argc) pipe = L"\\\\.\\pipe\\" + std::wstring(argv[++i]); else if (a == L"--parent" && i + 1 < argc) parent = _wtoi(argv[++i]);
+  for (int i = 1; i < argc; i++) { std::wstring a = argv[i]; if (a == L"--pipe" && i + 1 < argc) pipe = L"\\\\.\\pipe\\" + std::wstring(argv[++i]); else if (a == L"--parent" && i + 1 < argc) { parent = _wtoi(argv[++i]); gParentPid = parent; }
     else if (a == L"--test") test = true; else if (a == L"--warp") warp = true; else if (a == L"--log" && i + 1 < argc) logPath = argv[++i]; }
   if (!logPath.empty()) gLog = _wfopen(logPath.c_str(), L"a"); logf("Flitzi Videomaschine %s startet", FZ_VERSION);
   SetConsoleOutputCP(CP_UTF8); CoInitializeEx(nullptr, COINIT_MULTITHREADED); timeBeginPeriod(1);

@@ -219,7 +219,7 @@ function engRaw(cmd, tmo) { if (!ENG.sock) return Promise.resolve({ ok: false, e
 setInterval(() => { if (ENG.sock && ENGS.fmt) engRaw({ c: 'state' }).then(r => engTrack({ c: 'state' }, r)).catch(() => {}); }, 1000);
 /* ---------- Flitzi-Grafik als Ebene in der Videomaschine ----------
    Unsichtbare Grafik-Seite (#out=…, transparent) rendert offscreen; jeder geänderte Bereich geht als BGRA über die Grafik-Pipe in die Maschine. */
-const GFX = { win: null, sock: null, w: 0, h: 0, full: true, sent: 0, skipped: 0, cfg: null };
+const GFX = { win: null, sock: null, w: 0, h: 0, full: true, sent: 0, skipped: 0, cfg: null, gpu: true, busyTex: false, gpuOk: 0, gpuFail: 0, gpuDrop: 0, mode: '' };
 function gfxClose() { const w = GFX.win; GFX.win = null; try { w && !w.isDestroyed() && w.destroy(); } catch (e) {} try { GFX.sock && GFX.sock.destroy(); } catch (e) {} GFX.sock = null; }
 function gfxSend(x, y, w, h, px, clear) { const s = GFX.sock; if (!s || s.destroyed) return false;
   if (s.writableLength > 48 * 1024 * 1024) { GFX.skipped++; GFX.full = true; return false; }   // Maschine kommt nicht hinterher: Bild auslassen, danach ganzes Bild
@@ -230,9 +230,22 @@ async function gfxOpen(cfg) {
   const r = await engRaw({ c: 'gfx', on: true, clear: 1 }); if (!r || !r.ok || !r.pipe) return { ok: false, error: (r && r.error) || 'Maschine kennt die Grafik-Ebene nicht (alte Version?)' };
   await new Promise((ok, no) => { const net = require('net'); const s = net.connect(r.pipe); s.once('connect', () => { GFX.sock = s; ok(); }); s.once('error', no); s.on('close', () => { if (GFX.sock === s) GFX.sock = null; }); s.on('error', () => {}); }).catch(e => { log('Grafik-Pipe:', e.message); });
   if (!GFX.sock) return { ok: false, error: 'Grafik-Pipe nicht erreichbar' };
-  const w = new BrowserWindow({ show: false, width: GFX.w, height: GFX.h, useContentSize: true, frame: false, transparent: true, backgroundColor: '#00000000', webPreferences: { offscreen: true, backgroundThrottling: false, contextIsolation: true, sandbox: true } });
+  /* GPU-Weg (wie CasparCG/Aximmetry): Chromium rendert in eine geteilte D3D11-Textur, die Maschine kopiert sie auf der Grafikkarte.
+     Klappt das auf diesem Rechner nicht (andere Grafikkarte, alter Treiber), geht es automatisch über den CPU-Weg (Pipe) weiter. */
+  const useGpu = GFX.gpu && process.platform === 'win32' && !process.env.FLITZI_GFX_CPU; GFX.mode = useGpu ? 'gpu' : 'cpu';
+  const w = new BrowserWindow({ show: false, width: GFX.w, height: GFX.h, useContentSize: true, frame: false, transparent: true, backgroundColor: '#00000000', webPreferences: { offscreen: useGpu ? { useSharedTexture: true } : true, backgroundThrottling: false, contextIsolation: true, sandbox: true } });
   GFX.win = w; w.webContents.setFrameRate(Math.max(10, Math.min(60, Math.round((f.fps || 50) * (f.inter ? 2 : 1)))));
   w.webContents.on('paint', (e, dirty, image) => { try {
+    const tex = e && e.texture;
+    if (tex) {   // GPU-Weg: Handle an die Maschine, sofort nach dem Kopieren zurückgeben
+      if (GFX.busyTex || !ENG.sock) { GFX.gpuDrop++; try { tex.release(); } catch (x) {} return; }
+      const inf = tex.textureInfo || {}; let hd = 0; try { const hb = inf.sharedTextureHandle; hd = Buffer.isBuffer(hb) ? Number(hb.length >= 8 ? hb.readBigUInt64LE(0) : hb.readUInt32LE(0)) : Number(hb || 0); } catch (x) {}
+      const vr = inf.visibleRect || inf.contentRect || { x: 0, y: 0, width: (inf.codedSize || {}).width || GFX.w, height: (inf.codedSize || {}).height || GFX.h };
+      GFX.busyTex = true;
+      engRaw({ c: 'gfxtex', hd, x: vr.x | 0, y: vr.y | 0, cw: vr.width | 0, ch: vr.height | 0 }, 400).then(r => { try { tex.release(); } catch (x) {} GFX.busyTex = false;
+        if (r && r.ok) { GFX.gpuOk++; return; } GFX.gpuFail++;
+        if (r && r.fallback && GFX.gpu) { GFX.gpu = false; log('Grafik-Ebene: GPU-Weg geht hier nicht (' + (r.error || '?') + ') – weiter über CPU-Weg'); if (GFX.cfg) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 100); } });
+      return; }
     let img = image; const sz = img.getSize(); if (sz.width !== GFX.w || sz.height !== GFX.h) { img = img.resize({ width: GFX.w, height: GFX.h, quality: 'good' }); GFX.full = true; }
     let d = GFX.full ? { x: 0, y: 0, width: GFX.w, height: GFX.h } : { x: dirty.x, y: dirty.y, width: dirty.width, height: dirty.height };
     if (d.width * d.height > GFX.w * GFX.h * 0.6) d = { x: 0, y: 0, width: GFX.w, height: GFX.h };
@@ -240,7 +253,7 @@ async function gfxOpen(cfg) {
     if (gfxSend(d.x, d.y, d.width, d.height, px, false)) GFX.full = false; } catch (err) { log('Grafik-Ebene:', err.message); } });
   w.webContents.on('render-process-gone', () => { log('Grafik-Seite abgestürzt – lade neu'); setTimeout(() => { if (GFX.win === w && !w.isDestroyed()) w.webContents.reload(); }, 500); });
   w.loadURL(cfg.url).catch(e => log('Grafik-Seite:', e.message)); w.webContents.setAudioMuted(true); log('Grafik-Ebene an', GFX.w + 'x' + GFX.h, cfg.url.replace(/#.*$/, '#…'));
-  return { ok: true, w: GFX.w, h: GFX.h };
+  return { ok: true, w: GFX.w, h: GFX.h, mode: GFX.mode };
 }
 /* ---------- Stream + Aufnahme: Maschine → Pipe (UYVY) → ffmpeg (NVENC, sonst Media Foundation) ----------
    ffmpeg (LGPL-Build von BtbN) wird beim ersten Mal nach %APPDATA%/Flitzi Local/ffmpeg geladen. Stream-Schlüssel landen nie im Protokoll. */
@@ -381,7 +394,7 @@ async function engCall(cmd) {
     if (!cmd.on) { GFX.cfg = null; gfxClose(); if (ENG.sock) await engRaw({ c: 'gfx', on: false, clear: 1 }); return { ok: true, on: false }; }
     if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; if (!isLocal(String(cmd.url || '').replace(/#.*$/, ''))) return { ok: false, error: 'Nur der lokale Flitzi-Server ist erlaubt' };
     return gfxOpen({ url: String(cmd.url) }); }
-  if (cmd.c === 'gfxstat') return { ok: true, on: !!GFX.win, sent: GFX.sent, skipped: GFX.skipped, w: GFX.w, h: GFX.h, pipe: !!GFX.sock };
+  if (cmd.c === 'gfxstat') return { ok: true, on: !!GFX.win, sent: GFX.sent, skipped: GFX.skipped, w: GFX.w, h: GFX.h, pipe: !!GFX.sock, mode: GFX.mode, gpuOk: GFX.gpuOk, gpuFail: GFX.gpuFail, gpuDrop: GFX.gpuDrop };
 
   /* nur „Starten“ (format/start) startet die Maschine – alle anderen Abfragen wecken eine gestoppte Maschine nicht auf */
   if (!ENG.sock) { if (cmd.c !== 'format' && cmd.c !== 'start') return { ok: false, error: 'Maschine läuft nicht', off: true }; await engStart(); }

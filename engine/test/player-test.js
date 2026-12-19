@@ -53,6 +53,17 @@ const f = n => path.join(TMP, n);
   ok(b0 && b1 && b1[1] > b0[1] - 5 && b1[0] < b0[0] - 30 && b1[0] > 40, 'Overlay halbtransparent über Program');
   await call({ c: 'ovl', layer: 0, src: -1 });
 
+  // 5) Ton-Geräte (WASAPI): Liste geht, falsches Gerät meldet Fehler statt abzustürzen
+  const ad = await call({ c: 'adevs' }); console.log('Ton-Geräte', JSON.stringify(ad)); ok(ad.ok && Array.isArray(ad.cap) && Array.isArray(ad.ren), 'Ton-Geräte auflistbar');
+  const ai = await call({ c: 'ain', k: 0, dev: '{nicht-da}', name: 'Test' }); await sleep(400); const ai2 = await call({ c: 'ain' }); console.log('ain', JSON.stringify(ai2));
+  ok(ai2.ok && ai2.list && ai2.list[0] && ai2.list[0].state === 'fehler', 'unbekanntes Ton-Gerät → Fehlermeldung, Maschine läuft weiter');
+  await call({ c: 'ain', k: 0, dev: '' });
+  if (ad.ren && ad.ren.length) { const am = await call({ c: 'amon', dev: '' }); console.log('Abhören', JSON.stringify(am)); await call({ c: 'amon', off: true }); }
+  // 6) Grafik-Ebene über die GPU: ungültiger Handle → Rückfall-Hinweis, kein Absturz
+  await call({ c: 'gfx', on: true }); const gt = await call({ c: 'gfxtex', hd: 12345, cw: 640, ch: 360 }); console.log('gfxtex', JSON.stringify(gt));
+  ok(gt.ok === false && gt.fallback === true, 'GPU-Grafikweg: ungültiger Handle → Rückfall auf CPU-Weg');
+  ok((await call({ c: 'hello' })).ok, 'Maschine läuft nach den Fehlerfällen weiter');
+
   const list = await call({ c: 'pllist' }); console.log('Player', JSON.stringify(list));
   aud.destroy(); await call({ c: 'quit' }); await sleep(800); try { eng.kill(); } catch (e) {}
   try { console.log(fs.readFileSync(path.join(TMP, 'eng-pl.log'), 'utf8').split('\n').filter(l => /Player|FFmpeg/.test(l)).slice(-20).join('\n')); } catch (e) {}

@@ -18,7 +18,11 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   const ctl = net.connect('\\\\.\\pipe\\' + PIPE); await new Promise((r, x) => { ctl.once('connect', r); ctl.once('error', x); });
   let buf = '', id = 0; const W = new Map(); ctl.setEncoding('utf8');
   ctl.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const o = JSON.parse(l); const w = W.get(o.id); if (w) { W.delete(o.id); w(o); } } catch (e) {} } });
-  const call = o => new Promise(r => { const i = ++id; W.set(i, r); const b = Object.assign({}, o); b.id = i; ctl.write(JSON.stringify(b) + '\n'); setTimeout(() => { if (W.has(i)) { W.delete(i); r({ ok: false, error: 'Zeit' }); } }, 20000); });
+  let tmo = 0, tmoRow = 0; const TO = [];
+  const call = o => new Promise(r => { const i = ++id; W.set(i, r); const b = Object.assign({}, o); b.id = i; const t0 = Date.now(); ctl.write(JSON.stringify(b) + '\n');
+    setTimeout(() => { if (W.has(i)) { W.delete(i); tmo++; tmoRow++; TO.push(((Date.now() - T0g) / 1000).toFixed(1) + ' s: ' + JSON.stringify(o).slice(0, 120)); r({ ok: false, error: 'Zeit' }); } }, 8000);
+    const w = W.get(i); W.set(i, x => { tmoRow = 0; const ms = Date.now() - t0; if (ms > 1500) console.log('langsam (' + ms + ' ms):', JSON.stringify(o).slice(0, 100)); w(x); }); });
+  const T0g = Date.now();
   const aud = net.connect('\\\\.\\pipe\\' + PIPE + '-aud'); aud.on('error', () => {});
   await call({ c: 'format', w: 640, h: 360, fps: 25, den: 1 });
   for (let k = 0; k < files.length; k++) await call({ c: 'plload', p: k, file: files[k], end: k % 2 ? 'loop' : 'next', next: 2000 + ((k + 1) % files.length) });
@@ -27,7 +31,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   const T0 = Date.now(), END = T0 + MIN * 60000, WARM = 3 * 60000; const S = []; let cyc = 0, errs = 0, bits = 8, encs = 0;
   const sample = async () => { const s = await call({ c: 'stats' }); if (s && s.ok) S.push({ t: (Date.now() - T0) / 60000, ram: s.ramProc, h: s.handles, vram: s.vramProc, fps: s.fps, drop: (s.dropped || 0) + (s.late || 0) }); };
   let nextSample = 0;
-  while (Date.now() < END) { cyc++;
+  while (Date.now() < END) { cyc++; if (tmoRow >= 4) { console.log('Maschine antwortet nicht mehr – Abbruch nach Runde ' + cyc); break; }
     try {
       const k = cyc % Math.max(1, files.length);
       await call({ c: 'pvw', src: 2000 + k }); await call({ c: 'take', tr: cyc % 3 ? 1 : 2, sec: 0.4 }); await call({ c: 'plplay', p: k });
@@ -42,7 +46,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     if (Date.now() >= nextSample) { await sample(); nextSample = Date.now() + 15000; }
     await sleep(400); }
   await sample(); const h = await call({ c: 'hello' }); ok(h && h.ok, 'Maschine lebt nach ' + MIN + ' Minuten Dauerlast (' + cyc + ' Runden, ' + encs + ' Encoder-Durchläufe)');
-  ok(errs === 0, 'keine Ausnahmen in der Testschleife (' + errs + ')');
+  ok(errs === 0, 'keine Ausnahmen in der Testschleife (' + errs + ')'); ok(tmo === 0, 'keine Zeitüberschreitungen (' + tmo + ')'); if (TO.length) console.log('Zeitüberschreitungen:\n' + TO.slice(0, 20).join('\n'));
   console.log('Minute;RAM MB;Handles;VRAM MB;fps;Dropped'); for (const s of S) console.log([s.t.toFixed(1), s.ram, s.h, s.vram, (s.fps || 0).toFixed(1), s.drop].join(';'));
   // Trend nach der Aufwärmzeit: Steigung (lineare Regression) und Zuwachs zwischen erstem und letztem Drittel
   const P = S.filter(s => s.t * 60000 >= WARM); if (P.length < 8) { ok(false, 'zu wenige Messpunkte'); }
@@ -55,6 +59,6 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     ok(hg < 60 && hs < 200, 'Handles wachsen nicht stetig');
     ok(vg < 64 && vs < 160, 'Grafikspeicher wächst nicht stetig'); }
   aud.destroy(); await call({ c: 'quit' }); await sleep(800); try { eng.kill(); } catch (e) {}
-  try { const L = fs.readFileSync(f('eng-soak.log'), 'utf8').split('\n'); console.log('Protokoll: ' + L.length + ' Zeilen'); console.log(L.filter(l => /Fehler|NOTBETRIEB|Absturz/.test(l)).slice(-15).join('\n')); } catch (e) {}
+  try { const L = fs.readFileSync(f('eng-soak.log'), 'utf8').split('\n'); console.log('Protokoll: ' + L.length + ' Zeilen'); console.log(L.slice(0, 40).join('\n')); console.log('…'); console.log(L.slice(-60).join('\n')); } catch (e) {}
   console.log(fails ? fails + ' Fehler' : 'Dauertest OK'); process.exit(fails ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

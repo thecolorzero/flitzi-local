@@ -665,8 +665,9 @@ static void compose() {
     else { drawSrc(pgm, tFrom, 1, -1); if (tKind == 2) drawSrc(pgm, tTo, 1, (float)p); else drawSrc(pgm, tTo, (float)(p * p * (3 - 2 * p)), -1); } }
   if (!tOn) drawSrc(pgm, gPgm.load(), 1, -1);
   pipDraw(pgm);
-  ovlDraw(pgm);   // Overlay-Ebenen (Clips mit Alpha, z. B. Bauchbinden-Animationen, Stinger) über Bild-im-Bild, unter der Grafik
+  ovlDraw(pgm, false);   // Overlay-Ebenen (Clips mit Alpha, z. B. Bauchbinden-Animationen) über Bild-im-Bild, unter der Grafik
   if (gG.on && gG.has && gG.tex.w == pgm.w && gG.tex.h == pgm.h) draw(rtv(pgm.rtv), pgm.w, pgm.h, gG.tex.srv, psoGfx, 0, 0, 1, 1, gG.alpha, -1, 0);   // Grafik über Program
+  ovlDraw(pgm, true);    // Ebenen mit top=1 (Stinger, Vollbild-Zuspieler) decken auch die Grafik ab
   drawSrc(pvw, gPvw.load(), 1, -1);
   barrier(pgm.r, pgm.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(pvw.r, pvw.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
@@ -825,8 +826,8 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c.rfind("pl", 0) == 0 && (c == "pllist" || c == "plload" || c == "plplay" || c == "plpause" || c == "plcue" || c == "plseek" || c == "plset" || c == "plclose")) return plHandle(c, o, reply);
   if (c == "ovl") {   // Overlay-Ebene 0/1: src (Player, Eingang; -1 = aus), on, sec (Blende)
     int L = (int)jnum(o, "layer", 0); if (L < 0 || L > 1) return JW().b("ok", false).t("error", "layer 0–1").done(); double sec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.3)));
-    { std::lock_guard<std::mutex> l(gOvlM); Ovl& O = gOvl[L]; if (o.count("src")) O.src = (int)jnum(o, "src", SRC_BLACK); bool on = o.count("on") ? jnum(o, "on", 1) != 0 : O.src != SRC_BLACK; O.want = on && O.src != SRC_BLACK ? 1.f : 0.f; O.rate = sec > 0 ? (float)(1.0 / sec) : 1000.f; }
-    std::string a = "["; { std::lock_guard<std::mutex> l(gOvlM); for (int q = 0; q < 2; q++) { if (q) a += ","; a += JW().n("layer", q).n("src", gOvl[q].src).b("on", gOvl[q].want > 0).n("a", std::lround(gOvl[q].a * 100) / 100.0).done(); } }
+    { std::lock_guard<std::mutex> l(gOvlM); Ovl& O = gOvl[L]; if (o.count("src")) O.src = (int)jnum(o, "src", SRC_BLACK); if (o.count("top")) O.top = jnum(o, "top", 0) != 0; bool on = o.count("on") ? jnum(o, "on", 1) != 0 : O.src != SRC_BLACK; O.want = on && O.src != SRC_BLACK ? 1.f : 0.f; O.rate = sec > 0 ? (float)(1.0 / sec) : 1000.f; }
+    std::string a = "["; { std::lock_guard<std::mutex> l(gOvlM); for (int q = 0; q < 2; q++) { if (q) a += ","; a += JW().n("layer", q).n("src", gOvl[q].src).b("on", gOvl[q].want > 0).b("top", gOvl[q].top).n("a", std::lround(gOvl[q].a * 100) / 100.0).done(); } }
     return r.k("list").raw(a + "]").done(); }
   if (c == "state") return r.n("program", gPgm).n("preview", gPvw).b("trans", tOn).n("plev", (double)gPlEv).done();
   if (c == "monitors") { std::string a = "["; auto M = monitors(); for (size_t i = 0; i < M.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", M[i].name).n("x", M[i].r.left).n("y", M[i].r.top).n("w", M[i].r.right - M[i].r.left).n("h", M[i].r.bottom - M[i].r.top).b("primary", M[i].primary).done(); } return r.k("list").raw(a + "]").done(); }
@@ -959,6 +960,7 @@ int wmain(int argc, wchar_t** argv) {
   if (!logPath.empty()) gLog = _wfopen(logPath.c_str(), L"a"); logf("Flitzi Videomaschine %s startet", FZ_VERSION);
   SetConsoleOutputCP(CP_UTF8); CoInitializeEx(nullptr, COINIT_MULTITHREADED); timeBeginPeriod(1);
   SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+  SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);   // kein Standby, kein Bildschirm-Aus, solange die Maschine läuft
   { PROCESS_POWER_THROTTLING_STATE pt = {}; pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION; pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED; pt.StateMask = 0; SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt); }
   std::string err; if (!initGpu(err, warp)) { printf("Fehler: %s\n", err.c_str()); logf("Fehler: %s", err.c_str()); return 2; }
   logf("Grafikkarte: %s", gGpuName.c_str()); printf("Grafikkarte: %s\n", gGpuName.c_str());

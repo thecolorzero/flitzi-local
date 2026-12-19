@@ -168,7 +168,7 @@ static void plClose(int k) {   // Faden beenden, Speicher freigeben (GPU-Teil im
 }
 
 /* ---------- im Takt: sichtbar? Abspielkopf, Bild wählen, hochladen ---------- */
-struct Ovl { int src = SRC_BLACK; float a = 0, want = 0, rate = 4; };   // Overlay-Ebenen: Clips mit Alpha über Program, unter der Grafik
+struct Ovl { int src = SRC_BLACK; float a = 0, want = 0, rate = 4; bool top = false; };   // top: über der Grafik (Stinger, Vollbild-Clips)   // Overlay-Ebenen: Clips mit Alpha über Program, unter der Grafik
 static Ovl gOvl[2]; static std::mutex gOvlM;
 static float plVis(int src) {   // wie stark die Quelle gerade zu sehen ist (für Ton folgt Bild und Auto-Start)
   float v = afvGain(src);
@@ -234,10 +234,11 @@ static void plMix(float* M, int N) {
 }
 
 /* ---------- Overlay-Ebenen zeichnen (nach Bild-im-Bild, vor der Grafik) ---------- */
-static void ovlDraw(Tex& dst) {
-  static double last = 0; double now = qnow(), dt = last > 0 ? std::min(0.1, now - last) : 0; last = now;
+static void ovlDraw(Tex& dst, bool topPass) {   // zweimal pro Bild: unter der Grafik (topPass=false, Blenden fortschreiben), dann darüber
+  static double last = 0; double now = qnow(), dt = last > 0 ? std::min(0.1, now - last) : 0; if (!topPass) last = now;
   std::lock_guard<std::mutex> l(gOvlM);
-  for (Ovl& O : gOvl) { float st = (float)(dt * O.rate); O.a = O.want > O.a ? std::min(O.want, O.a + st) : std::max(O.want, O.a - st); if (O.a <= 0.001f || O.src == SRC_BLACK) continue;
+  for (Ovl& O : gOvl) { if (!topPass) { float st = (float)(dt * O.rate); O.a = O.want > O.a ? std::min(O.want, O.a + st) : std::max(O.want, O.a - st); }
+    if (O.top != topPass || O.a <= 0.001f || O.src == SRC_BLACK) continue;
     Tex* T = isPl(O.src) ? plTex(O.src) : nullptr; if (!T && O.src >= 0 && O.src < (int)gIn.size() && gIn[O.src]->hasImg) T = &gIn[O.src]->rgb; if (!T) continue;
     float x, y, w, h; fit(T->w, T->h, dst.w, dst.h, x, y, w, h); draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, x, y, w, h, O.a, -1, 0); }
 }

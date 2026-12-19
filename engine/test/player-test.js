@@ -52,6 +52,8 @@ const f = n => path.join(TMP, n);
   await call({ c: 'ovl', layer: 0, src: 2002, sec: 0 }); await sleep(800); const b1 = await px(0.03, 0.3); console.log('Overlay', JSON.stringify(b0), JSON.stringify(b1));
   ok(b0 && b1 && b1[1] > b0[1] - 5 && b1[0] < b0[0] - 30 && b1[0] > 40, 'Overlay halbtransparent über Program');
   await call({ c: 'ovl', layer: 0, src: -1 });
+  { const T = await call({ c: 'ovl', layer: 1, src: 2002, top: 1, sec: 0 }); ok(T.ok && T.list && T.list[1].top === true, 'Overlay 2 über der Grafik (top)'); await sleep(400);
+    const b2 = await px(0.03, 0.3); ok(b2 && b2[0] < b0[0] - 30, 'Overlay über der Grafik ist im Bild'); await call({ c: 'ovl', layer: 1, src: -1, top: 0 }); }
 
   // 5) Ton-Geräte (WASAPI): Liste geht, falsches Gerät meldet Fehler statt abzustürzen
   const ad = await call({ c: 'adevs' }); console.log('Ton-Geräte', JSON.stringify(ad)); ok(ad.ok && Array.isArray(ad.cap) && Array.isArray(ad.ren), 'Ton-Geräte auflistbar');

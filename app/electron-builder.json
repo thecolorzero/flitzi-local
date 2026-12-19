@@ -1,0 +1,53 @@
+{
+  "appId": "app.flitzi.local",
+  "productName": "Flitzi Local",
+  "copyright": "diefarbenull",
+  "directories": {
+    "app": "../stage",
+    "output": "../dist-installer",
+    "buildResources": "."
+  },
+  "asar": false,
+  "npmRebuild": false,
+  "nodeGypRebuild": false,
+  "extraResources": [
+    {
+      "from": "server",
+      "to": "server"
+    },
+    {
+      "from": "../ui",
+      "to": "ui"
+    }
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "icon": "icon.ico",
+    "artifactName": "Flitzi-Local-Setup-${version}.${ext}"
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Flitzi Local",
+    "deleteAppDataOnUninstall": false,
+    "artifactName": "Flitzi-Local-Setup-${version}.${ext}",
+    "installerIcon": "icon.ico",
+    "uninstallerIcon": "icon.ico"
+  },
+  "publish": [
+    {
+      "provider": "generic",
+      "url": "https://github.com/thecolorzero/flitzi-local/releases/latest/download"
+    }
+  ]
+}

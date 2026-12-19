@@ -45,6 +45,8 @@ contextBridge.exposeInMainWorld('fzApp', {
   /* Medien-Dateien für die Maschine: echter Pfad einer gewählten Datei, sonst einmal speichern */
   file: { path: f => { try { return webUtils.getPathForFile(f) || ''; } catch (e) { return ''; } }, save: (name, data) => ipcRenderer.invoke('fz-media-save', { name: String(name || ''), data }), exists: f => ipcRenderer.invoke('fz-media-exists', String(f || '')) },
   info: () => ipcRenderer.invoke('fz-info'),
+  /* Updates: info/check/download/install/versions; check({v:'2.2.0'}) = auf diese Version zurück */
+  upd: { call: c => ipcRenderer.invoke('fz-upd', Object.assign({}, c)), on: cb => { const f = (e, x) => cb(x); ipcRenderer.on('fz-upd', f); return () => ipcRenderer.removeListener('fz-upd', f); } },
   placeOut: (name, pos) => ipcRenderer.send('fz-place', { name: String(name), pos: Object.assign({}, pos) })
 });
 window.addEventListener('beforeunload', () => { try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {} try { ENG && ENG.stop(); } catch (e) {} try { ENG && ENG.resetAllDisplayModes(); } catch (e) {} });

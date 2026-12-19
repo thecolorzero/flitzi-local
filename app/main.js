@@ -54,6 +54,8 @@ function serverExe() {
   const c = [path.join(process.resourcesPath || '', 'server', n), path.join(__dirname, 'server', n)];
   return c.find(f => fs.existsSync(f));
 }
+/* Feste Show-Version: die Oberfläche liegt der App bei (resources/ui) – ändert sich nur mit einem App-Update */
+let UIV = null; function uiDir() { const d = path.join(process.resourcesPath || __dirname, 'ui'); if (!fs.existsSync(path.join(d, 'index.html'))) return null; try { UIV = JSON.parse(fs.readFileSync(path.join(d, 'ui-version.json'), 'utf8')); } catch (e) {} return d; }
 async function startServer() {
   if (await ping()) { log('Server läuft schon auf', PORT); return true; }
   const exe = serverExe(); if (!exe) { log('Server-Datei fehlt'); return false; }
@@ -61,7 +63,8 @@ async function startServer() {
   /* Test-Builds von Feature-Branches: vorschau-quelle.txt (vom Build angelegt) zeigt auf die passende Vorschau der Seite – nur *-titler-core-Vorschauen erlaubt */
   let up = null; try { const t = fs.readFileSync(path.join(__dirname, 'vorschau-quelle.txt'), 'utf8').trim(); if (/^https:\/\/[a-z0-9-]+-titler-core\.cihan-hazar\.workers\.dev$/.test(t)) up = t; } catch (e) {}
   if (up) log('Seite kommt aus der Vorschau', up);
-  server = spawn(exe, process.env.FLITZI_VORSCHAU ? ['--vorschau'] : [], { env: Object.assign({}, process.env, { FLITZI_NOOPEN: '1', FLITZI_BOX_DIR: dir, FLITZI_PORT: String(PORT) }, up ? { FLITZI_UP: up } : {}), windowsHide: true, stdio: 'ignore' });
+  const ui = uiDir(); if (ui) log('Oberfläche aus der App (feste Show-Version):', UIV ? UIV.stand + ' · ' + UIV.app : ui);
+  server = spawn(exe, process.env.FLITZI_VORSCHAU ? ['--vorschau'] : [], { env: Object.assign({}, process.env, { FLITZI_NOOPEN: '1', FLITZI_BOX_DIR: dir, FLITZI_PORT: String(PORT) }, up ? { FLITZI_UP: up } : {}, ui ? { FLITZI_UI_DIR: ui } : {}), windowsHide: true, stdio: 'ignore' });
   server.on('exit', c => { log('Server beendet', c); server = null; if (!quitting && mainWin) mainWin.webContents.send('fz-server', 'weg'); });
   for (let i = 0; i < 60; i++) { if (await ping()) return true; await new Promise(r => setTimeout(r, 500)); }
   return false;
@@ -133,7 +136,33 @@ async function createMain() {
 }
 
 /* Regie öffnen, sobald die Seite bereit ist (Hinweis aus dem Preload) */
-ipcMain.handle('fz-info', () => ({ version: app.getVersion(), port: PORT, test: TEST, gpu: GPU }));
+ipcMain.handle('fz-info', () => ({ version: app.getVersion(), port: PORT, test: TEST, gpu: GPU, ui: UIV }));
+/* ===== Updates (Installer + Updater + Zurück auf eine frühere Version) =====
+   Versionen liegen als Releases auf GitHub (thecolorzero/flitzi-local), behalten werden die letzten 2 (später mehr).
+   Nichts passiert automatisch: prüfen ja, laden und installieren nur auf Knopfdruck – und nie im Live- oder Show-Modus. */
+const UPD = { st: 'idle', v: '', notes: '', pct: 0, err: '', list: null, au: null, target: '' };
+const UPD_REPO = 'thecolorzero/flitzi-local', UPD_LATEST = 'https://github.com/' + UPD_REPO + '/releases/latest/download';
+function updAu() { if (UPD.au !== null) return UPD.au; try { const { autoUpdater } = require('electron-updater'); autoUpdater.autoDownload = false; autoUpdater.autoInstallOnAppQuit = false; autoUpdater.logger = { info: m => log('Update:', String(m).slice(0, 200)), warn: m => log('Update (Warnung):', String(m).slice(0, 200)), error: m => log('Update (Fehler):', String(m).slice(0, 200)), debug: () => {} };
+    autoUpdater.on('checking-for-update', () => updSet({ st: 'checking' })); autoUpdater.on('update-not-available', () => updSet({ st: 'none' }));
+    autoUpdater.on('update-available', i => updSet({ st: 'available', v: i.version, notes: typeof i.releaseNotes === 'string' ? i.releaseNotes.replace(/<[^>]+>/g, '').slice(0, 2000) : '' }));
+    autoUpdater.on('download-progress', p => updSet({ st: 'downloading', pct: Math.round(p.percent || 0) })); autoUpdater.on('update-downloaded', i => updSet({ st: 'ready', v: i.version }));
+    autoUpdater.on('error', e => updSet({ st: 'error', err: String(e && e.message || e).slice(0, 300) })); UPD.au = autoUpdater; } catch (e) { log('Updater fehlt in diesem Build:', e.message); UPD.au = false; } return UPD.au; }
+function updSet(o) { Object.assign(UPD, o); for (const w of BrowserWindow.getAllWindows()) try { w.webContents.send('fz-upd', updInfo()); } catch (e) {} }
+function updInfo() { return { st: UPD.st, v: UPD.v, notes: UPD.notes, pct: UPD.pct, err: UPD.err, cur: app.getVersion(), ui: UIV, target: UPD.target, mode: KERN.mode || '', can: !!updAu() }; }
+function updFeed(ver) { const au = updAu(); if (!au) return false; au.allowDowngrade = !!ver; au.setFeedURL({ provider: 'generic', url: ver ? 'https://github.com/' + UPD_REPO + '/releases/download/v' + ver : UPD_LATEST }); UPD.target = ver || ''; return true; }
+function updBusy() { if (KERN.mode === 'live' || KERN.mode === 'show') return 'Im Live- oder Show-Modus wird nicht aktualisiert – erst auf „Vorbereiten“ stellen.'; if ([...STR.values()].some(S => S.state === 'live')) return 'Stream oder Aufnahme läuft – erst beenden.'; return ''; }
+function updVersions() { return new Promise(ok => { require('https').get('https://api.github.com/repos/' + UPD_REPO + '/releases?per_page=20', { headers: { 'user-agent': 'flitzi-local', accept: 'application/vnd.github+json' } }, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => {
+  try { const L = JSON.parse(b); ok(Array.isArray(L) ? L.filter(x => /^v\d+\.\d+\.\d+$/.test(x.tag_name) && !x.draft).map(x => ({ v: x.tag_name.slice(1), date: x.published_at, notes: String(x.body || '').slice(0, 1500), pre: !!x.prerelease })) : []); } catch (e) { ok([]); } }); }).on('error', () => ok([])); }); }
+ipcMain.handle('fz-upd', async (e, c) => { const au = updAu(); c = c || {};
+  if (c.c === 'info') return updInfo();
+  if (!au) return Object.assign(updInfo(), { error: 'Updates gibt es nur in der installierten App (ab Version 2.2).' });
+  if (c.c === 'versions') return { ok: true, list: await updVersions(), cur: app.getVersion() };
+  if (c.c === 'check') { updFeed(c.v || ''); try { await au.checkForUpdates(); } catch (err) { updSet({ st: 'error', err: err.message }); } return updInfo(); }
+  if (c.c === 'download') { const b = updBusy(); if (b) return Object.assign(updInfo(), { error: b }); try { au.downloadUpdate().catch(err => updSet({ st: 'error', err: err.message })); updSet({ st: 'downloading', pct: 0 }); } catch (err) { updSet({ st: 'error', err: err.message }); } return updInfo(); }
+  if (c.c === 'install') { const b = updBusy(); if (b) return Object.assign(updInfo(), { error: b }); if (UPD.st !== 'ready') return Object.assign(updInfo(), { error: 'Update ist noch nicht geladen.' });
+    log('Update: installiere ' + UPD.v + ' und starte neu'); quitting = true; ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} setTimeout(() => au.quitAndInstall(false, true), 600); return { ok: true }; }
+  return { ok: false, error: 'unbekannt' }; });
+setTimeout(() => { if (TEST || !updAu()) return; updFeed(''); updAu().checkForUpdates().catch(() => {}); setInterval(() => { if (UPD.st === 'idle' || UPD.st === 'none' || UPD.st === 'error') { updFeed(''); updAu().checkForUpdates().catch(() => {}); } }, 6 * 3600 * 1000); }, 30000);
 /* ===== Videomaschine (eigener Prozess, Direct3D 12) – Start, Steuerkanal, Wiederanlauf =====
    Die Maschine läuft getrennt von der Oberfläche: hängt oder lädt die Oberfläche neu, läuft das Bild weiter.
    Stürzt die Maschine ab, startet sie hier sofort neu; die Oberfläche bekommt 'restart' und schickt ihren Zustand neu. */
@@ -384,14 +413,14 @@ async function syncMeasure(sec, src) {
 }
 /* ===== Ablauf-Kern ===== Die Regie meldet alle 0,5 s ihren Puls und die anstehenden Uhrzeit-Auslöser, die die Maschine allein kann
    (Player, SDI-Eingänge). Bleibt der Puls länger als 1,5 s aus, löst der Hauptprozess sie selbst aus – die Show läuft weiter. */
-const KERN = { hb: 0, sched: [], fired: new Set(), n: 0 };
+const KERN = { hb: 0, sched: [], fired: new Set(), n: 0, mode: '' };
 function kernDay(d) { return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
 setInterval(async () => { if (!KERN.sched.length || !ENG.sock) return; const now = new Date(), day = kernDay(now); if (Date.now() - KERN.hb < 1500) return;
   for (const x of KERN.sched) { const m = String(x.at || '').match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/); if (!m) continue; const t = new Date(now); t.setHours(+m[1], +m[2], +(m[3] || 0), 0); const key = day + '|' + x.id + '|' + x.at;
     if (now >= t && now - t < 5000 && !KERN.fired.has(key)) { KERN.fired.add(key); KERN.n++; log('Ablauf-Kern: Oberfläche hängt – löse „' + (x.name || x.id) + '“ (' + x.at + ') selbst aus');
       await engRaw({ c: 'pvw', src: x.src }); await engRaw({ c: 'take', tr: x.tr | 0, sec: +x.sec || 0 }); } } }, 100);
 async function engCall(cmd) {
-  if (cmd.c === 'kern') { KERN.hb = Date.now(); if (Array.isArray(cmd.sched)) KERN.sched = cmd.sched.slice(0, 200).map(x => ({ id: String(x.id), at: String(x.at), src: x.src | 0, tr: x.tr | 0, sec: +x.sec || 0, name: String(x.name || '').slice(0, 60) })); return { ok: true, n: KERN.n }; }
+  if (cmd.c === 'kern') { KERN.hb = Date.now(); if (cmd.mode) KERN.mode = String(cmd.mode); if (Array.isArray(cmd.sched)) KERN.sched = cmd.sched.slice(0, 200).map(x => ({ id: String(x.id), at: String(x.at), src: x.src | 0, tr: x.tr | 0, sec: +x.sec || 0, name: String(x.name || '').slice(0, 60) })); return { ok: true, n: KERN.n }; }
   if (cmd.c === 'strstart') { if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; const C = cmd.cfg || {}; if (!['rtmp', 'srt', 'file'].includes(C.kind)) return { ok: false, error: 'Ziel fehlt' };
     if (C.kind !== 'file' && !/^(rtmps?|srt):\/\//i.test(String(C.url || ''))) return { ok: false, error: 'Adresse muss mit rtmp://, rtmps:// oder srt:// beginnen' };
     const S = { id: 's' + (++strN), cfg: { kind: C.kind, url: String(C.url || ''), key: String(C.key || ''), vb: +C.vb || 0, ab: +C.ab || 0, src: C.src | 0, name: String(C.name || '').slice(0, 40), audio: String(C.audio || '').replace(/["\r\n]/g, '').slice(0, 200), adelay: +C.adelay || 0, regie: C.regie !== false }, enc: C.enc === 'mf' ? 'mf' : 'nvenc', state: 'load' };

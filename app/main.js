@@ -105,6 +105,10 @@ function wire(wc) {
   wc.on('console-message', (e, level, msg, line, src) => { if (level >= 3) log('Seite-Fehler:', String(msg).slice(0, 500), src ? '(' + String(src).split('/').pop() + ':' + line + ')' : ''); });
   wc.on('did-fail-load', (e, code, desc, url) => log('Laden fehlgeschlagen', code, desc, url));
   wc.on('render-process-gone', (e, d) => { log('Fenster abgestürzt', d.reason, d.exitCode); if (d.reason !== 'clean-exit' && !quitting) setTimeout(() => { try { wc.reload(); } catch (x) {} }, 800); });
+  /* Ablauf-Kern: hängt die Oberfläche, läuft das Bild in der Maschine weiter (Player, NEXT, Uhrzeit-Auslöser übernimmt KERN).
+     Hängt sie länger als 8 s, wird sie neu geladen – sie holt sich danach den Zustand aus der Maschine. */
+  wc.on('unresponsive', () => { log('Oberfläche antwortet nicht – Maschine läuft weiter'); clearTimeout(wc._fzHang); wc._fzHang = setTimeout(() => { if (quitting) return; log('Oberfläche hängt seit 8 s – lade neu'); try { wc.forcefullyCrashRenderer(); } catch (x) {} setTimeout(() => { try { wc.reload(); } catch (x) {} }, 500); }, 8000); });
+  wc.on('responsive', () => { clearTimeout(wc._fzHang); log('Oberfläche antwortet wieder'); });
   wc.on('before-input-event', (e, i) => {
     if (i.type !== 'keyDown') return;
     if (i.key === 'F11') { const w = BrowserWindow.fromWebContents(wc); if (w) w.setFullScreen(!w.isFullScreen()); e.preventDefault(); }
@@ -153,7 +157,7 @@ function engStart() {
   }); return ENG.starting;
 }
 /* Zustand merken, damit die Maschine nach einem Absturz genau so weiterläuft (Format, Eingänge, Ausgänge mit Sync, Programm/Vorschau) */
-const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null };
+const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null, pl: new Map(), plpos: new Map(), ovl: {} };
 /* ---------- Langzeit-Protokoll (z. B. 8-h-Test): alle 10 s eine Zeile CSV mit Takt, Bildern, Drift, Last, Ton, Notbetrieb ---------- */
 const PROT = { on: false, file: '', t0: 0, f0: 0, n: 0, last: null, sum: null, tm: null };
 function protDir() { const d = path.join(app.getPath('userData'), 'protokolle'); try { fs.mkdirSync(d, { recursive: true }); } catch (e) {} return d; }
@@ -191,9 +195,17 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
     if (cmd.i != null && cmd.i >= 0) { const x = ATON.in[cmd.i] || (ATON.in[cmd.i] = {}); for (const k of K) if (k in cmd) { x[k] = cmd[k]; ch = true; } }
     for (const k of ['master', 'tone']) if (k in cmd) { ATON.g[k] = cmd[k]; ch = true; } if (ch) atonSave(); return; }
   if (c === 'pip') { ENGS.pip = ENGS.pip || {}; ENGS.pip[cmd.slot | 0] = Object.assign({}, cmd, { cut: 1 }); return; }
+  if (c === 'plload') { const k = res.p != null ? res.p : cmd.p; const o = Object.assign({}, cmd); delete o.id; o.p = k; ENGS.pl.set(k, o); return; }
+  if (c === 'plset') { const o = ENGS.pl.get(cmd.p); if (o) { const x = Object.assign({}, cmd); delete x.id; delete x.c; Object.assign(o, x); } return; }
+  if (c === 'plclose') { ENGS.pl.delete(cmd.p); ENGS.plpos.delete(cmd.p); return; }
+  if (c === 'ovl') { ENGS.ovl[cmd.layer | 0] = Object.assign({}, cmd, { sec: 0 }); return; }
+  if (c === 'ain' && 'dev' in cmd) { const k = cmd.k | 0; if (cmd.dev) ATON.ain = Object.assign(ATON.ain || {}, { [k]: { dev: cmd.dev, name: cmd.name || '' } }); else if (ATON.ain) delete ATON.ain[k]; atonSave(); }
+  if (c === 'ain' && cmd.k != null) { const x = (ATON.ain || {})[cmd.k | 0]; if (x) { for (const q of ['gain', 'mute', 'delay', 'follow']) if (q in cmd) x[q] = cmd[q]; atonSave(); } return; }
+  if (c === 'amon') { if (cmd.off) ATON.amon = null; else ATON.amon = Object.assign(ATON.amon || {}, ...['dev', 'name', 'gain'].filter(q => q in cmd).map(q => ({ [q]: cmd[q] }))); atonSave(); return; }
   if (c === 'open') setTimeout(() => atonApply(cmd.i), 50);
   if (c === 'format') setTimeout(() => notPush().catch(() => {}), 80);
   if (c === 'format' && Object.keys(ATON.g).length) setTimeout(() => engRaw(Object.assign({ c: 'audio' }, ATON.g)).catch(() => {}), 50);
+  if (c === 'format' && !ENGS._devs) { ENGS._devs = true; setTimeout(() => atonDevs().catch(() => {}), 120); }
   if (c === 'format') { ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter }; if (GFX.cfg && (GFX.w !== cmd.w || GFX.h !== cmd.h)) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 300); }
   else if (c === 'dlout') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.dls.set(res.win, { dev: cmd.dev, master: !!cmd.master, src: cmd.src | 0 }); ENGS.map.set(res.win, res.win); }
   else if (c === 'dlclose') ENGS.dls.delete(cmd._orig || cmd.id);
@@ -206,12 +218,23 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
   else if (c === 'winclose') ENGS.wins.delete(cmd._orig || cmd.id);
   else if (c === 'state') { ENGS.pgm = res.program; ENGS.pvw = res.preview; }
   else if (c === 'cut') ENGS.pgm = cmd.src; else if (c === 'pvw') ENGS.pvw = cmd.src; }
+/* Player nach einem Maschinen-Absturz: gleiche Datei, gleicher Platz, an der letzten Stelle weiter (wie vMix nach einem Neustart) */
+async function plRestore() {
+  for (const [k, o] of ENGS.pl) { const r = await engRaw(Object.assign({}, o, { c: 'plload', p: k }), 20000); const P = ENGS.plpos.get(k);
+    if (r && r.ok && P) { const lost = P.state === 'läuft' ? (Date.now() - P.t) / 1000 : 0; if (P.pos > 0.05 || lost > 0) await engRaw({ c: 'plseek', p: k, t: P.pos + lost }); if (P.state === 'läuft') await engRaw({ c: 'plplay', p: k }); } }
+  for (const o of Object.values(ENGS.ovl)) await engRaw(o);
+  await atonDevs(); }
+async function atonDevs() {   // Ton-Geräte (Mikrofone, Abhören) – auch nach App-Neustart
+  for (const [k, x] of Object.entries(ATON.ain || {})) if (x && x.dev) await engRaw(Object.assign({ c: 'ain', k: +k }, x));
+  if (ATON.amon) await engRaw(Object.assign({ c: 'amon' }, ATON.amon)); }
+setInterval(async () => { if (!ENG.sock || !ENGS.pl.size) return; const r = await engRaw({ c: 'pllist' }, 1500); if (!r || !r.ok) return; const now = Date.now(); for (const x of r.list || []) ENGS.plpos.set(x.p, { pos: x.pos, state: x.state, t: now }); }, 1000);
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
   await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }
   if (Object.keys(ATON.g).length) await engRaw(Object.assign({ c: 'audio' }, ATON.g)); await notPush().catch(() => {});
   for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); } }
   for (const [orig, d] of ENGS.dls) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0 }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); } }
   if (ENGS.pgm != null) await engRaw({ c: 'cut', src: ENGS.pgm }); for (const p of Object.values(ENGS.pip || {})) await engRaw(p); if (ENGS.pvw != null) await engRaw({ c: 'pvw', src: ENGS.pvw });
+  await plRestore();
   if (GFX.cfg) await gfxOpen(GFX.cfg).catch(() => {});
   for (const S of STR.values()) { S.encId = 0; try { S.proc && S.proc.kill(); } catch (e) {} if (!S.proc) strRun(S); } }
 function engRaw(cmd, tmo) { if (!ENG.sock) return Promise.resolve({ ok: false, error: 'Maschine läuft nicht' });
@@ -359,7 +382,16 @@ async function syncMeasure(sec, src) {
   } catch (x) { return { ok: false, error: String(x.message || x) } }
   finally { SYNC_BUSY = false; if (encId && ENG.sock) engRaw({ c: 'encclose', id: encId }).catch(() => {}); }
 }
+/* ===== Ablauf-Kern ===== Die Regie meldet alle 0,5 s ihren Puls und die anstehenden Uhrzeit-Auslöser, die die Maschine allein kann
+   (Player, SDI-Eingänge). Bleibt der Puls länger als 1,5 s aus, löst der Hauptprozess sie selbst aus – die Show läuft weiter. */
+const KERN = { hb: 0, sched: [], fired: new Set(), n: 0 };
+function kernDay(d) { return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
+setInterval(async () => { if (!KERN.sched.length || !ENG.sock) return; const now = new Date(), day = kernDay(now); if (Date.now() - KERN.hb < 1500) return;
+  for (const x of KERN.sched) { const m = String(x.at || '').match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/); if (!m) continue; const t = new Date(now); t.setHours(+m[1], +m[2], +(m[3] || 0), 0); const key = day + '|' + x.id + '|' + x.at;
+    if (now >= t && now - t < 5000 && !KERN.fired.has(key)) { KERN.fired.add(key); KERN.n++; log('Ablauf-Kern: Oberfläche hängt – löse „' + (x.name || x.id) + '“ (' + x.at + ') selbst aus');
+      await engRaw({ c: 'pvw', src: x.src }); await engRaw({ c: 'take', tr: x.tr | 0, sec: +x.sec || 0 }); } } }, 100);
 async function engCall(cmd) {
+  if (cmd.c === 'kern') { KERN.hb = Date.now(); if (Array.isArray(cmd.sched)) KERN.sched = cmd.sched.slice(0, 200).map(x => ({ id: String(x.id), at: String(x.at), src: x.src | 0, tr: x.tr | 0, sec: +x.sec || 0, name: String(x.name || '').slice(0, 60) })); return { ok: true, n: KERN.n }; }
   if (cmd.c === 'strstart') { if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; const C = cmd.cfg || {}; if (!['rtmp', 'srt', 'file'].includes(C.kind)) return { ok: false, error: 'Ziel fehlt' };
     if (C.kind !== 'file' && !/^(rtmps?|srt):\/\//i.test(String(C.url || ''))) return { ok: false, error: 'Adresse muss mit rtmp://, rtmps:// oder srt:// beginnen' };
     const S = { id: 's' + (++strN), cfg: { kind: C.kind, url: String(C.url || ''), key: String(C.key || ''), vb: +C.vb || 0, ab: +C.ab || 0, src: C.src | 0, name: String(C.name || '').slice(0, 40), audio: String(C.audio || '').replace(/["\r\n]/g, '').slice(0, 200), adelay: +C.adelay || 0, regie: C.regie !== false }, enc: C.enc === 'mf' ? 'mf' : 'nvenc', state: 'load' };
@@ -404,6 +436,11 @@ async function engCall(cmd) {
 }
 ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; GFX.cfg = null; gfxClose(); for (const S of [...STR.values()]) strStop(S); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
 ipcMain.handle('fz-eng-has', () => !!engExe());
+/* Medien für die Maschine: liegt eine Datei nur in der Regie-Datenbank, schreiben wir sie einmal nach %APPDATA%/Flitzi Local/medien */
+ipcMain.handle('fz-media-save', async (e, a) => { try { const crypto = require('crypto'); const buf = Buffer.from(a.data); const h = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
+  const ext = (String(a.name || '').match(/\.[a-z0-9]{1,5}$/i) || [''])[0].toLowerCase() || '.bin'; const dir = path.join(app.getPath('userData'), 'medien'); fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, h + ext); if (!fs.existsSync(f) || fs.statSync(f).size !== buf.length) fs.writeFileSync(f, buf); return { ok: true, path: f }; } catch (err) { return { ok: false, error: err.message }; } });
+ipcMain.handle('fz-media-exists', (e, f) => { try { return fs.existsSync(String(f)); } catch (x) { return false; } });
 ipcMain.handle('fz-eng-up', () => !!ENG.sock);
 app.on('before-quit', () => { ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });
 /* Ausgabe-Fenster umsetzen: die Regie ruft moveTo/resizeTo/focus auf dem Fenster auf (über preload weitergereicht).

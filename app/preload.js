@@ -1,5 +1,5 @@
 /* Brücke zwischen App und Flitzi-Seite: DeckLink-Eingänge erscheinen als ganz normale Kameras. */
-const { contextBridge, webFrame, ipcRenderer } = require('electron');
+const { contextBridge, webFrame, ipcRenderer, webUtils } = require('electron');
 const DL = require('./decklink');
 const PTZ = require('./ptz');
 const OSC = require('./osc');
@@ -42,6 +42,8 @@ contextBridge.exposeInMainWorld('fzApp', {
   } : null,
   /* Videomaschine als eigener Prozess (Direct3D 12): call({c:'…', …}) → Antwort; on(cb) für 'restart' */
   eng: { pcm: f32 => { if (f32 && f32.length && f32.length <= 48000) ipcRenderer.send('fz-pcm', f32); }, call: cmd => ipcRenderer.invoke('fz-eng', cmd), has: () => ipcRenderer.invoke('fz-eng-has'), up: () => ipcRenderer.invoke('fz-eng-up'), on: cb => { const f = (e, ev) => cb(ev); ipcRenderer.on('fz-eng-event', f); return () => ipcRenderer.removeListener('fz-eng-event', f); } },
+  /* Medien-Dateien für die Maschine: echter Pfad einer gewählten Datei, sonst einmal speichern */
+  file: { path: f => { try { return webUtils.getPathForFile(f) || ''; } catch (e) { return ''; } }, save: (name, data) => ipcRenderer.invoke('fz-media-save', { name: String(name || ''), data }), exists: f => ipcRenderer.invoke('fz-media-exists', String(f || '')) },
   info: () => ipcRenderer.invoke('fz-info'),
   placeOut: (name, pos) => ipcRenderer.send('fz-place', { name: String(name), pos: Object.assign({}, pos) })
 });

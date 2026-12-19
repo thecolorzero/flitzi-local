@@ -50,7 +50,7 @@ static ID3D12PipelineState *psoGfx = nullptr, *psoGfxFill = nullptr, *psoGfxKey 
 static ID3D12RootSignature* rootSig = nullptr; static ID3D12PipelineState *psoTex = nullptr, *psoYuv = nullptr, *psoBars = nullptr, *psoTexNoBlend = nullptr, *psoToUyvy = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr; static UINT srvInc = 0, rtvInc = 0;
 static ID3D12QueryHeap* tsHeap = nullptr; static ID3D12Resource* tsBuf = nullptr; static UINT64 tsFreq = 1;
-static std::string gGpuName; static bool gWarp = false; static IDXGIAdapter3* gAd3 = nullptr;
+static std::string gGpuName; static bool gWarp = false; static IDXGIAdapter3* gAd3 = nullptr; static UINT gGpuVen = 0, gGpuDev = 0; static LUID gLuid = {}; static double gVramTotalMB = 0;
 static int gW = 1920, gH = 1080, gFpsN = 50, gFpsD = 1;
 
 enum { SRV_NULL = 0, SRV_PGM = 1, SRV_PVW = 2, SRV_IN0 = 8 };       // Eingang i: SRV_IN0+2i = UYVY, +1 = RGB
@@ -119,13 +119,19 @@ static ID3D12PipelineState* mkPso(ID3DBlob* vs, ID3DBlob* ps, bool blend, bool p
   d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; d.NumRenderTargets = 1; d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1;
   ID3D12PipelineState* p = nullptr; dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&p); return p;
 }
+static bool gAdWant = false; static LUID gAdLuid = {};   // fest gewählte Grafikkarte (--adapter hoch,tief) – dann kein Ausweichen auf eine andere
 static bool initGpu(std::string& err, bool forceWarp) {
   if (FAILED(CreateDXGIFactory2(0, __uuidof(IDXGIFactory6), (void**)&fac))) { err = "DXGI fehlt"; return false; }
   IDXGIAdapter1* ad = nullptr;
-  if (!forceWarp) { fac->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter1), (void**)&ad);
+  if (gAdWant && !forceWarp) {
+    for (UINT i = 0;; i++) { IDXGIAdapter1* a = nullptr; if (fac->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND || !a) break; DXGI_ADAPTER_DESC1 d; a->GetDesc1(&d);
+      if (d.AdapterLuid.HighPart == gAdLuid.HighPart && d.AdapterLuid.LowPart == gAdLuid.LowPart) { ad = a; break; } a->Release(); }
+    if (!ad) { err = "Die gewählte Grafikkarte ist nicht da (Einstellungen → Grafikkarte)"; return false; }
+    if (FAILED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev))) { err = "Die gewählte Grafikkarte startet Direct3D 12 nicht"; rel(ad); return false; } }
+  else if (!forceWarp) { fac->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter1), (void**)&ad);
     if (ad && FAILED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev))) rel(ad); }
   if (!dev) { rel(ad); fac->EnumWarpAdapter(__uuidof(IDXGIAdapter1), (void**)&ad); if (!ad || FAILED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev))) { err = "Direct3D 12 startet nicht"; rel(ad); return false; } gWarp = true; }
-  DXGI_ADAPTER_DESC1 ad1; ad->GetDesc1(&ad1); gGpuName = narrow(ad1.Description); ad->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&gAd3); rel(ad);
+  DXGI_ADAPTER_DESC1 ad1; ad->GetDesc1(&ad1); gGpuName = narrow(ad1.Description); gLuid = ad1.AdapterLuid; gVramTotalMB = (double)(ad1.DedicatedVideoMemory >> 20); gGpuVen = ad1.VendorId; gGpuDev = ad1.DeviceId; ad->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&gAd3); rel(ad);
   D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT; qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
   if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&queue))) { qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL; dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&queue); }
   queue->GetTimestampFrequency(&tsFreq);
@@ -649,6 +655,7 @@ static void pipDraw(Tex& dst) {
     double ra = (double)P.w * dst.w / (P.h * dst.h), sa = (double)T->w / T->h;   // Quelle füllt das Fenster (Ränder werden abgeschnitten)
     if (sa > ra) { float u = (float)(ra / sa); gUvr[0] = (1 - u) / 2; gUvr[1] = 0; gUvr[2] = u; gUvr[3] = 1; } else { float v = (float)(sa / ra); gUvr[0] = 0; gUvr[1] = (1 - v) / 2; gUvr[2] = 1; gUvr[3] = v; }
     draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, P.x, P.y, P.w, P.h, P.a, -1, 0); } }
+#include "sysmon.h"
 #include "player.h"
 #include "audio_dev.h"
 #define ENGS_W() (pgm.w)
@@ -768,7 +775,8 @@ static void b64(const uint8_t* p, size_t n, std::string& o) { static const char*
   for (size_t i = 0; i < n; i += 3) { uint32_t v = p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0); o += T[v >> 18 & 63]; o += T[v >> 12 & 63]; o += i + 1 < n ? T[v >> 6 & 63] : '='; o += i + 2 < n ? T[v & 63] : '='; } }
 static std::string handle(const JObj& o, std::function<void(std::string)> reply) {
   std::string c = jstr(o, "c"); JW r; r.b("ok", true);
-  if (c == "hello") { r.t("version", FZ_VERSION).b("player", ffAvailable()).t("gpu", gGpuName).b("warp", gWarp).n("inputs", (double)gIn.size()); return r.done(); }
+  if (c == "hello") { r.t("version", FZ_VERSION).b("player", ffAvailable()).t("gpu", gGpuName).b("warp", gWarp).n("inputs", (double)gIn.size()).t("luid", std::to_string((long)gLuid.HighPart) + "," + std::to_string((unsigned long)gLuid.LowPart)).n("vendor", gGpuVen).n("device", gGpuDev).n("vramMB", gVramTotalMB); return r.done(); }
+  if (c == "adapters") return r.k("list").raw(adapterList()).done();
   if (c == "inputs") { std::string a = "["; for (size_t i = 0; i < gIn.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", gIn[i]->name).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "open") { int i = (int)jnum(o, "i", -1); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
     post([&] { e = openInput(i); std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); }); std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; });
@@ -873,8 +881,8 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     post([=] { flushGpu(); bool ch = (w != gW || h != gH || f != gFpsN || dd != gFpsD || in != gInter); gW = w; gH = h; gFpsN = f; gFpsD = dd; gInter = in;
       if (ch) for (auto& kv : gEnc) { encFreeGpu(kv.second); encOpen(kv.second); }
       if (ch) for (auto& kv : gDl) { DlOut* O = kv.second; bool ms = O->master; int dv = O->dev; dlClose(O); O->master = ms; O->dev = dv; O->next = 0; std::string e = dlOpen(O); if (!e.empty()) { logf("SDI-Ausgang %d: %s", O->id, e.c_str()); O->dead = true; } } mkTex(pgm, w, h, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); mkTex(pvw, w, h, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }); return r.done(); }
-  if (c == "stats") { std::lock_guard<std::mutex> l(gSM); return r.n("fps", gS.fps).n("target", (double)gFpsN / gFpsD).n("cpuMs", gS.cpuMs).n("cpuMsMax", gS.cpuMsMax).n("gpuMs", gS.gpuMs).n("gpuMsMax", gS.gpuMsMax)
-      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gWins.size()).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).done(); }
+  if (c == "stats") { std::lock_guard<std::mutex> l(gSM); r.n("fps", gS.fps).n("target", (double)gFpsN / gFpsD).n("cpuMs", gS.cpuMs).n("cpuMsMax", gS.cpuMsMax).n("gpuMs", gS.gpuMs).n("gpuMsMax", gS.gpuMsMax)
+      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gWins.size()).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter); sysJson(r); return r.done(); }
   if (c == "thumb" || c == "probe") { int which = (int)jnum(o, "which", -1), w = (int)jnum(o, "w", 320), h = (int)jnum(o, "h", 180); auto it = o.find("pts"); std::vector<double> pts = it != o.end() ? it->second.a : std::vector<double>();
     w = std::max(16, std::min(1920, w)); h = std::max(9, std::min(1080, h)); bool probe = c == "probe";
     post([=] { if (gRb.pending) { reply(JW().b("ok", false).t("error", "beschäftigt").done()); return; } gRb.pending = true; gRb.fv = 0; gRb.which = which; gRb.w = w; gRb.h = h;
@@ -956,13 +964,15 @@ static int selfTest() {
 int wmain(int argc, wchar_t** argv) {
   std::wstring pipe = L"\\\\.\\pipe\\flitzi-engine"; DWORD parent = 0; bool test = false, warp = false; std::wstring logPath;
   for (int i = 1; i < argc; i++) { std::wstring a = argv[i]; if (a == L"--pipe" && i + 1 < argc) pipe = L"\\\\.\\pipe\\" + std::wstring(argv[++i]); else if (a == L"--parent" && i + 1 < argc) { parent = _wtoi(argv[++i]); gParentPid = parent; }
+    else if (a == L"--adapter" && i + 1 < argc) { long hi = 0; unsigned long lo = 0; if (swscanf(argv[++i], L"%ld,%lu", &hi, &lo) == 2) { gAdWant = true; gAdLuid.HighPart = hi; gAdLuid.LowPart = lo; } }
     else if (a == L"--test") test = true; else if (a == L"--warp") warp = true; else if (a == L"--log" && i + 1 < argc) logPath = argv[++i]; }
   if (!logPath.empty()) gLog = _wfopen(logPath.c_str(), L"a"); logf("Flitzi Videomaschine %s startet", FZ_VERSION);
   SetConsoleOutputCP(CP_UTF8); CoInitializeEx(nullptr, COINIT_MULTITHREADED); timeBeginPeriod(1);
   SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
   SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);   // kein Standby, kein Bildschirm-Aus, solange die Maschine läuft
   { PROCESS_POWER_THROTTLING_STATE pt = {}; pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION; pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED; pt.StateMask = 0; SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt); }
-  std::string err; if (!initGpu(err, warp)) { printf("Fehler: %s\n", err.c_str()); logf("Fehler: %s", err.c_str()); return 2; }
+  std::string err; if (!initGpu(err, warp)) { printf("Fehler: %s\n", err.c_str()); logf("Fehler: %s", err.c_str()); return gAdWant ? 3 : 2; }   // 3 = gewählte Karte fehlt: App startet nicht endlos neu
+  std::thread(sysmonThread).detach();
   logf("Grafikkarte: %s", gGpuName.c_str()); printf("Grafikkarte: %s\n", gGpuName.c_str());
   if (test) { gW = 640; gH = 360; gFpsN = 25; } mkTex(pgm, gW, gH, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); mkTex(pvw, gW, gH, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   if (test) { int r = selfTest(); printf(r == 0 ? "Selbsttest OK\n" : "Selbsttest FEHLER\n"); return r; }

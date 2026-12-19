@@ -18,6 +18,11 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 /* Immer die starke Grafikkarte (RTX statt Onboard): Chromium-Schalter + Windows-Grafikeinstellung nur für diese App */
 app.commandLine.appendSwitch('force_high_performance_gpu');
+/* Feste Hardware-Wahl (Einstellungen → Grafikkarte): Maschine und Chromium laufen auf derselben Karte, nichts springt live um */
+const HWS = { adapter: '', adapterName: '', gfxPath: 'gpu' };
+try { Object.assign(HWS, JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'hardware.json'), 'utf8'))); } catch (e) {}
+if (/^-?\d+,\d+$/.test(HWS.adapter || '')) app.commandLine.appendSwitch('use-adapter-luid', HWS.adapter);   // Chromium-Format: hoch,tief
+function hwsSave() { try { fs.writeFileSync(path.join(app.getPath('userData'), 'hardware.json'), JSON.stringify(HWS, null, 1)); } catch (e) {} }
 app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 function gpuPref() {
@@ -27,16 +32,16 @@ function gpuPref() {
     require('child_process').execFile('reg', ['add', 'HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences', '/v', exe, '/t', 'REG_SZ', '/d', 'GpuPreference=2;', '/f'], { windowsHide: true }, err => log(err ? 'Grafik-Vorgabe nicht gesetzt: ' + err.message : 'Grafik-Vorgabe: Hohe Leistung für ' + exe));
   } catch (e) { log('Grafik-Vorgabe Fehler', e.message); }
 }
-let GPU = { name: '', vendor: '', integrated: false, all: [] };
+let GPU = { name: '', vendor: '', integrated: false, all: [], ven: 0, dev: 0 };
 async function gpuCheck() {
   try {
     let I = await app.getGPUInfo('basic'); try { const C = await app.getGPUInfo('complete'); if (C && C.gpuDevice && C.gpuDevice.some(d => d.deviceString)) I = C; } catch (e) {} const D = (I && I.gpuDevice) || [];
     const ven = v => ({ 0x10de: 'NVIDIA', 0x1002: 'AMD', 0x8086: 'Intel', 0x1414: 'Microsoft' }[v] || ('0x' + (v || 0).toString(16)));
     const act = D.find(d => d.active) || D[0] || {};
-    GPU = { name: act.deviceString || ven(act.vendorId), vendor: ven(act.vendorId), integrated: act.vendorId === 0x8086, all: D.map(d => (d.deviceString || ven(d.vendorId)) + (d.active ? ' (aktiv)' : '')) };
+    GPU = { ven: act.vendorId || 0, dev: act.deviceId || 0, name: act.deviceString || ven(act.vendorId), vendor: ven(act.vendorId), integrated: act.vendorId === 0x8086, all: D.map(d => (d.deviceString || ven(d.vendorId)) + (d.active ? ' (aktiv)' : '')) };
     log('Grafikkarte:', GPU.name, '| alle:', GPU.all.join(', '));
     const strong = D.find(d => d.vendorId === 0x10de || d.vendorId === 0x1002);
-    if (GPU.integrated && strong && mainWin) dialog.showMessageBox(mainWin, { type: 'warning', title: 'Falsche Grafikkarte', message: 'Flitzi läuft gerade auf der Onboard-Grafik.', detail: 'Die starke Karte (' + (strong.deviceString || ven(strong.vendorId)) + ') ist jetzt eingestellt und wird nach einem Neustart von Flitzi Local benutzt. Wichtig: alle Monitore an die Grafikkarte anschließen, nicht ans Mainboard.', buttons: ['OK'] });
+    if (GPU.integrated && strong && mainWin && !HWS.adapter) dialog.showMessageBox(mainWin, { type: 'warning', title: 'Falsche Grafikkarte', message: 'Flitzi läuft gerade auf der Onboard-Grafik.', detail: 'Die starke Karte (' + (strong.deviceString || ven(strong.vendorId)) + ') ist jetzt eingestellt und wird nach einem Neustart von Flitzi Local benutzt. Wichtig: alle Monitore an die Grafikkarte anschließen, nicht ans Mainboard.', buttons: ['OK'] });
   } catch (e) { log('Grafik-Info Fehler', e.message); }
 }
 
@@ -178,9 +183,10 @@ function engConnect(tries) { return new Promise((ok, no) => { const net = requir
 function engStart() {
   if (ENG.starting) return ENG.starting; const exe = engExe(); if (!exe) return Promise.reject(new Error('Videomaschine fehlt in dieser App-Version'));
   ENG.want = true; ENG.starting = new Promise((ok, no) => {
-    const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')], { windowsHide: true, stdio: 'ignore' });
+    const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : []), { windowsHide: true, stdio: 'ignore' }); ENG.fatal = '';
     ENG.proc = p; log('Videomaschine gestartet (pid ' + p.pid + ')');
     p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
+      if (code === 3) { ENG.fatal = 'Die eingestellte Grafikkarte (' + (HWS.adapterName || HWS.adapter) + ') ist nicht da. Einstellungen → Grafikkarte.'; log(ENG.fatal); engEvent({ t: 'fatal', error: ENG.fatal }); return; }   // kein stilles Ausweichen
       if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } });
     engConnect(60).then(ok, e => { ENG.starting = null; no(e); });
   }); return ENG.starting;
@@ -284,7 +290,7 @@ async function gfxOpen(cfg) {
   if (!GFX.sock) return { ok: false, error: 'Grafik-Pipe nicht erreichbar' };
   /* GPU-Weg (wie CasparCG/Aximmetry): Chromium rendert in eine geteilte D3D11-Textur, die Maschine kopiert sie auf der Grafikkarte.
      Klappt das auf diesem Rechner nicht (andere Grafikkarte, alter Treiber), geht es automatisch über den CPU-Weg (Pipe) weiter. */
-  const useGpu = GFX.gpu && process.platform === 'win32' && !process.env.FLITZI_GFX_CPU; GFX.mode = useGpu ? 'gpu' : 'cpu';
+  const useGpu = HWS.gfxPath !== 'cpu' && process.platform === 'win32' && !process.env.FLITZI_GFX_CPU; GFX.err = ''; GFX.mode = useGpu ? 'gpu' : 'cpu';
   const w = new BrowserWindow({ show: false, width: GFX.w, height: GFX.h, useContentSize: true, frame: false, transparent: true, backgroundColor: '#00000000', webPreferences: { offscreen: useGpu ? { useSharedTexture: true } : true, backgroundThrottling: false, contextIsolation: true, sandbox: true } });
   GFX.win = w; w.webContents.setFrameRate(Math.max(10, Math.min(60, Math.round((f.fps || 50) * (f.inter ? 2 : 1)))));
   w.webContents.on('paint', (e, dirty, image) => { try {
@@ -296,7 +302,8 @@ async function gfxOpen(cfg) {
       GFX.busyTex = true;
       engRaw({ c: 'gfxtex', hd, x: vr.x | 0, y: vr.y | 0, cw: vr.width | 0, ch: vr.height | 0 }, 400).then(r => { try { tex.release(); } catch (x) {} GFX.busyTex = false;
         if (r && r.ok) { GFX.gpuOk++; return; } GFX.gpuFail++;
-        if (r && r.fallback && GFX.gpu) { GFX.gpu = false; log('Grafik-Ebene: GPU-Weg geht hier nicht (' + (r.error || '?') + ') – weiter über CPU-Weg'); if (GFX.cfg) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 100); } });
+        if (r && r.fallback && !GFX.err) { GFX.err = 'Grafik über die Grafikkarte klappt hier nicht (' + (r.error || '?') + '). Die Maschine hält das letzte Grafikbild. Einstellungen → Grafikkarte: gleiche Karte für alles wählen oder „Kompatibel (über Prozessor)“.';
+          log('Grafik-Ebene:', GFX.err); engEvent({ t: 'gfx-error', error: GFX.err }); } });   // kein automatischer Wechsel des Weges – Entscheidung liegt beim Bediener
       return; }
     let img = image; const sz = img.getSize(); if (sz.width !== GFX.w || sz.height !== GFX.h) { img = img.resize({ width: GFX.w, height: GFX.h, quality: 'good' }); GFX.full = true; }
     let d = GFX.full ? { x: 0, y: 0, width: GFX.w, height: GFX.h } : { x: dirty.x, y: dirty.y, width: dirty.width, height: dirty.height };
@@ -455,7 +462,12 @@ async function engCall(cmd) {
     if (!cmd.on) { GFX.cfg = null; gfxClose(); if (ENG.sock) await engRaw({ c: 'gfx', on: false, clear: 1 }); return { ok: true, on: false }; }
     if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; if (!isLocal(String(cmd.url || '').replace(/#.*$/, ''))) return { ok: false, error: 'Nur der lokale Flitzi-Server ist erlaubt' };
     return gfxOpen({ url: String(cmd.url) }); }
-  if (cmd.c === 'gfxstat') return { ok: true, on: !!GFX.win, sent: GFX.sent, skipped: GFX.skipped, w: GFX.w, h: GFX.h, pipe: !!GFX.sock, mode: GFX.mode, gpuOk: GFX.gpuOk, gpuFail: GFX.gpuFail, gpuDrop: GFX.gpuDrop };
+  if (cmd.c === 'hw') { const A = ENG.sock ? await engRaw({ c: 'adapters' }, 3000) : null, H = ENG.sock ? await engRaw({ c: 'hello' }, 2000) : null;
+    const same = H && H.ok && GPU.ven ? (GPU.ven === H.vendor && GPU.dev === H.device) : null;
+    return { ok: true, cfg: HWS, adapters: (A && A.list) || [], engine: H && H.ok ? { name: H.gpu, luid: H.luid, vramMB: H.vramMB, warp: H.warp } : null, chrome: { name: GPU.name, ven: GPU.ven, dev: GPU.dev }, same, fatal: ENG.fatal || '', gfx: { mode: GFX.mode, err: GFX.err || '' } }; }
+  if (cmd.c === 'hwset') { if (cmd.adapter != null) { HWS.adapter = String(cmd.adapter || ''); HWS.adapterName = String(cmd.name || ''); } if (cmd.gfxPath === 'gpu' || cmd.gfxPath === 'cpu') HWS.gfxPath = cmd.gfxPath; hwsSave(); log('Hardware-Einstellung:', JSON.stringify(HWS)); return { ok: true, cfg: HWS, restart: true }; }
+  if (cmd.c === 'relaunch') { if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, error: 'Im Live- oder Show-Modus wird nicht neu gestartet – erst auf „Vorbereiten“ stellen.' }; log('Neustart auf Wunsch (Hardware-Einstellung)'); quitting = true; ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} setTimeout(() => { app.relaunch(); app.exit(0); }, 700); return { ok: true }; }
+  if (cmd.c === 'gfxstat') return { ok: true, err: GFX.err || '', on: !!GFX.win, sent: GFX.sent, skipped: GFX.skipped, w: GFX.w, h: GFX.h, pipe: !!GFX.sock, mode: GFX.mode, gpuOk: GFX.gpuOk, gpuFail: GFX.gpuFail, gpuDrop: GFX.gpuDrop };
 
   /* nur „Starten“ (format/start) startet die Maschine – alle anderen Abfragen wecken eine gestoppte Maschine nicht auf */
   if (!ENG.sock) { if (cmd.c !== 'format' && cmd.c !== 'start') return { ok: false, error: 'Maschine läuft nicht', off: true }; await engStart(); }

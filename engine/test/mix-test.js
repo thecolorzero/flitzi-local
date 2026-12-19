@@ -51,6 +51,31 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   ok(S.groups[1].duck <= -11, 'Ducking: Gruppe 2 wird leiser gepegelt, solange der Kanal aktiv ist (' + S.groups[1].duck + ' dB)');
   await call({ c: 'audio', tone: false }); await sleep(1500); S = await st(); ok(S.groups[1].duck > -2, 'Ducking: kommt wieder hoch, wenn der Kanal still ist (' + S.groups[1].duck + ' dB)');
 
+  // Mischpult 2: Eingangsstufe, 6-Band-EQ, Pan, Spektrum, Solo/Abhören, N-1 eigene Mischung, Talkback
+  await call({ c: 'audio', tone: true }); await call({ c: 'strip', src: 1000, duck: 0, trim: -6 }); await sleep(1000); S = await st();
+  ok(ch(S, 1000).lvl < -24 && ch(S, 1000).lvl > -28 && ch(S, 1000).trim === -6, 'Trim −6 dB (' + ch(S, 1000).lvl + ' dBFS)');
+  await call({ c: 'strip', src: 1000, trim: 0, pan: -1 }); await sleep(1000); S = await st();
+  ok(ch(S, 1000).lvlR < -80 && ch(S, 1000).lvlL > -22, 'Pan ganz links (L ' + ch(S, 1000).lvlL + ', R ' + ch(S, 1000).lvlR + ')');
+  await call({ c: 'strip', src: 1000, pan: 0, mode: 1, phase: 1 }); await sleep(800); S = await st(); ok(ch(S, 1000).mode === 1 && ch(S, 1000).phase === true && ch(S, 1000).lvl > -22, 'Mono und Phase gesetzt, Pegel bleibt (' + ch(S, 1000).lvl + ')');
+  await call({ c: 'strip', src: 1000, mode: 0, phase: 0, fxOn: 1, peqOn: 1, peq: [0, 0, 80, 0, 0.7, 1, 2, 1000, 6, 1, 0, 2, 3000, 0, 1, 0, 2, 5000, 0, 1, 0, 3, 9000, 0, 0.7, 0, 4, 18000, 0, 0.7] }); await sleep(1000); S = await st();
+  ok(ch(S, 1000).lvl > -16 && ch(S, 1000).lvl < -12, '6-Band-EQ: Glocke +6 dB bei 1 kHz (' + ch(S, 1000).lvl + ' dBFS, erwartet ≈ −14)');
+  ok(ch(S, 1000).fx && ch(S, 1000).fx.peqOn === true && ch(S, 1000).fx.peq.length === 30, 'EQ-Bänder kommen im Zustand zurück');
+  await call({ c: 'strip', src: 1000, peqOn: 0 });
+  await call({ c: 'spec', src: 1000 }); await sleep(1200); let sp = (await call({ c: 'spec', src: 1000 })).spec || []; const pk = sp.indexOf(Math.max(...sp)); const fpk = 20 * Math.pow(1000, (pk + 0.5) / 48);
+  ok(sp.length === 48 && fpk > 700 && fpk < 1400, 'Spektrum: Spitze bei ' + Math.round(fpk) + ' Hz (Testton 1 kHz)'); await call({ c: 'spec', src: -999 });
+  await call({ c: 'solo', ids: [1000], mode: 0, monDb: 0 }); await call({ c: 'audio', master: -20 }); await sleep(1000); S = await st();
+  ok(S.mon && S.mon.solo[0] === 1000 && S.mon.L > -23 && S.mon.L < -17, 'Solo PFL: Abhören hört den Kanal vor dem Fader (' + S.mon.L + ' dBFS, Summe ist um 20 dB leiser)');
+  await call({ c: 'solo', ids: [] }); await sleep(800); S = await st(); ok(S.mon.solo.length === 0 && S.mon.L < -35, 'Ohne Solo hört das Abhören die Summe (' + S.mon.L + ' dBFS)'); await call({ c: 'audio', master: 0 });
+  await call({ c: 'strip', src: 1000, send: [-90, 0, -90, -90] }); await call({ c: 'bus', bus: 9102, n1: 1000, n1mode: 1 }); await sleep(800); S = await st();
+  ok(S.aux[1].lvl < -80 && S.aux[1].n1mode === 1, 'N-1 eigene Mischung: Gegenstelle bleibt draußen, auch mit Send (' + S.aux[1].lvl + ')');
+  await call({ c: 'talk', src: 1000, dimDb: -20 }); await call({ c: 'bus', bus: 9103, talk: 1, on: 1, gain: 0 }); await sleep(800); S = await st();
+  ok(S.aux[2].lvl > -23 && S.aux[2].lvl < -17 && S.aux[2].talk === true, 'Talkback auf Aux 3 (' + S.aux[2].lvl + ' dBFS)');
+  ok(S.aux[1].lvl < -80, 'Talkback-Mikro geht nie in N-1-Rückwege ohne Talkback (' + S.aux[1].lvl + ')');
+  await call({ c: 'bus', bus: 9103, talk: 0 }); await call({ c: 'talk', src: -999 }); await call({ c: 'strip', src: 1000, send: [-90, -90, -90, -90], vca: -10 }); await sleep(800); S = await st();
+  ok(ch(S, 1000).lvl < -27 && ch(S, 1000).lvl > -33, 'VCA −10 dB (' + ch(S, 1000).lvl + ')');
+  await call({ c: 'strip', src: 1000, vca: 0, mgMute: 1 }); await sleep(800); S = await st(); ok(ch(S, 1000).lvl < -80, 'Mute-Gruppe schaltet stumm');
+  await call({ c: 'strip', src: 1000, mgMute: 0 });
+
   // Effekte laufen ohne Absturz
   await call({ c: 'audio', tone: true }); for (const fx of [1, 2, 3, 4, 5, 6, 7]) { await call({ c: 'strip', src: 1000, fx, pitchSemi: 5, fxAmt: 0.6 }); await sleep(300); } S = await st(); ok(ch(S, 1000).lvl > -60, 'Stimmeffekte (Tonhöhe, Comic, Riese, Roboter, Telefon, Halle, Megafon) laufen');
   await call({ c: 'strip', src: 1000, fx: 0, duck: 0 });

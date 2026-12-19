@@ -157,13 +157,17 @@ struct StripCfg {
   double pitchSemi = 0;
   bool lim = false; double limCeil = -1;
   bool duck = false; std::vector<int> duckTargets; double duckDb = -12, duckAtk = 150, duckRel = 600, duckThr = -40;
+  /* 6-Band-EQ (frei wählbar, wie Pro-Q): ersetzt die vier festen Bänder, wenn peq an ist.
+     Typ: 0 Low-Cut, 1 Kuhschwanz tief, 2 Glocke, 3 Kuhschwanz hoch, 4 High-Cut */
+  bool peq = false; struct Band { bool on = false; int type = 2; double f = 1000, g = 0, q = 1; } pb[6];
 };
 static int stripLatency(const StripCfg& c, bool rnnAvail) { if (!c.on) return 0; int L = 0; if (c.nr == 1) L += SpecNR::F; if (c.nr == 2 && rnnAvail) L += 480; if (c.fx >= 1 && c.fx <= 3) L += Pitch::WIN / 2; if (c.lim) L += 72; return L; }
 
 /* ---------- Kanalzug ---------- */
-struct Strip { StripCfg cfg; Biquad hpf, eqL, eqM, eqP, eqH, telLo, telHi; Gate gate; SpecNR spec; RNN rnn; DeEss de; Comp comp; Pitch pitch; Reverb rev; Limiter lim; Delay comp_dl; double ringPh = 0;
+struct Strip { StripCfg cfg; Biquad hpf, eqL, eqM, eqP, eqH, telLo, telHi, peqB[6]; Gate gate; SpecNR spec; RNN rnn; DeEss de; Comp comp; Pitch pitch; Reverb rev; Limiter lim; Delay comp_dl; double ringPh = 0;
   float grGate = 0, grDe = 0, grComp = 0, grLim = 0; double activity = 0; float duckGain = 1, duckCur = 1; int lat = 0; double lvlIn = 0, lvlOut = 0; std::string cfgKey;
-  void prep() { const StripCfg& c = cfg; hpf.set(0, c.hpfHz, 0.707, 0); eqL.set(3, c.eqLowHz, 0.707, c.eqLow); eqM.set(2, c.eqMidHz, c.eqMidQ, c.eqMid); eqP.set(2, c.eqPresHz, 0.9, c.eqPres); eqH.set(4, c.eqHighHz, 0.707, c.eqHigh); de.prep(c.deessHz); telLo.set(0, 320, 0.8, 0); telHi.set(1, 3300, 0.8, 0); }
+  void prep() { const StripCfg& c = cfg; hpf.set(0, c.hpfHz, 0.707, 0); eqL.set(3, c.eqLowHz, 0.707, c.eqLow); eqM.set(2, c.eqMidHz, c.eqMidQ, c.eqMid); eqP.set(2, c.eqPresHz, 0.9, c.eqPres); eqH.set(4, c.eqHighHz, 0.707, c.eqHigh); de.prep(c.deessHz); telLo.set(0, 320, 0.8, 0); telHi.set(1, 3300, 0.8, 0);
+    static const int T[5] = {0, 3, 2, 4, 1}; for (int k = 0; k < 6; k++) { const auto& B = c.pb[k]; int t = std::max(0, std::min(4, B.type)); double q = t == 0 || t == 4 ? std::max(0.3, std::min(2.0, B.q)) : std::max(0.1, std::min(18.0, B.q)); peqB[k].set(T[t], std::max(20.0, std::min(20000.0, B.f)), q, t == 0 || t == 4 ? 0 : std::max(-24.0, std::min(24.0, B.g))); } }
   void process(float* x, int N, int compTarget) { const StripCfg& c = cfg; double li = 0; for (int i = 0; i < N * 2; i++) li = std::max(li, (double)std::fabs(x[i])); lvlIn = li;
     grGate = grDe = grComp = grLim = 0;
     if (c.on) {
@@ -171,7 +175,8 @@ struct Strip { StripCfg cfg; Biquad hpf, eqL, eqM, eqP, eqH, telLo, telHi; Gate 
       if (c.gate) gate.run(x, N, c.gateThr, c.gateRange, grGate);
       if (c.nr == 1) spec.run(x, N, c.nrAmt); else if (c.nr == 2) rnn.run(x, N, std::min(1.0, c.nrAmt));
       if (c.deess) de.run(x, N, c.deessThr, c.deessMax, grDe);
-      if (c.eq) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) { float v = x[2 * i + ch]; v = eqL.run(ch, v); v = eqM.run(ch, v); v = eqP.run(ch, v); v = eqH.run(ch, v); x[2 * i + ch] = v; }
+      if (c.peq) { for (int k = 0; k < 6; k++) if (c.pb[k].on) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) x[2 * i + ch] = peqB[k].run(ch, x[2 * i + ch]); }
+      else if (c.eq) for (int i = 0; i < N; i++) for (int ch = 0; ch < 2; ch++) { float v = x[2 * i + ch]; v = eqL.run(ch, v); v = eqM.run(ch, v); v = eqP.run(ch, v); v = eqH.run(ch, v); x[2 * i + ch] = v; }
       if (c.comp) comp.run(x, N, c.cThr, c.cRatio, c.cAtk, c.cRel, c.cKnee, c.cMake, grComp);
       if (c.fx == 1) pitch.run(x, N, c.pitchSemi); else if (c.fx == 2) pitch.run(x, N, 6); else if (c.fx == 3) pitch.run(x, N, -6);
       else if (c.fx == 4) { for (int i = 0; i < N; i++) { double m = std::sin(ringPh); ringPh += 2 * PI * 55 / SR; for (int ch = 0; ch < 2; ch++) x[2 * i + ch] = (float)(x[2 * i + ch] * (1 - c.fxAmt) + x[2 * i + ch] * m * c.fxAmt * 1.6); } if (ringPh > 1e6) ringPh = std::fmod(ringPh, 2 * PI); }

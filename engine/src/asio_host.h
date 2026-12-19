@@ -135,7 +135,7 @@ static std::string asioInfo() { AsioDev& D = gAsio; JW r; r.b("ok", true).b("ava
   a = "["; for (int c = 0; c < D.biOut; c++) { if (c) a += ","; a += JW().n("i", c).t("name", D.outName[c]).done(); } r.k("outs").raw(a + "]"); return r.done(); }
 static bool asioRunning() { return gAsio.st == 1; }
 static void asioAux(int a, const float* X, int N) { if (gAsio.st != 1 || a < 0 || a > 3) return; if (gAsio.xL[a] >= 0 || gAsio.xR[a] >= 0) gAsio.aux[a].push(X, (size_t)N, 48000 / 2); }
-static void asioPush(const float* M, int N) { if (gAsio.st != 1) return; if (gAsio.mL >= 0 || gAsio.mR >= 0) gAsio.master.push(M, (size_t)N, 48000 / 2); if (gAsio.oL >= 0 || gAsio.oR >= 0) gAsio.mon.push(M, (size_t)N, 48000 / 2); }
+static void asioPush(const float* M, const float* Mon, int N) { if (gAsio.st != 1) return; if (gAsio.mL >= 0 || gAsio.mR >= 0) gAsio.master.push(M, (size_t)N, 48000 / 2); if (gAsio.oL >= 0 || gAsio.oR >= 0) gAsio.mon.push(Mon, (size_t)N, 48000 / 2); }
 static std::string asioHandle(const std::string& c, const JObj& o) {
   if (c == "asiolist") { std::string a = "["; asioRun([&] { if (!asioDrivers) asioDrivers = new AsioDrivers(); char* nm[32]; char buf[32][64]; for (int i = 0; i < 32; i++) nm[i] = buf[i]; long n = asioDrivers->getDriverNames(nm, 32);
       for (long i = 0; i < n; i++) { if (i) a += ","; a += jesc(nm[i]); } }); return JW().b("ok", true).b("avail", true).k("list").raw(a + "]").done(); }
@@ -148,7 +148,7 @@ static std::string asioHandle(const std::string& c, const JObj& o) {
   return JW().b("ok", false).t("error", "unbekannt").done(); }
 #else
 static bool asioRunning() { return false; }
-static void asioPush(const float*, int) {}
+static void asioPush(const float*, const float*, int) {}
 static void asioAux(int, const float*, int) {}
 static void asioWatch() {}
 static std::string asioHandle(const std::string& c, const JObj&) { return JW().b("ok", false).b("avail", false).t("error", "ASIO ist in diesem Build nicht enthalten").done(); }

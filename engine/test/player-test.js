@@ -95,6 +95,15 @@ const f = n => path.join(TMP, n);
     await call({ c: 'plclose', p: 5 }); await call({ c: 'format', w: 640, h: 360, fps: 25, den: 1, bits: 8 }); await sleep(400); ok((await call({ c: 'stats' })).bits === 8, 'zurück auf 8 Bit');
     try { const lg = fs.readFileSync(path.join(TMP, 'eng-pl.log'), 'utf8'); ok(/10 Bit RGB|16 Bit RGBA/.test(lg), 'Player hat den 10-Bit-Weg genommen'); } catch (e) {} }
 
+  // 8) Hardware-Codec (VP9, sonst H.264 über Media Foundation): auf echter Grafikkarte D3D12-Videodekoder ohne Kopie, sonst Rückfall – Farbe muss stimmen
+  { let made = ''; for (const [cv, ext] of [['libvpx-vp9', 'webm'], ['h264_mf', 'mp4']]) { try { ff(['-f', 'lavfi', '-i', 'color=c=0x3366CC:size=640x360:rate=25:duration=2', '-c:v', cv, '-pix_fmt', 'yuv420p', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', f('hw.' + ext)]); if (fs.existsSync(f('hw.' + ext)) && fs.statSync(f('hw.' + ext)).size > 0) { made = f('hw.' + ext); console.log('Hardware-Codec-Testclip:', cv); break; } } catch (e) {} }
+    if (made) { const L = await call({ c: 'plload', p: 6, file: made, end: 'loop' }); console.log('plload hw', JSON.stringify(L)); ok(L.ok, 'VP9/H.264-Clip geladen (' + (L.zeroCopy ? 'D3D12-Videodekoder ohne Kopie' : L.hw ? 'Hardware mit Kopie' : 'Software-Rückfall – auf dem Build-Rechner ohne Grafikkarte normal') + ')');
+      await call({ c: 'cut', src: 2006 }); await call({ c: 'plplay', p: 6 }); await sleep(900); const cp = await px(0.5, 0.5); console.log('VP9/H.264 Pixel', JSON.stringify(cp));
+      ok(cp && Math.abs(cp[0] - 0x33) < 10 && Math.abs(cp[1] - 0x66) < 10 && Math.abs(cp[2] - 0xCC) < 10, 'VP9/H.264: Farbe stimmt');
+      for (let r = 0; r < 6; r++) { await call({ c: 'plclose', p: 6 }); const L2 = await call({ c: 'plload', p: 6, file: made, end: 'loop' }); await call({ c: 'plplay', p: 6 }); await sleep(250); if (!L2.ok) { ok(false, 'Neu laden ' + r); break; } }
+      ok((await call({ c: 'hello' })).ok, 'Schließen/Laden im Wechsel (Videobilder werden sauber freigegeben)'); await call({ c: 'plclose', p: 6 }); }
+    else console.log('Kein VP9/H.264-Encoder im Build-ffmpeg – Test übersprungen'); }
+
   const list = await call({ c: 'pllist' }); console.log('Player', JSON.stringify(list));
   aud.destroy(); await call({ c: 'quit' }); await sleep(800); try { eng.kill(); } catch (e) {}
   try { console.log(fs.readFileSync(path.join(TMP, 'eng-pl.log'), 'utf8').split('\n').filter(l => /Player|FFmpeg/.test(l)).slice(-20).join('\n')); } catch (e) {}

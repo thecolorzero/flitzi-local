@@ -60,6 +60,10 @@ jobs:
           Invoke-WebRequest -Uri 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip' -OutFile "$env:RUNNER_TEMP\ff.zip"
           Expand-Archive "$env:RUNNER_TEMP\ff.zip" -DestinationPath "$env:RUNNER_TEMP\ffx" -Force
           $d = Get-ChildItem "$env:RUNNER_TEMP\ffx" -Directory | Select-Object -First 1; Move-Item $d.FullName "$env:RUNNER_TEMP\ff"
+      - name: Player (HAP, 10 Bit, VP9/H.264 über den D3D12-Videodekoder bzw. Rückfall)
+        working-directory: engine
+        shell: pwsh
+        run: node test/player-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
       - name: Mischpult (Kanalzug, Subgruppe, Aux, N-1, Ducking, Lautheit, Limiter, Laufzeitausgleich, KI-Entrauscher)
         working-directory: engine
         shell: pwsh

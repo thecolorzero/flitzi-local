@@ -77,6 +77,14 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   await call({ c: 'strip', src: 1000, mgMute: 0 });
   await call({ c: 'strip', src: 1000, am: 1 }); await sleep(800); S = await st(); ok(ch(S, 1000).am === true && Math.abs(ch(S, 1000).amG) < 0.5, 'Automix: ein einzelnes Mikro bekommt die volle Verstärkung (' + ch(S, 1000).amG + ' dB)'); await call({ c: 'strip', src: 1000, am: 0 });
 
+  // Virtueller Soundcheck: 2 s mitschneiden, Liste, abspielen statt live, löschen
+  await call({ c: 'audio', tone: true }); let r1 = await call({ c: 'screc', on: 1 }); ok(r1.ok && r1.take, 'Soundcheck-Aufnahme startet (' + r1.take + ')'); await sleep(2200); let r2 = await call({ c: 'screc', on: 0 });
+  let SC = await call({ c: 'scstate', list: 1 }); const tk = (SC.takes || []).find(t => t.name === r1.take); ok(tk && tk.chans >= 1 && tk.sec > 1.5 && tk.sec < 3, 'Aufnahme liegt vor (' + JSON.stringify(tk) + ')');
+  let r3 = await call({ c: 'scplay', on: 1, take: r1.take, loop: 1 }); ok(r3.ok && r3.chans >= 1, 'Wiedergabe startet (' + r3.chans + ' Kanäle, ' + r3.len + ' s)'); await sleep(1500); SC = await call({ c: 'scstate' }); S = await st();
+  ok(SC.mode === 'Wiedergabe' && SC.chans.includes(1000) && SC.sec > 0.5 && ch(S, 1000).lvl > -24, 'Kanal hört die Aufnahme statt live (Position ' + SC.sec + ' s, Pegel ' + ch(S, 1000).lvl + ')');
+  await sleep(1500); SC = await call({ c: 'scstate' }); ok(SC.sec < 2.5, 'Schleife: nach dem Ende von vorn (' + SC.sec + ' s)');
+  await call({ c: 'scplay', on: 0 }); ok((await call({ c: 'scdel', take: r1.take })).ok && !((await call({ c: 'scstate', list: 1 })).takes || []).some(t => t.name === r1.take), 'Aufnahme gelöscht');
+
   // Effekte laufen ohne Absturz
   await call({ c: 'audio', tone: true }); for (const fx of [1, 2, 3, 4, 5, 6, 7]) { await call({ c: 'strip', src: 1000, fx, pitchSemi: 5, fxAmt: 0.6 }); await sleep(300); } S = await st(); ok(ch(S, 1000).lvl > -60, 'Stimmeffekte (Tonhöhe, Comic, Riese, Roboter, Telefon, Halle, Megafon) laufen');
   await call({ c: 'strip', src: 1000, fx: 0, duck: 0 });

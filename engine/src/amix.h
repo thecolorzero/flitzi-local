@@ -23,6 +23,7 @@ static std::vector<float> gAuxOut[MIX_A];   // fertige Aux-Mischungen dieses Tak
 static std::set<int> gSolo; static int gSoloMode = 0; static float gMonDb = 0, gDimDb = -20; static bool gDim = false; static std::vector<float> gMon; static double gMonL = 0, gMonR = 0;
 static int gTalkSrc = -999; static float gTalkDim = -20;   // Talkback-Mikro (Quelle) und wie weit die Mischung im Rückweg dabei leiser wird
 static int gSpecSrc = -999; static std::vector<float> gSpecBuf; static std::vector<float> gSpec;   // Spektrum für die EQ-Kurve des gewählten Kanals
+static void scTap(int src, float* raw, int N);   // Virtueller Soundcheck (soundcheck.h)
 static bool gRnnAvail() {
 #ifdef FZ_RNNOISE
   return true;
@@ -38,7 +39,7 @@ static void busIn(int src, const float* raw, int N, float gain) {
       if (cf.ver != C.ver) { C.st.cfg = cf.fx; C.st.prep(); C.ver = cf.ver; C.lat = fzdsp::stripLatency(C.st.cfg, gRnnAvail()); C.st.lat = C.lat; }
       g = cf.group; trim = cf.trim; ph = cf.phase; mode = cf.mode; pan = cf.pan; vca = cf.vca; mg = cf.mgMute; C.am = cf.am; } else C.am = false; }
   // Eingangsstufe: Trim, Phase, Mono/Stereo
-  C.pre.assign(raw, raw + n2); float tg = fzdsp::db2g(trim) * (ph ? -1.f : 1.f); double li = 0;
+  C.pre.assign(raw, raw + n2); scTap(src, C.pre.data(), N); float tg = fzdsp::db2g(trim) * (ph ? -1.f : 1.f); double li = 0;
   for (int i = 0; i < N; i++) { float a = C.pre[2 * i], b = C.pre[2 * i + 1]; if (mode == 1) a = b = (a + b) * 0.5f; else if (mode == 2) b = a; else if (mode == 3) a = b; a *= tg; b *= tg; C.pre[2 * i] = a; C.pre[2 * i + 1] = b; li = std::max(li, (double)std::max(std::fabs(a), std::fabs(b))); }
   C.lvlIn = std::max(li, C.lvlIn * 0.85);
   C.st.process(C.pre.data(), N, C.lat);   // Kanalzug ohne Ausgleich

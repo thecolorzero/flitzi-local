@@ -42,7 +42,7 @@ static void logf(const char* fmt, ...) { std::lock_guard<std::mutex> l(gLogM); i
 
 static const int SRC_BLACK = -1, SRC_BARS = 1000;
 struct Tex; static Tex* plTex(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
-static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N); static void asioPush(const float* M, int N);
+static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N); static void asioPush(const float* M, int N); static void asioAux(int a, const float* X, int N);
 static const int FRAMES = 2;  // Bilder gleichzeitig in Arbeit
 
 /* ---------- Grafikkarte ---------- */
@@ -695,7 +695,7 @@ static void amixTick() {
   busFinish(M, N, gAMaster);   // Gruppen, Ducking, Aux/N-1, Master (Kompressor, Lautheit, True-Peak-Limiter)
   float pl = 0, pr = 0; for (int k = 0; k < N; k++) { float a = std::max(-1.f, std::min(1.f, M[2 * k])), b = std::max(-1.f, std::min(1.f, M[2 * k + 1])); M[2 * k] = a; M[2 * k + 1] = b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
   gMpkL = std::max(pl, gMpkL * 0.85f); gMpkR = std::max(pr, gMpkR * 0.85f);
-  amonPush(M, N); asioPush(M, N);   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
+  amonPush(M, N); asioPush(M, N); for (int a = 0; a < MIX_A; a++) if (!gAuxOut[a].empty()) asioAux(a, gAuxOut[a].data(), N);   // Aux 1–4 / N-1 auf ihre ASIO-Kanäle   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
   // Abhören in der Regie: genau die Summe, die auch auf SDI / Stream / Aufnahme geht
   if (gAudConn) { std::lock_guard<std::mutex> l(gAudM); if (gAudQ.size() < 50) { gAudQ.push_back(B.s); gAudCv.notify_one(); } }
   gTick++;

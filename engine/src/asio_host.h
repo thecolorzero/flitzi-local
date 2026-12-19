@@ -21,6 +21,8 @@ struct AsioDev {
   std::vector<std::string> inName, outName; std::vector<ASIOSampleType> inType, outType; std::vector<ASIOBufferInfo> bi; int biIn = 0, biOut = 0;
   float inPk[ASIO_MAXCH] = {};   // Pegel je Eingangskanal (für die Kanalwahl: welcher Kanal hat Signal?)
   std::atomic<int> mL{-1}, mR{-1}, oL{-1}, oR{-1};   // Programm (Master) und Abhören auf Ausgangskanäle; -1 = keiner
+  std::atomic<int> xL[4] = {-1, -1, -1, -1}, xR[4] = {-1, -1, -1, -1};   // Aux 1–4 (Mischpult) auf Ausgangskanäle
+  ARing aux[4]; double xRatio[4] = {1, 1, 1, 1};
   ARing master, mon; double mRatio = 1, oRatio = 1; std::atomic<float> monGain{1}; std::atomic<bool> resetReq{false};
   std::vector<float> tmp, tmp2;
 } gAsio;
@@ -70,6 +72,7 @@ static void asioSwitch(AL idx, ASIOBool) {
     if (L >= 0 && L < D.biOut) { void* b = D.bi[D.biIn + L].buffers[idx]; for (long i = 0; i < n; i++) asioWrite(b, D.outType[L], i, D.tmp2[i * 2] * g); }
     if (Rr >= 0 && Rr < D.biOut) { void* b = D.bi[D.biIn + Rr].buffers[idx]; for (long i = 0; i < n; i++) asioWrite(b, D.outType[Rr], i, D.tmp2[i * 2 + 1] * g); } };
   out(D.master, D.mRatio, D.mL, D.mR, 1.f); out(D.mon, D.oRatio, D.oL, D.oR, D.monGain.load());
+  for (int a = 0; a < 4; a++) out(D.aux[a], D.xRatio[a], D.xL[a], D.xR[a], 1.f);
   if (D.outReady) ASIOOutputReady(); }
 static ASIOTime* asioSwitchTI(ASIOTime* t, AL idx, ASIOBool d) { asioSwitch(idx, d); return t; }
 static void asioRateChanged(ASIOSampleRate r) { logf("ASIO: Abtastrate geändert auf %.0f Hz", (double)r); gAsio.rate = r; if ((long)r != 48000) { gAsio.err = "Gerät läuft nicht mehr auf 48 kHz"; gAsio.resetReq = true; } }
@@ -126,11 +129,12 @@ static void asioWatch() { CoInitialize(nullptr);
 
 static std::string asioInfo() { AsioDev& D = gAsio; JW r; r.b("ok", true).b("avail", true).t("driver", D.driver).t("state", D.st == 1 ? "läuft" : D.st == 2 ? "fehler" : "aus").t("error", D.err)
   .n("buf", D.buf).n("rate", D.rate).n("latIn", std::lround(D.latIn / 48.0 * 10) / 10.0).n("latOut", std::lround(D.latOut / 48.0 * 10) / 10.0).n("cbs", (double)D.cbs).n("resets", (double)D.resets).n("overloads", (double)D.overloads)
-  .n("mL", D.mL).n("mR", D.mR).n("oL", D.oL).n("oR", D.oR).n("mXrun", (double)D.master.xrun).n("oXrun", (double)D.mon.xrun).n("mDrift", std::lround((D.mRatio - 1) * 1e6));
+  .n("mL", D.mL).n("mR", D.mR).n("oL", D.oL).n("oR", D.oR).k("aux").raw("[" + std::to_string(D.xL[0]) + "," + std::to_string(D.xR[0]) + "," + std::to_string(D.xL[1]) + "," + std::to_string(D.xR[1]) + "," + std::to_string(D.xL[2]) + "," + std::to_string(D.xR[2]) + "," + std::to_string(D.xL[3]) + "," + std::to_string(D.xR[3]) + "]").n("mXrun", (double)D.master.xrun).n("oXrun", (double)D.mon.xrun).n("mDrift", std::lround((D.mRatio - 1) * 1e6));
   auto db = [](float v) { return v > 1e-5f ? 20 * std::log10(v) : -100.0f; };
   std::string a = "["; for (int c = 0; c < D.biIn; c++) { if (c) a += ","; a += JW().n("i", c).t("name", D.inName[c]).n("pk", std::lround(db(D.inPk[c]))).done(); } r.k("ins").raw(a + "]");
   a = "["; for (int c = 0; c < D.biOut; c++) { if (c) a += ","; a += JW().n("i", c).t("name", D.outName[c]).done(); } r.k("outs").raw(a + "]"); return r.done(); }
 static bool asioRunning() { return gAsio.st == 1; }
+static void asioAux(int a, const float* X, int N) { if (gAsio.st != 1 || a < 0 || a > 3) return; if (gAsio.xL[a] >= 0 || gAsio.xR[a] >= 0) gAsio.aux[a].push(X, (size_t)N, 48000 / 2); }
 static void asioPush(const float* M, int N) { if (gAsio.st != 1) return; if (gAsio.mL >= 0 || gAsio.mR >= 0) gAsio.master.push(M, (size_t)N, 48000 / 2); if (gAsio.oL >= 0 || gAsio.oR >= 0) gAsio.mon.push(M, (size_t)N, 48000 / 2); }
 static std::string asioHandle(const std::string& c, const JObj& o) {
   if (c == "asiolist") { std::string a = "["; asioRun([&] { if (!asioDrivers) asioDrivers = new AsioDrivers(); char* nm[32]; char buf[32][64]; for (int i = 0; i < 32; i++) nm[i] = buf[i]; long n = asioDrivers->getDriverNames(nm, 32);
@@ -138,13 +142,14 @@ static std::string asioHandle(const std::string& c, const JObj& o) {
   if (c == "asio") {   // driver: Name öffnen ("" = schließen); master:[l,r], monitor:[l,r] (Kanal-Index, -1 = keiner), mongain (dB)
     if (o.count("driver")) { std::string nm = jstr(o, "driver"); asioRun([nm] { asioCloseLocked(); gAsio.driver.clear(); gAsio.err.clear(); if (!nm.empty()) asioOpenLocked(nm); }); }
     auto pair = [&](const char* k, std::atomic<int>& L, std::atomic<int>& R) { auto it = o.find(k); if (it == o.end()) return; auto& v = it->second.a; L = v.size() > 0 ? (int)v[0] : -1; R = v.size() > 1 ? (int)v[1] : -1; };
-    pair("master", gAsio.mL, gAsio.mR); pair("monitor", gAsio.oL, gAsio.oR); if (o.count("mongain")) gAsio.monGain = (float)std::pow(10.0, std::max(-90.0, std::min(12.0, jnum(o, "mongain", 0))) / 20);
+    pair("master", gAsio.mL, gAsio.mR); for (int a = 0; a < 4; a++) pair(("aux" + std::to_string(a)).c_str(), gAsio.xL[a], gAsio.xR[a]); pair("monitor", gAsio.oL, gAsio.oR); if (o.count("mongain")) gAsio.monGain = (float)std::pow(10.0, std::max(-90.0, std::min(12.0, jnum(o, "mongain", 0))) / 20);
     return asioInfo(); }
   if (c == "asiopanel") { if (gAsio.st != 1) return JW().b("ok", false).t("error", "kein ASIO-Gerät offen").done(); { std::lock_guard<std::mutex> l(gAsioQM); gAsioQ.push_back([] { ASIOControlPanel(); }); } gAsioQC.notify_one(); return JW().b("ok", true).done(); }
   return JW().b("ok", false).t("error", "unbekannt").done(); }
 #else
 static bool asioRunning() { return false; }
 static void asioPush(const float*, int) {}
+static void asioAux(int, const float*, int) {}
 static void asioWatch() {}
 static std::string asioHandle(const std::string& c, const JObj&) { return JW().b("ok", false).b("avail", false).t("error", "ASIO ist in diesem Build nicht enthalten").done(); }
 #endif

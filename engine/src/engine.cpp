@@ -836,19 +836,25 @@ static void renderLoop() {
       else { fly = true; next += per; double w = next - qnow(); if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } else next = qnow(); } }   // Flywheel: Monitor weg → Uhr im letzten Takt
     else { next += per; double w = next - qnow(); if (w < -per) { late++; next = qnow(); } else if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } }
     if (fly) flyN++;
-    double t0 = qnow();
-    waitFence(frameFence[fi]);   // Puffer dieses Platzes ist frei
+    double t0 = qnow(); double stT[16]; int stI = 0; auto st = [&] { stT[stI++] = qnow(); };   // Zeit je Stufe (zeigt bei langsamen Bildern, welche Stufe bremst)
+    st(); waitFence(frameFence[fi]);   // Puffer dieses Platzes ist frei
+    st();
     { UINT64* ts = nullptr; D3D12_RANGE rr = {(SIZE_T)fi * 16, (SIZE_T)fi * 16 + 16}; if (frameFence[fi] && SUCCEEDED(tsBuf->Map(0, &rr, (void**)&ts))) { double g = (double)(ts[fi * 2 + 1] - ts[fi * 2]) / tsFreq * 1000; if (g >= 0 && g < 1000) { sumG += g; if (g > mxG) mxG = g; gN++; } D3D12_RANGE none = {0, 0}; tsBuf->Unmap(0, &none); } }
-    readbackCheck(); dlSend(); encSend(); ndiSend();
+    readbackCheck(); dlSend(); encSend(); ndiSend(); st();
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
     // Ton zuerst: Block gTick-1 gehört zu diesem Bild
-    uploadInputs(); inHist(); gfxUpload(); plTick(); ndiTick(); amixTick(); compose(); fillKey(); histRecord(); outputs(); dlRecord(); encRecord(); ndiRecord(); readbackRecord();
+    uploadInputs(); inHist(); st(); gfxUpload(); st(); plTick(); st(); ndiTick(); st(); amixTick(); st(); compose(); fillKey(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); readbackRecord(); st();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);
       /* verpasste Bilder zählt der Takt selbst (WaitForVBlank), siehe oben */ }
     queue->Signal(fence, ++fenceVal); frameFence[fi] = fenceVal; if (gRb.fv == UINT64_MAX) gRb.fv = fenceVal; fi = (fi + 1) % FRAMES;
+    st(); { static const char* N[] = {"GPU-Warten", "Lesen/Senden", "Eingänge", "Grafik", "Player", "NDI", "Ton", "Mischen", "Verlauf/Fenster", "Ausgänge", "Abschicken/Present"};
+      double tot = (stT[stI - 1] - t0) * 1000; static double lastLog = 0; static int quiet = 0;
+      if (tot > per * 1500) { if (qnow() - lastLog > 2) { std::string d; std::vector<std::pair<double, int>> v; for (int i = 1; i < stI && i - 1 < 11; i++) v.push_back({(stT[i] - stT[i - 1]) * 1000, i - 1});
+          std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; }); for (int i = 0; i < 3 && i < (int)v.size(); i++) { char b[64]; snprintf(b, sizeof b, "%s%s %.1f ms", i ? ", " : "", N[v[i].second], v[i].first); d += b; }
+          logf("Takt langsam: %.1f ms (Soll %.1f) – %s%s", tot, per * 1000, d.c_str(), quiet ? (" (+" + std::to_string(quiet) + " weitere)").c_str() : ""); lastLog = qnow(); quiet = 0; } else quiet++; } }
     double ms = (qnow() - t0) * 1000; sumC += ms; if (ms > mxC) mxC = ms; n++;
     if (qnow() - lastStat >= 1) { double dt = qnow() - lastStat; lastStat = qnow();
       FILETIME pk, pu, si, sk, su; GetProcessTimes(GetCurrentProcess(), &d, &d, &pk, &pu); GetSystemTimes(&si, &sk, &su);

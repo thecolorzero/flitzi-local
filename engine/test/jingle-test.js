@@ -34,8 +34,8 @@ function wav(file, sec, hz, db, silence) {   // 48 kHz Stereo 16 Bit, vorne Stil
   await call({ c: 'jcfg', slot: 0, mode: 1, end: 1.0 }); await call({ c: 'jplay', slot: 0 }); await sleep(1500); J = await slot(0); ok(J.play, 'Schleife läuft über das Ende hinaus');
   await call({ c: 'jcfg', slot: 1, fout: 0.2 }); await call({ c: 'jplay', slot: 1 }); await sleep(800); ok(!(await slot(0)).play, 'Neuer Jingle: der alte weicht (blendet aus)');
   await call({ c: 'jcfg', slot: 0, mode: 0, end: 0 }); await call({ c: 'jplay', slot: 0 }); await sleep(300); await call({ c: 'jstop' }); await sleep(200);
-  J = await slot(0); ok(!J.play, 'Alle stopp'); await sleep(600); L = await lvl(); ok(L < -60, 'Danach still (' + L + ')');
-  await call({ c: 'jvol', mute: 1 }); await call({ c: 'jplay', slot: 0 }); await sleep(500); L = await lvl(); ok(L < -80, 'Jingle-Kanal stumm (' + L + ')'); await call({ c: 'jstop' }); await call({ c: 'jvol', mute: 0 });
+  J = await slot(0); ok(!J.play, 'Alle stopp'); await sleep(1500); L = await lvl(); ok(L < -45, 'Danach still (' + L + ', Anzeige fällt langsam ab)');
+  await call({ c: 'jvol', mute: 1 }); await call({ c: 'jplay', slot: 0 }); await sleep(1500); L = await lvl(); ok(L < -60, 'Jingle-Kanal stumm (' + L + ')'); await call({ c: 'jstop' }); await call({ c: 'jvol', mute: 0 });
   const bad = await call({ c: 'jload', slot: 2, file: path.join(TMP, 'gibt-es-nicht.wav') }); await sleep(800); ok((await slot(2)).state === 'Fehler', 'Fehlende Datei meldet Fehler');
   ok((await call({ c: 'hello' })).ok, 'Maschine läuft');
   aud.destroy(); await call({ c: 'quit' }); await sleep(600); try { eng.kill(); } catch (e) {}

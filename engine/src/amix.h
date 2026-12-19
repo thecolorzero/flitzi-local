@@ -18,7 +18,7 @@ struct Chan { fzdsp::Strip st; int ver = -1; std::vector<float> pre, post, preNC
 struct Bus { fzdsp::Strip st; int ver = -1; std::vector<float> buf; double lvl = 0, lvlL = 0, lvlR = 0; float duck = 1; int lat = 0; fzdsp::Limiter safe; float grSafe = 0; };
 static std::mutex gMixM;
 static std::map<int, ChanCfg> gChanCfg; static GrpCfg gGrpCfg[MIX_G]; static AuxCfg gAuxCfg[MIX_A]; static fzdsp::MasterCfg gMasterCfg; static int gMasterVer = 0;
-static FxrCfg gFxrCfg[MIX_R] = { [] { FxrCfg f; f.name = "Hall"; return f; }(), [] { FxrCfg f; f.name = "Delay"; f.type = 1; return f; }() }; struct Fxr { std::vector<float> in, out; fzdsp::FxHall hall; fzdsp::FxDelay dly; double lvl = 0, lvlL = 0, lvlR = 0; }; static Fxr gFxr[MIX_R];
+static FxrCfg gFxrCfg[MIX_R] = { [] { FxrCfg f; f.name = "Hall"; return f; }(), [] { FxrCfg f; f.name = "Delay"; f.type = 1; return f; }() }; struct Fxr { std::vector<float> in, out; fzdsp::FxHall hall; fzdsp::FxDelay dly; double lvl = 0, lvlL = 0, lvlR = 0; int quiet = 0; };   // quiet: Takte ohne Send und ohne Nachhall – dann ruht der Effekt (spart Rechenzeit) static Fxr gFxr[MIX_R];
 static std::map<int, Chan> gChan; static Bus gGrp[MIX_G], gAux[MIX_A]; static fzdsp::Master gMaster; static fzdsp::Delay gPostPad; static std::vector<float> gN1sum;
 static int gCompSamples = 0, gLatMax = 0, gSpf = 960;   // gSpf: Samples pro Bild (für die Latenz-Tabelle)
 static std::vector<float> gAuxOut[MIX_A];   // fertige Aux-Mischungen dieses Takts (für ASIO/Windows-Ausgänge)
@@ -101,6 +101,8 @@ static void busFinish(float* M, int N, float masterFader) {
     B.lvl = std::max(std::max(lv, lr), B.lvl * 0.85); B.lvlL = std::max(lv, B.lvlL * 0.85); B.lvlR = std::max(lr, B.lvlR * 0.85); gAuxOut[a] = B.buf; }
   // Effekt-Rückwege: Hall und Delay nur als Effektsignal auf die Summe (nicht in N-1 – die Gegenstelle hört sich sonst als Echo)
   for (int r = 0; r < MIX_R; r++) { Fxr& F = gFxr[r]; const FxrCfg& fc = gFxrCfg[r]; if (!fc.on) { F.lvl *= 0.8; F.lvlL *= 0.8; F.lvlR *= 0.8; continue; }
+    { bool any = false; for (float v : F.in) if (v != 0.f) { any = true; break; } F.quiet = any ? 0 : F.quiet + 1; }
+    if (F.quiet > 600) { F.lvl *= 0.8; F.lvlL *= 0.8; F.lvlR *= 0.8; continue; }   // ca. 12 s ohne Send: Hall/Delay sind sicher ausgeklungen
     if (fc.type == 0) F.hall.run(F.in.data(), F.out.data(), N, fc.size, fc.pre, fc.damp); else F.dly.run(F.in.data(), F.out.data(), N, fc.time, fc.fb, fc.tone, fc.ping);
     float g = fc.mute ? 0.f : fzdsp::db2g(fc.gainDb); double lv = 0, lr = 0; for (int i = 0; i < N; i++) { float a = F.out[2 * i] *= g, b = F.out[2 * i + 1] *= g; M[2 * i] += a; M[2 * i + 1] += b; lv = std::max(lv, (double)std::fabs(a)); lr = std::max(lr, (double)std::fabs(b)); }
     F.lvl = std::max(std::max(lv, lr), F.lvl * 0.85); F.lvlL = std::max(lv, F.lvlL * 0.85); F.lvlR = std::max(lr, F.lvlR * 0.85); }

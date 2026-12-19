@@ -236,7 +236,11 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
   if (c === 'plset') { const o = ENGS.pl.get(cmd.p); if (o) { const x = Object.assign({}, cmd); delete x.id; delete x.c; Object.assign(o, x); } return; }
   if (c === 'plclose') { ENGS.pl.delete(cmd.p); ENGS.plpos.delete(cmd.p); return; }
   if (c === 'ovl') { ENGS.ovl[cmd.layer | 0] = Object.assign({}, cmd, { sec: 0 }); return; }
-  if (c === 'asio') { const A = ATON.asio = ATON.asio || {}; for (const q of ['driver', 'master', 'monitor', 'mongain']) if (q in cmd) A[q] = cmd[q]; if (cmd.driver === '') ATON.asio = null; atonSave(); return; }
+  // Mischpult: Kanalzüge, Gruppen/Aux und Summe merken (Feld für Feld, flach – wie die Maschine sie bekommt)
+  if (c === 'strip' && cmd.src != null) { const M = ATON.mix = ATON.mix || { s: {}, b: {}, m: {} }; const x = M.s[cmd.src] || (M.s[cmd.src] = {}); for (const [k, v] of Object.entries(cmd)) if (k !== 'c' && k !== 'id' && k !== 'src') x[k] = v; atonSave(); return; }
+  if (c === 'bus' && cmd.id != null) { const M = ATON.mix = ATON.mix || { s: {}, b: {}, m: {} }; const x = M.b[cmd.id] || (M.b[cmd.id] = {}); for (const [k, v] of Object.entries(cmd)) if (k !== 'c' && k !== 'id') x[k] = v; atonSave(); return; }
+  if (c === 'mastercfg') { const M = ATON.mix = ATON.mix || { s: {}, b: {}, m: {} }; for (const [k, v] of Object.entries(cmd)) if (k !== 'c' && k !== 'id' && k !== 'loudReset') M.m[k] = v; atonSave(); return; }
+  if (c === 'asio') { const A = ATON.asio = ATON.asio || {}; for (const q of ['driver', 'master', 'monitor', 'mongain', 'aux0', 'aux1', 'aux2', 'aux3']) if (q in cmd) A[q] = cmd[q]; if (cmd.driver === '') ATON.asio = null; atonSave(); return; }
   if (c === 'ain' && 'asio' in cmd) { const k = cmd.k | 0; if (cmd.asio) ATON.ain = Object.assign(ATON.ain || {}, { [k]: { asio: 1, ch: cmd.ch, name: cmd.name || '' } }); else if (ATON.ain) delete ATON.ain[k]; atonSave(); return; }
   if (c === 'ain' && 'dev' in cmd) { const k = cmd.k | 0; if (cmd.dev) ATON.ain = Object.assign(ATON.ain || {}, { [k]: { dev: cmd.dev, name: cmd.name || '' } }); else if (ATON.ain) delete ATON.ain[k]; atonSave(); }
   if (c === 'ain' && cmd.k != null) { const x = (ATON.ain || {})[cmd.k | 0]; if (x) { for (const q of ['gain', 'mute', 'delay', 'follow']) if (q in cmd) x[q] = cmd[q]; atonSave(); } return; }
@@ -266,7 +270,8 @@ async function plRestore() {
 async function atonDevs() {   // Ton-Geräte (ASIO, Mikrofone, Abhören) – auch nach App-Neustart
   if (ATON.asio && ATON.asio.driver) { const r = await engRaw(Object.assign({ c: 'asio' }, ATON.asio), 20000); log('ASIO:', ATON.asio.driver, r && r.state, r && r.error || ''); }
   for (const [k, x] of Object.entries(ATON.ain || {})) if (x && (x.dev || x.asio)) await engRaw(Object.assign({ c: 'ain', k: +k }, x));
-  if (ATON.amon) await engRaw(Object.assign({ c: 'amon' }, ATON.amon)); }
+  if (ATON.amon) await engRaw(Object.assign({ c: 'amon' }, ATON.amon));
+  const MX = ATON.mix; if (MX) { for (const [id, x] of Object.entries(MX.b || {})) await engRaw(Object.assign({ c: 'bus', id: +id }, x)); for (const [src, x] of Object.entries(MX.s || {})) await engRaw(Object.assign({ c: 'strip', src: +src }, x)); if (MX.m && Object.keys(MX.m).length) await engRaw(Object.assign({ c: 'mastercfg' }, MX.m)); } }
 setInterval(async () => { if (!ENG.sock || !ENGS.pl.size) return; const r = await engRaw({ c: 'pllist' }, 1500); if (!r || !r.ok) return; const now = Date.now(); for (const x of r.list || []) ENGS.plpos.set(x.p, { pos: x.pos, state: x.state, t: now }); }, 1000);
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
   await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }

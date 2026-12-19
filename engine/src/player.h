@@ -1,0 +1,289 @@
+// ===== Medien-Player der Videomaschine (Clips, Bilder, Ton von der Festplatte) =====
+// Wie bei vMix/QLab läuft alles in der Maschine: Dekodieren in eigenen Fäden (FFmpeg, LGPL, Hardware-Dekoder wenn möglich),
+// das Bild wird im Takt der Maschine ausgewählt (nicht nach Wanduhr), der Ton geht blockweise in dieselbe Summe wie die SDI-Eingänge.
+// Damit laufen Bild und Ton bildgenau zusammen, und Clip-Ende (HOLD / LOOP / NEXT) führt die Maschine selbst aus –
+// auch wenn die Oberfläche gerade hängt oder neu lädt.
+//
+// Quellen-Nummern: Player k = SRC_PL0 + k (k = 0 … PL_N-1). Sie gehen überall, wo Quellen gehen: Program, Preview, Übergang,
+// Bild-im-Bild, Overlay-Ebenen.
+//
+// Eingebunden in engine.cpp (eine Übersetzungseinheit), nutzt dessen Grafik-Helfer.
+#pragma once
+extern "C" {
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/channel_layout.h>
+#include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
+}
+
+static const int SRC_PL0 = 2000, PL_N = 16;
+static const int RTV_PL0 = 200;   // Render-Ziele der Player (RGB nach der Farbwandlung)
+
+// FFmpeg wird verzögert geladen (DLLs neben der Maschine). Fehlen sie, läuft die Maschine ohne Player weiter.
+static int gFfOk = -1;   // -1 ungeprüft, 0 fehlt, 1 da
+static bool ffAvailable() {
+  if (gFfOk >= 0) return gFfOk == 1;
+  wchar_t me[MAX_PATH]; GetModuleFileNameW(nullptr, me, MAX_PATH); std::wstring d = me; d = d.substr(0, d.find_last_of(L"\\/") + 1);
+  const wchar_t* need[] = {L"avutil-60.dll", L"swresample-6.dll", L"swscale-9.dll", L"avcodec-62.dll", L"avformat-62.dll"};
+  gFfOk = 1; for (auto n : need) { HMODULE h = LoadLibraryExW((d + n).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH); if (!h) { logf("Player: %ls fehlt – Clips laufen nicht in der Maschine", n); gFfOk = 0; break; } }
+  if (gFfOk) logf("Player: FFmpeg %s geladen", av_version_info());
+  return gFfOk == 1;
+}
+
+struct PFrame { double t = 0; int fmt = 0; int w = 0, h = 0; UINT pitch = 0; std::vector<uint8_t> px; };   // fmt 0 = UYVY (BT.709 begrenzt), 1 = RGBA (gerades Alpha)
+
+struct Player {
+  int k = 0;
+  // ---- Einstellungen (vom Steuerkanal, unter m) ----
+  std::string file; double in = 0, out = 0; int endMode = 0; int nextSrc = SRC_BLACK, nextTr = 1; double nextSec = 0.5;   // endMode: 0 HOLD, 1 LOOP, 2 NEXT, 3 STOP (Schwarz)
+  bool autoPlay = true; int offAir = 2;   // offAir: 0 weiterlaufen, 1 Pause, 2 zurück auf IN (gecued)
+  std::atomic<float> vol{1}; std::atomic<bool> mute{false}, afv{true}, hw{true};
+  // ---- Zustand ----
+  std::mutex m; std::condition_variable cv;
+  std::atomic<int> state{0};   // 0 leer, 1 lädt, 2 bereit (gecued), 3 läuft, 4 Pause, 5 Ende (HOLD), 6 Fehler
+  std::string err, codec; double dur = 0, fps = 0; int w = 0, h = 0; bool hasA = false, alpha = false, still = false, hwUsed = false;
+  std::deque<PFrame*> q; std::vector<PFrame*> pool; bool decEnd = false; int gen = 0; double seekTo = -1; bool stop = false;
+  std::deque<float> aq;   // Ton ab Abspielkopf (Stereo verschachtelt, 48 kHz)
+  std::thread th; std::function<void(std::string)> loadReply;
+  // ---- Abspielkopf (nur Takt-Faden) ----
+  double ph = 0; bool wasOn = false; uint64_t under = 0, aUnder = 0; int64_t endTick = -1;
+  float pkL = 0, pkR = 0;
+  // ---- GPU (nur Takt-Faden) ----
+  Tex yuv, rgb; ID3D12Resource* up[FRAMES] = {}; UINT upPitch = 0; int upFmt = -1, upW = 0, upH = 0; bool hasImg = false; PFrame* show = nullptr; int srvY = -1, srvR = -1;
+};
+static Player* gPl[PL_N] = {};
+static std::mutex gPlM;   // schützt das Anlegen/Entfernen von Playern
+
+static inline bool isPl(int src) { return src >= SRC_PL0 && src < SRC_PL0 + PL_N; }
+static inline Player* plOf(int src) { return isPl(src) ? gPl[src - SRC_PL0] : nullptr; }
+static double plSegLen(Player* P) { double o = P->out > 0 ? std::min(P->out, P->dur > 0 ? P->dur : P->out) : P->dur; return std::max(0.0, o - P->in); }
+
+/* ---------- Dekoder-Faden ---------- */
+static enum AVPixelFormat plHwFmt(AVCodecContext*, const enum AVPixelFormat* f) { for (const enum AVPixelFormat* p = f; *p != AV_PIX_FMT_NONE; p++) if (*p == AV_PIX_FMT_D3D11) return *p; return f[0]; }
+static PFrame* plGetFrame(Player* P) { std::lock_guard<std::mutex> l(P->m); if (!P->pool.empty()) { PFrame* f = P->pool.back(); P->pool.pop_back(); return f; } return new PFrame(); }
+static void plFreeFrame(Player* P, PFrame* f) { if (!f) return; std::lock_guard<std::mutex> l(P->m); if (P->pool.size() < 8) P->pool.push_back(f); else delete f; }
+
+static void plDecode(Player* P) {
+  std::string file; { std::lock_guard<std::mutex> l(P->m); file = P->file; }
+  auto fail = [&](const std::string& e) { { std::lock_guard<std::mutex> l(P->m); P->err = e; } P->state = 6; logf("Player %d: %s (%s)", P->k + 1, e.c_str(), file.c_str());
+    std::function<void(std::string)> rp; { std::lock_guard<std::mutex> l(P->m); rp.swap(P->loadReply); } if (rp) rp(JW().b("ok", false).t("error", e).done()); };
+  AVFormatContext* fc = nullptr; if (avformat_open_input(&fc, file.c_str(), nullptr, nullptr) < 0) { fail("Datei lässt sich nicht öffnen"); return; }
+  if (avformat_find_stream_info(fc, nullptr) < 0) { avformat_close_input(&fc); fail("Datei unlesbar"); return; }
+  int vi = av_find_best_stream(fc, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0), ai = av_find_best_stream(fc, AVMEDIA_TYPE_AUDIO, -1, vi, nullptr, 0);
+  if (vi < 0 && ai < 0) { avformat_close_input(&fc); fail("kein Bild und kein Ton in der Datei"); return; }
+  AVCodecContext *vc = nullptr, *ac = nullptr; AVBufferRef* hwDev = nullptr; SwrContext* swr = nullptr; SwsContext* sws = nullptr; bool hwOn = false;
+  AVStream* vs = vi >= 0 ? fc->streams[vi] : nullptr; AVStream* as = ai >= 0 ? fc->streams[ai] : nullptr;
+  if (vs) { const AVCodec* dc = avcodec_find_decoder(vs->codecpar->codec_id); if (dc) { vc = avcodec_alloc_context3(dc); avcodec_parameters_to_context(vc, vs->codecpar); vc->thread_count = 0; vc->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+      AVCodecID id = vs->codecpar->codec_id; bool hwOk = P->hw && (id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_HEVC || id == AV_CODEC_ID_AV1 || id == AV_CODEC_ID_VP9 || id == AV_CODEC_ID_MPEG2VIDEO);
+      if (hwOk && av_hwdevice_ctx_create(&hwDev, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) == 0) { vc->hw_device_ctx = av_buffer_ref(hwDev); vc->get_format = plHwFmt; hwOn = true; }
+      if (avcodec_open2(vc, dc, nullptr) < 0) { avcodec_free_context(&vc); if (hwOn) { av_buffer_unref(&hwDev); hwOn = false; vc = avcodec_alloc_context3(dc); avcodec_parameters_to_context(vc, vs->codecpar); vc->thread_count = 0; if (avcodec_open2(vc, dc, nullptr) < 0) avcodec_free_context(&vc); } } } }
+  if (as) { const AVCodec* dc = avcodec_find_decoder(as->codecpar->codec_id); if (dc) { ac = avcodec_alloc_context3(dc); avcodec_parameters_to_context(ac, as->codecpar); if (avcodec_open2(ac, dc, nullptr) < 0) avcodec_free_context(&ac); } }
+  if (!vc && !ac) { avformat_close_input(&fc); if (hwDev) av_buffer_unref(&hwDev); fail("Format wird nicht unterstützt"); return; }
+  if (ac) { AVChannelLayout outL; av_channel_layout_default(&outL, 2); AVChannelLayout inL; if (ac->ch_layout.nb_channels > 0) av_channel_layout_copy(&inL, &ac->ch_layout); else av_channel_layout_default(&inL, 2);
+    if (swr_alloc_set_opts2(&swr, &outL, AV_SAMPLE_FMT_FLT, 48000, &inL, ac->sample_fmt, ac->sample_rate, 0, nullptr) < 0 || swr_init(swr) < 0) { swr_free(&swr); avcodec_free_context(&ac); } av_channel_layout_uninit(&inL); }
+  const AVPixFmtDescriptor* pd = vc ? av_pix_fmt_desc_get(vc->pix_fmt) : nullptr;
+  double fdur = fc->duration > 0 ? fc->duration / (double)AV_TIME_BASE : 0; double vfps = vs ? av_q2d(vs->avg_frame_rate.num ? vs->avg_frame_rate : vs->r_frame_rate) : 0;
+  bool isStill = vs && (vs->nb_frames == 1 || (fdur <= 0 && !ac) || (vc && (vc->codec_id == AV_CODEC_ID_PNG || vc->codec_id == AV_CODEC_ID_MJPEG || vc->codec_id == AV_CODEC_ID_WEBP || vc->codec_id == AV_CODEC_ID_BMP || vc->codec_id == AV_CODEC_ID_TIFF) && fdur < 0.2));
+  double t0 = fc->start_time != AV_NOPTS_VALUE ? fc->start_time / (double)AV_TIME_BASE : 0;
+  { std::lock_guard<std::mutex> l(P->m); P->dur = isStill ? 0 : fdur; P->fps = vfps; P->w = vc ? vc->width : 0; P->h = vc ? vc->height : 0; P->hasA = ac != nullptr; P->still = isStill; P->hwUsed = hwOn;
+    P->alpha = pd && (pd->flags & AV_PIX_FMT_FLAG_ALPHA); P->codec = vc ? avcodec_get_name(vc->codec_id) : (ac ? avcodec_get_name(ac->codec_id) : ""); }
+  AVPacket* pk = av_packet_alloc(); AVFrame* fr = av_frame_alloc(); AVFrame* sw = av_frame_alloc(); AVFrame* af = av_frame_alloc();
+  int myGen = -1; double base = 0, tlBase = 0, aNext = 0; bool needSeek = true, firstDone = false, eof = false; double segIn = 0, segOut = 0;
+  for (;;) {
+    { std::unique_lock<std::mutex> l(P->m);
+      // genug Vorrat → warten (bei Standbild: ein Bild reicht)
+      P->cv.wait(l, [&] { if (P->stop || P->gen != myGen || P->seekTo >= 0) return true; if (P->decEnd) return false;
+        double vA = P->q.empty() ? 0 : P->q.back()->t - P->ph; double aA = (double)P->aq.size() / 96000.0; bool vFull = !vc || P->q.size() >= 25 || vA > 0.6 || (isStill && !P->q.empty()); bool aFull = !ac || aA > 0.6 || P->aq.size() > 96000 * 3;
+        return !(vFull && aFull); });
+      if (P->stop) break;
+      if (P->gen != myGen || P->seekTo >= 0) { myGen = P->gen; double st = P->seekTo >= 0 ? P->seekTo : P->in; P->seekTo = -1; segIn = P->in; segOut = P->out > 0 ? P->out : 1e18;
+        for (PFrame* f : P->q) { if (P->pool.size() < 8) P->pool.push_back(f); else delete f; } P->q.clear(); P->aq.clear(); P->decEnd = false;
+        base = st; tlBase = st - segIn; aNext = tlBase; needSeek = true; eof = false; } }
+    if (needSeek) { needSeek = false; int64_t ts = (int64_t)((base + t0) * AV_TIME_BASE); if (base > 0.001 || !firstDone) avformat_seek_file(fc, -1, INT64_MIN, ts, ts, 0);
+      if (vc) avcodec_flush_buffers(vc); if (ac) avcodec_flush_buffers(ac); if (swr) { swr_free(&swr); AVChannelLayout outL; av_channel_layout_default(&outL, 2); AVChannelLayout inL; if (ac->ch_layout.nb_channels > 0) av_channel_layout_copy(&inL, &ac->ch_layout); else av_channel_layout_default(&inL, 2); swr_alloc_set_opts2(&swr, &outL, AV_SAMPLE_FMT_FLT, 48000, &inL, ac->sample_fmt, ac->sample_rate, 0, nullptr); swr_init(swr); av_channel_layout_uninit(&inL); } }
+    int rr = eof ? AVERROR_EOF : av_read_frame(fc, pk);
+    bool flushing = rr < 0; if (flushing) eof = true;
+    auto handleVideo = [&](AVFrame* f) -> bool {   // true = Segment-Ende erreicht
+      double pts = (f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp * av_q2d(vs->time_base) : 0) - t0;
+      if (pts < base - 0.5 / std::max(1.0, vfps > 0 ? vfps : 50)) return false;   // vor dem Einstiegspunkt
+      if (pts >= segOut - 1e-4) return true;
+      AVFrame* src = f; if (f->format == AV_PIX_FMT_D3D11) { av_frame_unref(sw); if (av_hwframe_transfer_data(sw, f, 0) < 0) return false; sw->pts = f->pts; src = sw; }
+      const AVPixFmtDescriptor* d = av_pix_fmt_desc_get((AVPixelFormat)src->format); bool hasAl = d && (d->flags & AV_PIX_FMT_FLAG_ALPHA);
+      bool is709 = src->colorspace == AVCOL_SPC_BT709 || (src->colorspace == AVCOL_SPC_UNSPECIFIED && src->height >= 700);
+      bool limited = src->color_range != AVCOL_RANGE_JPEG && !(d && (d->flags & AV_PIX_FMT_FLAG_RGB)) && src->format != AV_PIX_FMT_YUVJ420P && src->format != AV_PIX_FMT_YUVJ422P && src->format != AV_PIX_FMT_YUVJ444P;
+      int fmt = (!hasAl && is709 && limited && !(d && (d->flags & AV_PIX_FMT_FLAG_RGB)) && (src->width % 2) == 0) ? 0 : 1;   // schneller Weg: UYVY → gleiche GPU-Wandlung wie SDI
+      AVPixelFormat dst = fmt == 0 ? AV_PIX_FMT_UYVY422 : AV_PIX_FMT_RGBA;
+      sws = sws_getCachedContext(sws, src->width, src->height, (AVPixelFormat)src->format, src->width, src->height, dst, SWS_BILINEAR, nullptr, nullptr, nullptr);
+      if (!sws) return false;
+      if (fmt == 1) { const int* cf = sws_getCoefficients(is709 ? SWS_CS_ITU709 : SWS_CS_ITU601); int sr = limited ? 0 : 1; sws_setColorspaceDetails(sws, cf, sr, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16); }
+      PFrame* pf = plGetFrame(P); pf->fmt = fmt; pf->w = src->width; pf->h = src->height; pf->pitch = (((UINT)src->width * (fmt == 0 ? 2 : 4)) + 255) & ~255u; pf->px.resize((size_t)pf->pitch * src->height);
+      uint8_t* dd[4] = {pf->px.data(), nullptr, nullptr, nullptr}; int dl[4] = {(int)pf->pitch, 0, 0, 0}; sws_scale(sws, src->data, src->linesize, 0, src->height, dd, dl);
+      pf->t = tlBase + (pts - segIn);
+      { std::lock_guard<std::mutex> l(P->m); if (P->gen != myGen) { if (P->pool.size() < 8) P->pool.push_back(pf); else delete pf; return false; } P->q.push_back(pf); }
+      if (!firstDone) { firstDone = true; if (P->state == 1) P->state = 2; std::function<void(std::string)> rp; { std::lock_guard<std::mutex> l(P->m); rp.swap(P->loadReply); }
+        if (rp) { std::string msg; { std::lock_guard<std::mutex> l(P->m); msg = JW().b("ok", true).n("p", P->k).n("src", SRC_PL0 + P->k).n("dur", P->dur).n("fps", P->fps).n("w", P->w).n("h", P->h).b("audio", P->hasA).b("alpha", P->alpha).b("still", P->still).b("hw", P->hwUsed).t("codec", P->codec).done(); } rp(msg); } }
+      return false; };
+    auto handleAudio = [&](AVFrame* f) -> bool {
+      double pts = (f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp * av_q2d(as->time_base) : aNext + segIn - tlBase) - t0;
+      int maxOut = swr_get_out_samples(swr, f->nb_samples); std::vector<float> o((size_t)std::max(0, maxOut) * 2); uint8_t* op[1] = {(uint8_t*)o.data()};
+      int got = swr_convert(swr, op, maxOut, (const uint8_t**)f->extended_data, f->nb_samples); if (got <= 0) return false; o.resize((size_t)got * 2);
+      double fs = pts, fe = pts + got / 48000.0; bool end = fe >= segOut; size_t s0 = 0, s1 = (size_t)got;
+      if (fs < base) s0 = (size_t)std::min<double>(got, std::lround((base - fs) * 48000)); if (end) s1 = (size_t)std::max<double>(0, std::lround((segOut - fs) * 48000));
+      if (s1 > s0) { std::lock_guard<std::mutex> l(P->m); if (P->gen == myGen) { for (size_t s = s0 * 2; s < s1 * 2; s++) P->aq.push_back(o[s]); } aNext = tlBase + (fs + s1 / 48000.0 - segIn); }
+      if (!vc && !firstDone) { firstDone = true; if (P->state == 1) P->state = 2; std::function<void(std::string)> rp; { std::lock_guard<std::mutex> l(P->m); rp.swap(P->loadReply); }
+        if (rp) rp(JW().b("ok", true).n("p", P->k).n("src", SRC_PL0 + P->k).n("dur", P->dur).n("fps", 0).n("w", 0).n("h", 0).b("audio", true).b("alpha", false).b("still", false).b("hw", false).t("codec", P->codec).done()); }
+      return end; };
+    bool vEnd = false, aEnd = false;
+    if (!flushing) {
+      if (vc && pk->stream_index == vi) { if (avcodec_send_packet(vc, pk) >= 0) while (avcodec_receive_frame(vc, fr) >= 0) { if (handleVideo(fr)) vEnd = true; av_frame_unref(fr); } }
+      else if (ac && pk->stream_index == ai) { if (avcodec_send_packet(ac, pk) >= 0) while (avcodec_receive_frame(ac, af) >= 0) { if (handleAudio(af)) aEnd = true; av_frame_unref(af); } }
+      av_packet_unref(pk);
+    } else {
+      if (vc) { avcodec_send_packet(vc, nullptr); while (avcodec_receive_frame(vc, fr) >= 0) { handleVideo(fr); av_frame_unref(fr); } }
+      if (ac) { avcodec_send_packet(ac, nullptr); while (avcodec_receive_frame(ac, af) >= 0) { handleAudio(af); av_frame_unref(af); } }
+      vEnd = aEnd = true; }
+    bool segDone = flushing || ((!vc || vEnd) && (!ac || aEnd)) || (vEnd && !ac) || (aEnd && !vc);
+    if (segDone && !isStill) {
+      double segLen = (std::min(segOut, fdur > 0 ? fdur : segOut) - segIn); if (segLen <= 0 || segLen > 1e17) segLen = std::max(aNext, P->q.empty() ? 0.0 : P->q.back()->t + 1.0 / std::max(1.0, vfps)) - tlBase;
+      bool loop; { std::lock_guard<std::mutex> l(P->m); loop = P->endMode == 1 && P->gen == myGen; }
+      if (loop && segLen > 0.04) {   // nahtlos: gleich wieder vom IN-Punkt dekodieren, Zeitleiste läuft weiter
+        { std::lock_guard<std::mutex> l(P->m); if (ac) { double want = tlBase + segLen; long miss = std::lround((want - aNext) * 48000); if (miss > 0 && miss < 48000) for (long s = 0; s < miss * 2; s++) P->aq.push_back(0.f); } }
+        tlBase += segLen; aNext = tlBase; base = segIn; needSeek = true; eof = false; continue; }
+      { std::lock_guard<std::mutex> l(P->m); if (P->gen == myGen) P->decEnd = true; }
+    } else if (segDone && isStill) { std::lock_guard<std::mutex> l(P->m); if (P->gen == myGen) P->decEnd = true; }
+    if (flushing && !firstDone) { fail(vc ? "kein Bild dekodierbar" : "kein Ton dekodierbar"); break; }
+  }
+  av_frame_free(&fr); av_frame_free(&sw); av_frame_free(&af); av_packet_free(&pk); if (sws) sws_freeContext(sws); if (swr) swr_free(&swr);
+  if (vc) avcodec_free_context(&vc); if (ac) avcodec_free_context(&ac); if (hwDev) av_buffer_unref(&hwDev); avformat_close_input(&fc);
+}
+
+static void plClose(int k) {   // Faden beenden, Speicher freigeben (GPU-Teil im Takt-Faden)
+  Player* P = gPl[k]; if (!P) return; { std::lock_guard<std::mutex> l(P->m); P->stop = true; } P->cv.notify_all(); if (P->th.joinable()) P->th.join();
+  post([P, k] { flushGpu(); rel(P->yuv.r); rel(P->rgb.r); for (auto& u : P->up) rel(u); srvFree(P->srvY); srvFree(P->srvR);
+    for (PFrame* f : P->q) delete f; for (PFrame* f : P->pool) delete f; delete P->show; std::lock_guard<std::mutex> l(gPlM); if (gPl[k] == P) gPl[k] = nullptr; delete P; });
+}
+
+/* ---------- im Takt: sichtbar? Abspielkopf, Bild wählen, hochladen ---------- */
+struct Ovl { int src = SRC_BLACK; float a = 0, want = 0, rate = 4; };   // Overlay-Ebenen: Clips mit Alpha über Program, unter der Grafik
+static Ovl gOvl[2]; static std::mutex gOvlM;
+static float plVis(int src) {   // wie stark die Quelle gerade zu sehen ist (für Ton folgt Bild und Auto-Start)
+  float v = afvGain(src);
+  { std::lock_guard<std::mutex> l(gOvlM); for (auto& o : gOvl) if (o.src == src) v = std::max(v, o.a > 0 ? o.a : (o.want > 0 ? 0.001f : 0.f)); }
+  { std::lock_guard<std::mutex> l(gPipM); for (auto& p : gPip) if (p.src == src) v = std::max(v, p.want > 0 ? std::max(p.a, 0.001f) : p.a); }
+  return v; }
+static void takeTo(int to, int tr, double sec);   // in engine.cpp
+static std::atomic<uint64_t> gPlEv{0};   // zählt Ereignisse (Ende, NEXT), damit die Oberfläche nachfragt
+
+static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Takt weiter, passendes Bild auf die GPU
+  const double per = (double)gFpsD / gFpsN;
+  for (int k = 0; k < PL_N; k++) { Player* P = gPl[k]; if (!P) continue; int st = P->state; if (st == 0 || st == 1 || st == 6) continue;
+    int src = SRC_PL0 + k; bool on = plVis(src) > 0;
+    if (on && !P->wasOn && P->autoPlay && (st == 2 || st == 4)) { P->state = st = 3; }   // auf Sendung → läuft los (wie vMix „Auto Play“)
+    if (!on && P->wasOn && st != 5) { if (P->offAir == 1 && st == 3) P->state = st = 4; else if (P->offAir == 2) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->state = st = 2; P->cv.notify_all(); } }
+    if (!on && P->wasOn && st == 5 && P->offAir == 2) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->state = st = 2; P->cv.notify_all(); }
+    P->wasOn = on;
+    PFrame* pick = nullptr; bool ended = false;
+    { std::lock_guard<std::mutex> l(P->m);
+      if (st == 3) P->ph += per;
+      double eps = per * 0.5;
+      while (!P->q.empty() && P->q.front()->t <= P->ph + eps) { if (pick) { if (P->pool.size() < 8) P->pool.push_back(pick); else delete pick; } pick = P->q.front(); P->q.pop_front(); }
+      if (P->still && pick) { /* Standbild: bleibt */ }
+      if (st == 3 && !P->still) { double L = plSegLen(P); bool noMore = P->decEnd && P->q.empty() && !pick;
+        if (P->endMode != 1 && ((L > 0 && P->ph >= L - eps) || noMore)) ended = true;
+        else if (!pick && P->q.empty() && !P->decEnd) P->under++; }
+      P->cv.notify_all(); }
+    if (pick) { if (P->show) plFreeFrame(P, P->show); P->show = pick; }
+    if (ended) { P->state = 5; gPlEv++; int em = P->endMode, nx = P->nextSrc, tr = P->nextTr; double sec = P->nextSec; logf("Player %d: Ende (%s)", k + 1, em == 2 ? "NEXT" : em == 3 ? "STOP" : "HOLD");
+      if (em == 2 && nx != SRC_BLACK && nx != src && afvGain(src) > 0) takeTo(nx, tr, sec);
+      else if (em == 3 && gPgm.load() == src) takeTo(SRC_BLACK, tr, sec); }
+    // ---- Bild auf die GPU (nur wenn ein neues da ist) ----
+    if (!pick) continue; PFrame* f = pick;
+    if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upPitch != f->pitch) { flushGpu(); for (auto& u : P->up) rel(u); rel(P->yuv.r); rel(P->rgb.r);
+      if (P->srvY < 0) P->srvY = srvAlloc(); if (P->srvR < 0) P->srvR = srvAlloc(); if (P->srvY < 0 || P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); continue; }
+      if (f->fmt == 0) { mkTex(P->yuv, f->w / 2, f->h, P->srvY, -1, D3D12_RESOURCE_STATE_COPY_DEST); mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
+      else mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_COPY_DEST);
+      for (int s = 0; s < FRAMES; s++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_UPLOAD; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)f->pitch * f->h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), (void**)&P->up[s]); }
+      P->upFmt = f->fmt; P->upW = f->w; P->upH = f->h; P->upPitch = f->pitch; logf("Player %d: %dx%d %s", k + 1, f->w, f->h, f->fmt == 0 ? "YUV (GPU-Wandlung)" : "RGBA"); }
+    uint8_t* mp = nullptr; D3D12_RANGE none = {0, 0}; if (!P->up[fi] || FAILED(P->up[fi]->Map(0, &none, (void**)&mp))) continue; memcpy(mp, f->px.data(), f->px.size()); D3D12_RANGE wr = {0, f->px.size()}; P->up[fi]->Unmap(0, &wr);
+    Tex& T = f->fmt == 0 ? P->yuv : P->rgb; barrier(T.r, T.st, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = T.r; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION sl = {}; sl.pResource = P->up[fi]; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; sl.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)(f->fmt == 0 ? f->w / 2 : f->w), (UINT)f->h, 1, f->pitch};
+    cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr); barrier(T.r, T.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (f->fmt == 0) { barrier(P->rgb.r, P->rgb.st, D3D12_RESOURCE_STATE_RENDER_TARGET); draw(rtv(P->rgb.rtv), f->w, f->h, P->yuv.srv, psoYuv, 0, 0, 1, 1, 1, -1, (float)f->w); barrier(P->rgb.r, P->rgb.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
+    P->hasImg = true;
+  }
+}
+static Tex* plTex(int src) { Player* P = plOf(src); return P && P->hasImg && P->rgb.r ? &P->rgb : nullptr; }
+
+/* ---------- Ton der Player in die Summe (aus amixTick, gleicher Block) ---------- */
+static void plMix(float* M, int N) {
+  for (int k = 0; k < PL_N; k++) { Player* P = gPl[k]; if (!P || !P->hasA) continue; int st = P->state;
+    if (st != 3) { P->pkL *= 0.8f; P->pkR *= 0.8f; continue; }
+    float g = P->mute ? 0.f : P->vol.load(); if (P->afv) g *= std::min(1.f, plVis(SRC_PL0 + k));
+    size_t want = (size_t)N * 2, got = 0; float pl = 0, pr = 0;
+    { std::lock_guard<std::mutex> l(P->m); got = std::min(want, P->aq.size());
+      for (size_t s = 0; s < got; s += 2) { float a = P->aq[s] * g, b = P->aq[s + 1] * g; M[s] += a; M[s + 1] += b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
+      P->aq.erase(P->aq.begin(), P->aq.begin() + got); P->cv.notify_all(); }
+    if (got < want && !P->decEnd) P->aUnder++;
+    P->pkL = std::max(pl, P->pkL * 0.85f); P->pkR = std::max(pr, P->pkR * 0.85f); }
+}
+
+/* ---------- Overlay-Ebenen zeichnen (nach Bild-im-Bild, vor der Grafik) ---------- */
+static void ovlDraw(Tex& dst) {
+  static double last = 0; double now = qnow(), dt = last > 0 ? std::min(0.1, now - last) : 0; last = now;
+  std::lock_guard<std::mutex> l(gOvlM);
+  for (Ovl& O : gOvl) { float st = (float)(dt * O.rate); O.a = O.want > O.a ? std::min(O.want, O.a + st) : std::max(O.want, O.a - st); if (O.a <= 0.001f || O.src == SRC_BLACK) continue;
+    Tex* T = isPl(O.src) ? plTex(O.src) : nullptr; if (!T && O.src >= 0 && O.src < (int)gIn.size() && gIn[O.src]->hasImg) T = &gIn[O.src]->rgb; if (!T) continue;
+    float x, y, w, h; fit(T->w, T->h, dst.w, dst.h, x, y, w, h); draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, x, y, w, h, O.a, -1, 0); }
+}
+
+/* ---------- Steuerkanal ---------- */
+static std::string plInfo(Player* P, int k) {
+  static const char* SN[] = {"leer", "lädt", "bereit", "läuft", "pause", "ende", "fehler"}; static const char* EN[] = {"hold", "loop", "next", "stop"};
+  std::lock_guard<std::mutex> l(P->m); double L = plSegLen(P); auto db = [](float v) { return v > 1e-5f ? 20 * std::log10(v) : -100.0f; };
+  return JW().n("p", k).n("src", SRC_PL0 + k).t("state", SN[std::max(0, std::min(6, P->state.load()))]).t("file", P->file).n("pos", std::lround(std::fmod(P->ph, L > 0 && P->endMode == 1 ? L : 1e18) * 1000) / 1000.0)
+    .n("len", std::lround(L * 1000) / 1000.0).n("dur", P->dur).n("in", P->in).n("out", P->out).t("end", EN[std::max(0, std::min(3, P->endMode))]).n("next", P->nextSrc).n("w", P->w).n("h", P->h).n("fps", P->fps)
+    .b("audio", P->hasA).b("alpha", P->alpha).b("still", P->still).b("hw", P->hwUsed).t("codec", P->codec).n("vol", std::lround(db(P->vol) * 10) / 10.0).b("mute", P->mute).b("afv", P->afv).b("auto", P->autoPlay).n("offair", P->offAir)
+    .n("under", (double)P->under).n("aunder", (double)P->aUnder).n("vis", std::lround(plVis(SRC_PL0 + k) * 100) / 100.0).n("L", std::lround(db(P->pkL))).n("R", std::lround(db(P->pkR))).t("error", P->err).done(); }
+static void plApply(Player* P, const JObj& o) {   // Einstellungen übernehmen (unter P->m aufrufen)
+  if (o.count("in")) P->in = std::max(0.0, jnum(o, "in", 0)); if (o.count("out")) P->out = std::max(0.0, jnum(o, "out", 0));
+  std::string e = jstr(o, "end"); if (!e.empty()) P->endMode = e == "loop" ? 1 : e == "next" ? 2 : e == "stop" ? 3 : 0;
+  if (o.count("loop") && jnum(o, "loop", 0)) P->endMode = 1;
+  if (o.count("next")) P->nextSrc = (int)jnum(o, "next", SRC_BLACK); if (o.count("tr")) P->nextTr = (int)jnum(o, "tr", 1); if (o.count("sec")) P->nextSec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.5)));
+  if (o.count("vol")) P->vol = (float)std::pow(10.0, std::max(-90.0, std::min(12.0, jnum(o, "vol", 0))) / 20); if (o.count("mute")) P->mute = jnum(o, "mute", 0) != 0; if (o.count("afv")) P->afv = jnum(o, "afv", 1) != 0;
+  if (o.count("auto")) P->autoPlay = jnum(o, "auto", 1) != 0; if (o.count("offair")) P->offAir = std::max(0, std::min(2, (int)jnum(o, "offair", 2))); if (o.count("hw")) P->hw = jnum(o, "hw", 1) != 0; }
+static std::string plHandle(const std::string& c, const JObj& o, std::function<void(std::string)> reply) {
+  JW r; r.b("ok", true);
+  std::unique_lock<std::mutex> plLock(gPlM);   // Player werden im Takt-Faden gelöscht – solange wir lesen, bleibt jeder gültig
+  if (c == "pllist") { std::string a = "["; bool f = true; for (int k = 0; k < PL_N; k++) { Player* P = gPl[k]; if (!P) continue; if (!f) a += ","; f = false; a += plInfo(P, k); }
+    return r.k("list").raw(a + "]").n("ev", (double)gPlEv).b("ffmpeg", ffAvailable()).n("program", gPgm).n("preview", gPvw).done(); }
+  int k = (int)jnum(o, "p", -1);
+  if (c == "plload") {   // Datei in Player k laden (k = -1: freien nehmen); Antwort kommt, wenn das erste Bild da ist
+    plLock.unlock();   // Laden wartet ggf. auf den Takt-Faden, der selbst gPlM braucht
+    if (!ffAvailable()) return JW().b("ok", false).t("error", "Player-Bausteine (FFmpeg) fehlen in dieser App-Version").done();
+    std::string file = jstr(o, "file"); if (file.empty()) return JW().b("ok", false).t("error", "keine Datei").done();
+    { std::wstring wf; int n = MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, nullptr, 0); wf.resize(n > 0 ? n - 1 : 0); if (n > 0) MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, &wf[0], n); if (GetFileAttributesW(wf.c_str()) == INVALID_FILE_ATTRIBUTES) return JW().b("ok", false).t("error", "Datei nicht gefunden").done(); }
+    if (k < 0) { for (int q = 0; q < PL_N; q++) if (!gPl[q]) { k = q; break; } if (k < 0) return JW().b("ok", false).t("error", "alle 16 Player belegt").done(); }
+    if (k >= PL_N) return JW().b("ok", false).t("error", "Player 0–15").done();
+    if (gPl[k]) { std::mutex mm; std::condition_variable cv; bool d = false; Player* old = gPl[k]; { std::lock_guard<std::mutex> l(old->m); old->stop = true; } old->cv.notify_all(); if (old->th.joinable()) old->th.join();
+      post([&, old, k] { flushGpu(); rel(old->yuv.r); rel(old->rgb.r); for (auto& u : old->up) rel(u); srvFree(old->srvY); srvFree(old->srvR); for (PFrame* f : old->q) delete f; for (PFrame* f : old->pool) delete f; delete old->show; { std::lock_guard<std::mutex> l(gPlM); if (gPl[k] == old) gPl[k] = nullptr; } delete old; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
+      std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(5), [&] { return d; }); }
+    Player* P = new Player(); P->k = k; P->file = file; plApply(P, o); P->state = 1; P->loadReply = reply;
+    { std::lock_guard<std::mutex> l(gPlM); gPl[k] = P; } P->th = std::thread(plDecode, P); logf("Player %d: lade %s", k + 1, file.c_str());
+    std::thread([P] { Sleep(15000); std::function<void(std::string)> rp; { std::lock_guard<std::mutex> l(P->m); rp.swap(P->loadReply); } if (rp) rp(JW().b("ok", false).t("error", "Laden dauert zu lange").done()); }).detach();
+    return ""; }
+  if (k < 0 || k >= PL_N || !gPl[k]) return JW().b("ok", false).t("error", "Player nicht geladen").done();
+  Player* P = gPl[k];
+  if (c == "plplay") { int st = P->state; if (st == 5) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->cv.notify_all(); } if (st >= 2 && st <= 5) P->state = 3; return r.done(); }
+  if (c == "plpause") { if (P->state == 3) P->state = 4; return r.done(); }
+  if (c == "plcue") { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->seekTo = -1; if (P->state != 6) P->state = 2; P->cv.notify_all(); return r.done(); }
+  if (c == "plseek") { double t = std::max(0.0, jnum(o, "t", 0)); std::lock_guard<std::mutex> l(P->m); double L = plSegLen(P); if (L > 0) t = std::min(t, L); P->seekTo = P->in + t; P->ph = t; P->gen++; if (P->state == 5) P->state = 4; P->cv.notify_all(); return r.done(); }
+  if (c == "plset") { std::lock_guard<std::mutex> l(P->m); bool reseek = o.count("in") || o.count("out"); plApply(P, o); if (reseek && P->state == 2) { P->gen++; P->ph = 0; } P->cv.notify_all(); return r.done(); }
+  if (c == "plclose") { plLock.unlock(); plClose(k); return r.done(); }
+  return JW().b("ok", false).t("error", "unbekannter Player-Befehl").done();
+}

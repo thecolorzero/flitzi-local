@@ -245,7 +245,8 @@ async function gfxOpen(cfg) {
 /* ---------- Stream + Aufnahme: Maschine → Pipe (UYVY) → ffmpeg (NVENC, sonst Media Foundation) ----------
    ffmpeg (LGPL-Build von BtbN) wird beim ersten Mal nach %APPDATA%/Flitzi Local/ffmpeg geladen. Stream-Schlüssel landen nie im Protokoll. */
 const FF = { busy: null }; const STR = new Map(); let strN = 0;
-function ffExe() { const f = path.join(app.getPath('userData'), 'ffmpeg', 'bin', 'ffmpeg.exe'); return fs.existsSync(f) ? f : null; }
+function ffExe() { const b = path.join(__dirname, 'engine', 'ffmpeg.exe'); if (fs.existsSync(b)) return b;   // mitgeliefert (offline-fest, gleiche Version wie der Player)
+  const f = path.join(app.getPath('userData'), 'ffmpeg', 'bin', 'ffmpeg.exe'); return fs.existsSync(f) ? f : null; }
 function ffGet() { if (ffExe()) return Promise.resolve(ffExe()); if (FF.busy) return FF.busy;
   FF.busy = new Promise((ok, no) => { const https = require('https'); const zip = path.join(app.getPath('temp'), 'flitzi-ffmpeg.zip'), dir = path.join(app.getPath('userData'), 'ffmpeg-tmp');
     const get = (u, n) => https.get(u, { headers: { 'User-Agent': 'Flitzi-Local' } }, res => { if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && n < 6) { res.resume(); return get(res.headers.location, n + 1); }

@@ -32,14 +32,25 @@ jobs:
           npx --yes node-gyp@11 rebuild --target=$EV --arch=x64 --dist-url=https://electronjs.org/headers
           cp build/Release/fzengine.node ../fzengine.node
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Videomaschine als eigener Prozess bauen (C++/Direct3D 12)
+      - name: FFmpeg 8.1 (LGPL, geteilte Bibliotheken) für den Medien-Player der Maschine
+        shell: pwsh
+        run: |
+          $u = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip'
+          Invoke-WebRequest -Uri $u -OutFile "$env:RUNNER_TEMP\ffs.zip"
+          Expand-Archive "$env:RUNNER_TEMP\ffs.zip" -DestinationPath "$env:RUNNER_TEMP\ffsx" -Force
+          $d = Get-ChildItem "$env:RUNNER_TEMP\ffsx" -Directory | Select-Object -First 1; Move-Item $d.FullName "$env:RUNNER_TEMP\ffs"
+          Get-ChildItem "$env:RUNNER_TEMP\ffs\bin" | Select-Object Name, Length
+      - name: Videomaschine als eigener Prozess bauen (C++/Direct3D 12, Medien-Player mit FFmpeg)
         working-directory: engine
         shell: cmd
         run: |
-          cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE /I..\app\native\macadam\decklink\Win\include src\engine.cpp ..\app\native\macadam\decklink\Win\include\DeckLinkAPI_i.c /Fe:flitzi-engine.exe /link d3d12.lib dxgi.lib d3dcompiler.lib avrt.lib winmm.lib ole32.lib oleaut32.lib user32.lib gdi32.lib
+          set FFS=%RUNNER_TEMP%\ffs
+          cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE /I..\app\native\macadam\decklink\Win\include /I%FFS%\include src\engine.cpp ..\app\native\macadam\decklink\Win\include\DeckLinkAPI_i.c /Fe:flitzi-engine.exe /link /LIBPATH:%FFS%\lib d3d12.lib dxgi.lib d3dcompiler.lib avrt.lib winmm.lib ole32.lib oleaut32.lib user32.lib gdi32.lib avformat.lib avcodec.lib avutil.lib swscale.lib swresample.lib delayimp.lib /DELAYLOAD:avformat-62.dll /DELAYLOAD:avcodec-62.dll /DELAYLOAD:avutil-60.dll /DELAYLOAD:swscale-9.dll /DELAYLOAD:swresample-6.dll
           if errorlevel 1 exit /b 1
           flitzi-engine.exe --test
           if errorlevel 1 exit /b 1
+          copy /Y %FFS%\bin\*.dll . >nul
+          copy /Y %FFS%\bin\ffmpeg.exe . >nul
       - name: Encoder-Test (Maschine → Pipe → ffmpeg)
         working-directory: engine
         shell: pwsh
@@ -48,6 +59,10 @@ jobs:
         working-directory: engine
         shell: pwsh
         run: node test/app-path-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
+      - name: Medien-Player der Maschine (laden, Takt, Ton, HOLD/LOOP/NEXT, Alpha-Overlay)
+        working-directory: engine
+        shell: pwsh
+        run: node test/player-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
       - name: Flitzi-Server dazulegen
         shell: pwsh
         run: |
@@ -63,7 +78,7 @@ jobs:
           cp main.js preload.js decklink.js ptz.js osc.js icon.ico icon.png LIESMICH.md ../stage/
           if [ "$GITHUB_REF_NAME" != "main" ]; then echo "https://${GITHUB_REF_NAME}-titler-core.cihan-hazar.workers.dev" > ../stage/vorschau-quelle.txt; fi
           cp native/macadam.node native/fzengine.node ../stage/native/
-          mkdir -p ../stage/engine && cp ../engine/flitzi-engine.exe ../stage/engine/
+          mkdir -p ../stage/engine && cp ../engine/flitzi-engine.exe ../engine/*.dll ../engine/ffmpeg.exe ../stage/engine/   # Maschine + FFmpeg (Player, Stream, Aufnahme – auch ohne Internet)
           node -e "const p=require('./package.json'); delete p.devDependencies; delete p.scripts; require('fs').writeFileSync('../stage/package.json', JSON.stringify(p,null,2))"
           EV=$(node -p "require('./node_modules/electron/package.json').version")
           npx @electron/packager ../stage "Flitzi Local" --platform=win32 --arch=x64 --out=out --overwrite --icon=icon.ico \

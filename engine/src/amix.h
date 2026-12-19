@@ -7,12 +7,12 @@
 static const int MIX_G = 4, MIX_A = 4, BUS_G0 = 9001, BUS_A0 = 9101;   // Ziele für Ducking: Gruppen 9001–9004, Aux 9101–9104
 /* Kanal: Eingangsstufe (Trim, Phase, Mono/Stereo) → Kanalzug → Pan → Fader. vca/mgMute kommen von VCA und Mute-Gruppen der Oberfläche. */
 struct ChanCfg { fzdsp::StripCfg fx; int group = -1; float send[MIX_A] = {-90, -90, -90, -90}; bool pre[MIX_A] = {}; std::string name; int ver = 0;
-  float trim = 0; bool phase = false; int mode = 0; float pan = 0; float vca = 0; bool mgMute = false; };   // mode: 0 Stereo, 1 Mono (L+R), 2 nur links, 3 nur rechts
+  float trim = 0; bool phase = false; int mode = 0; float pan = 0; float vca = 0; bool mgMute = false; bool am = false; };   // am: im Automix (Dugan-Prinzip)   // mode: 0 Stereo, 1 Mono (L+R), 2 nur links, 3 nur rechts
 /* Aux: normale Mischung aus Sends oder N-1 (alles außer einer Quelle). n1mode 0 = wie Sendung (folgt den Fadern), 1 = eigene Mischung aus den Sends.
    Alle Aux-Wege werden vor dem Laufzeitausgleich abgegriffen (Rückwege ohne Bildverzögerung). talk = Talkback der Regie auf diesen Weg. */
 struct AuxCfg { std::string name; int n1 = -999; int n1mode = 0; bool on = true; float gainDb = 0; bool talk = false; fzdsp::StripCfg fx; int ver = 0; };
 struct GrpCfg { std::string name; bool on = true; float gainDb = 0; bool mute = false; fzdsp::StripCfg fx; int ver = 0; };
-struct Chan { fzdsp::Strip st; int ver = -1; std::vector<float> pre, post, preNC, postNC; fzdsp::Delay pad; bool used = false; float duck = 1; double lvl = 0, lvlL = 0, lvlR = 0, lvlIn = 0; int lat = 0; };   // NC = ohne Laufzeitausgleich (für Aux/N-1)
+struct Chan { fzdsp::Strip st; int ver = -1; std::vector<float> pre, post, preNC, postNC; fzdsp::Delay pad; bool used = false; float duck = 1, amG = 1; double amE = 0; bool am = false; double lvl = 0, lvlL = 0, lvlR = 0, lvlIn = 0; int lat = 0; };   // NC = ohne Laufzeitausgleich (für Aux/N-1)
 struct Bus { fzdsp::Strip st; int ver = -1; std::vector<float> buf; double lvl = 0, lvlL = 0, lvlR = 0; float duck = 1; int lat = 0; fzdsp::Limiter safe; float grSafe = 0; };
 static std::mutex gMixM;
 static std::map<int, ChanCfg> gChanCfg; static GrpCfg gGrpCfg[MIX_G]; static AuxCfg gAuxCfg[MIX_A]; static fzdsp::MasterCfg gMasterCfg; static int gMasterVer = 0;
@@ -36,16 +36,16 @@ static void busIn(int src, const float* raw, int N, float gain) {
   Chan& C = gChan[src]; C.used = true; size_t n2 = (size_t)N * 2; int g = -1; float trim = 0, pan = 0, vca = 0; bool ph = false, mg = false; int mode = 0;
   { std::lock_guard<std::mutex> l(gMixM); auto it = gChanCfg.find(src); if (it != gChanCfg.end()) { const ChanCfg& cf = it->second;
       if (cf.ver != C.ver) { C.st.cfg = cf.fx; C.st.prep(); C.ver = cf.ver; C.lat = fzdsp::stripLatency(C.st.cfg, gRnnAvail()); C.st.lat = C.lat; }
-      g = cf.group; trim = cf.trim; ph = cf.phase; mode = cf.mode; pan = cf.pan; vca = cf.vca; mg = cf.mgMute; } }
+      g = cf.group; trim = cf.trim; ph = cf.phase; mode = cf.mode; pan = cf.pan; vca = cf.vca; mg = cf.mgMute; C.am = cf.am; } else C.am = false; }
   // Eingangsstufe: Trim, Phase, Mono/Stereo
   C.pre.assign(raw, raw + n2); float tg = fzdsp::db2g(trim) * (ph ? -1.f : 1.f); double li = 0;
   for (int i = 0; i < N; i++) { float a = C.pre[2 * i], b = C.pre[2 * i + 1]; if (mode == 1) a = b = (a + b) * 0.5f; else if (mode == 2) b = a; else if (mode == 3) a = b; a *= tg; b *= tg; C.pre[2 * i] = a; C.pre[2 * i + 1] = b; li = std::max(li, (double)std::max(std::fabs(a), std::fabs(b))); }
   C.lvlIn = std::max(li, C.lvlIn * 0.85);
   C.st.process(C.pre.data(), N, C.lat);   // Kanalzug ohne Ausgleich
-  C.preNC = C.pre;
+  C.preNC = C.pre; { double e = 0; for (float v : C.preNC) e += (double)v * v; e /= std::max<size_t>(1, n2); C.amE = std::max(e, C.amE * 0.6); }   // Energie für den Automix
   int pathLat = C.lat + (g >= 0 && g < MIX_G ? gGrp[g].lat : 0); C.pad.set(gMasterCfg.latComp ? std::max(0, gLatMax - pathLat) : 0);   // Laufzeitausgleich: nur für die Sendung
   for (int i = 0; i < N; i++) C.pad.run(C.pre[2 * i], C.pre[2 * i + 1]);
-  float gl = std::min(1.f, 1.f - pan), gr = std::min(1.f, 1.f + pan), G = gain * C.duck * fzdsp::db2g(vca) * (mg ? 0.f : 1.f);   // Pan/Balance: Mitte = unverändert
+  float gl = std::min(1.f, 1.f - pan), gr = std::min(1.f, 1.f + pan), G = gain * C.duck * fzdsp::db2g(vca) * (mg ? 0.f : 1.f) * (C.am ? C.amG : 1.f);   // Pan/Balance: Mitte = unverändert
   C.post.resize(n2); C.postNC.resize(n2); double lv = 0, lr = 0;
   for (int i = 0; i < N; i++) { C.post[2 * i] = C.pre[2 * i] * G * gl; C.post[2 * i + 1] = C.pre[2 * i + 1] * G * gr; C.postNC[2 * i] = C.preNC[2 * i] * G * gl; C.postNC[2 * i + 1] = C.preNC[2 * i + 1] * G * gr;
     lv = std::max(lv, (double)std::fabs(C.post[2 * i])); lr = std::max(lr, (double)std::fabs(C.post[2 * i + 1])); }
@@ -72,6 +72,10 @@ static void busFinish(float* M, int N, float masterFader) {
     int g = cf ? cf->group : -1; float* dst = g >= 0 && g < MIX_G && gGrpCfg[g].on ? gGrp[g].buf.data() : M; for (size_t k = 0; k < n2; k++) dst[k] += C.post[k];
     if (kv.first != gTalkSrc) for (size_t k = 0; k < n2; k++) gN1sum[k] += C.postNC[k];   // N-1 „wie Sendung“: ohne Laufzeitausgleich; das Talkback-Mikro nie
     if (cf) for (int a = 0; a < MIX_A; a++) { if (cf->send[a] <= -89) continue; if (gAuxCfg[a].n1 == kv.first) continue;   /* N-1: die Gegenstelle nie in ihren eigenen Rückweg */ float sg = fzdsp::db2g(cf->send[a]); const std::vector<float>& s = cf->pre[a] ? C.preNC : C.postNC; for (size_t k = 0; k < n2; k++) gAux[a].buf[k] += s[k] * sg; } }
+  // Automix (Dugan-Prinzip): die Mikros im Automix teilen sich eine feste Gesamtverstärkung nach ihrem Anteil an der Energie.
+  // Wer spricht, ist offen; alle anderen gehen zurück. Bei Stille bekommen alle denselben Anteil (kein Pumpen, kein Rauschteppich-Sprung).
+  { double sum = 0; int n = 0; for (auto& kv : gChan) if (kv.second.am) { sum += kv.second.amE; n++; }
+    for (auto& kv : gChan) { Chan& C = kv.second; if (!C.am) { C.amG = 1; continue; } double w = sum > 1e-7 ? C.amE / sum : 1.0 / std::max(1, n); float tg = (float)std::sqrt(std::max(1e-6, w)); C.amG += (tg - C.amG) * (tg > C.amG ? 0.6f : 0.25f); } }
   // Gruppen: eigener Kanalzug, dann auf den Master
   for (int g = 0; g < MIX_G; g++) { Bus& B = gGrp[g]; if (!gGrpCfg[g].on) continue; B.st.process(B.buf.data(), N, B.lat); float gg = gGrpCfg[g].mute ? 0.f : fzdsp::db2g(gGrpCfg[g].gainDb) * B.duck; double lv = 0, lr = 0; for (size_t k = 0; k < n2; k++) { B.buf[k] *= gg; M[k] += B.buf[k]; double v = std::fabs(B.buf[k]); if (k & 1) lr = std::max(lr, v); else lv = std::max(lv, v); } B.lvl = std::max(std::max(lv, lr), B.lvl * 0.85); B.lvlL = std::max(lv, B.lvlL * 0.85); B.lvlR = std::max(lr, B.lvlR * 0.85); }
   // Ducking: wer spricht, pegelt seine Ziele leiser (wirkt ab dem nächsten Takt – 20 ms, unhörbar)
@@ -139,7 +143,7 @@ static std::string mixHandle(const std::string& cmd, const JObj& o) {
     auto s = o.find("send"); if (s != o.end()) for (size_t a = 0; a < s->second.a.size() && a < MIX_A; a++) C.send[a] = (float)std::max(-90.0, std::min(10.0, s->second.a[a]));
     auto p = o.find("pre"); if (p != o.end()) for (size_t a = 0; a < p->second.a.size() && a < MIX_A; a++) C.pre[a] = p->second.a[a] != 0;
     auto F = [&](const char* k, float& v, double lo, double hi) { if (o.count(k)) v = (float)std::max(lo, std::min(hi, jnum(o, k, v))); };
-    F("trim", C.trim, -24, 24); F("pan", C.pan, -1, 1); F("vca", C.vca, -90, 12); if (o.count("phase")) C.phase = jnum(o, "phase", 0) != 0; if (o.count("mode")) C.mode = std::max(0, std::min(3, (int)jnum(o, "mode", 0))); if (o.count("mgMute")) C.mgMute = jnum(o, "mgMute", 0) != 0;
+    F("trim", C.trim, -24, 24); if (o.count("am")) C.am = jnum(o, "am", 0) != 0; F("pan", C.pan, -1, 1); F("vca", C.vca, -90, 12); if (o.count("phase")) C.phase = jnum(o, "phase", 0) != 0; if (o.count("mode")) C.mode = std::max(0, std::min(3, (int)jnum(o, "mode", 0))); if (o.count("mgMute")) C.mgMute = jnum(o, "mgMute", 0) != 0;
     if (o.count("name")) C.name = jstr(o, "name"); C.ver++; return JW().b("ok", true).n("src", src).n("lat", fzdsp::stripLatency(C.fx, gRnnAvail())).done(); }
   if (cmd == "bus") {   // bus: 9001–9004 Gruppe, 9101–9104 Aux; name, on, gain, mute, n1, Filter-Felder flach (nicht „id“ – das ist die Auftragsnummer des Steuerkanals)
     int id = (int)jnum(o, "bus", 0); std::lock_guard<std::mutex> l(gMixM);
@@ -163,8 +167,8 @@ static std::string mixHandle(const std::string& cmd, const JObj& o) {
   if (cmd == "spec") { std::lock_guard<std::mutex> l(gMixM); int s2 = (int)jnum(o, "src", -999); if (s2 != gSpecSrc) { gSpecSrc = s2; gSpecBuf.clear(); gSpec.clear(); }
     std::string a = "["; for (size_t k = 0; k < gSpec.size(); k++) { if (k) a += ","; a += std::to_string((int)std::lround(gSpec[k])); } return JW().b("ok", true).n("src", gSpecSrc).k("spec").raw(a + "]").done(); }
   if (cmd == "mixstate") { std::lock_guard<std::mutex> l(gMixM); std::string a = "["; bool f = true;
-    for (auto& kv : gChan) { const Chan& C = kv.second; auto it = gChanCfg.find(kv.first); if (!f) a += ","; f = false; JW w; w.n("src", kv.first).n("lvl", db(C.lvl)).n("lvlL", db(C.lvlL)).n("lvlR", db(C.lvlR)).n("in", db(C.lvlIn)).n("gate", C.st.grGate).n("deess", C.st.grDe).n("comp", C.st.grComp).n("lim", C.st.grLim).n("duck", db(C.duck)).n("lat", C.lat);
-      if (it != gChanCfg.end()) { const ChanCfg& c = it->second; w.t("name", c.name).n("group", c.group).n("trim", c.trim).b("phase", c.phase).n("mode", c.mode).n("pan", c.pan).n("vca", c.vca).b("mgMute", c.mgMute); std::string s = "[", p = "["; for (int q = 0; q < MIX_A; q++) { if (q) { s += ","; p += ","; } s += jn(c.send[q]); p += c.pre[q] ? "true" : "false"; } w.k("send").raw(s + "]").k("pre").raw(p + "]").k("fx").raw(stripJson(c.fx)); }
+    for (auto& kv : gChan) { const Chan& C = kv.second; auto it = gChanCfg.find(kv.first); if (!f) a += ","; f = false; JW w; w.n("src", kv.first).n("lvl", db(C.lvl)).n("lvlL", db(C.lvlL)).n("lvlR", db(C.lvlR)).n("in", db(C.lvlIn)).n("gate", C.st.grGate).n("deess", C.st.grDe).n("comp", C.st.grComp).n("lim", C.st.grLim).n("duck", db(C.duck)).n("lat", C.lat).n("amG", C.am ? db(C.amG) : 0);
+      if (it != gChanCfg.end()) { const ChanCfg& c = it->second; w.t("name", c.name).n("group", c.group).n("trim", c.trim).b("phase", c.phase).n("mode", c.mode).n("pan", c.pan).n("vca", c.vca).b("mgMute", c.mgMute).b("am", c.am); std::string s = "[", p = "["; for (int q = 0; q < MIX_A; q++) { if (q) { s += ","; p += ","; } s += jn(c.send[q]); p += c.pre[q] ? "true" : "false"; } w.k("send").raw(s + "]").k("pre").raw(p + "]").k("fx").raw(stripJson(c.fx)); }
       a += w.done(); }
     std::string g = "["; for (int q = 0; q < MIX_G; q++) { if (q) g += ","; g += JW().n("id", BUS_G0 + q).t("name", gGrpCfg[q].name).b("on", gGrpCfg[q].on).n("gain", gGrpCfg[q].gainDb).b("mute", gGrpCfg[q].mute).n("lvl", db(gGrp[q].lvl)).n("lvlL", db(gGrp[q].lvlL)).n("lvlR", db(gGrp[q].lvlR)).n("comp", gGrp[q].st.grComp).n("duck", db(gGrp[q].duck)).k("fx").raw(stripJson(gGrpCfg[q].fx)).done(); }
     std::string x = "["; for (int q = 0; q < MIX_A; q++) { if (q) x += ","; x += JW().n("id", BUS_A0 + q).t("name", gAuxCfg[q].name).b("on", gAuxCfg[q].on).n("gain", gAuxCfg[q].gainDb).n("n1", gAuxCfg[q].n1).n("n1mode", gAuxCfg[q].n1mode).b("talk", gAuxCfg[q].talk).n("lvl", db(gAux[q].lvl)).n("lvlL", db(gAux[q].lvlL)).n("lvlR", db(gAux[q].lvlR)).n("safe", gAux[q].grSafe).k("fx").raw(stripJson(gAuxCfg[q].fx)).done(); }

@@ -75,6 +75,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   ok(ch(S, 1000).lvl < -27 && ch(S, 1000).lvl > -33, 'VCA −10 dB (' + ch(S, 1000).lvl + ')');
   await call({ c: 'strip', src: 1000, vca: 0, mgMute: 1 }); await sleep(800); S = await st(); ok(ch(S, 1000).lvl < -80, 'Mute-Gruppe schaltet stumm');
   await call({ c: 'strip', src: 1000, mgMute: 0 });
+  await call({ c: 'strip', src: 1000, am: 1 }); await sleep(800); S = await st(); ok(ch(S, 1000).am === true && Math.abs(ch(S, 1000).amG) < 0.5, 'Automix: ein einzelnes Mikro bekommt die volle Verstärkung (' + ch(S, 1000).amG + ' dB)'); await call({ c: 'strip', src: 1000, am: 0 });
 
   // Effekte laufen ohne Absturz
   await call({ c: 'audio', tone: true }); for (const fx of [1, 2, 3, 4, 5, 6, 7]) { await call({ c: 'strip', src: 1000, fx, pitchSemi: 5, fxAmt: 0.6 }); await sleep(300); } S = await st(); ok(ch(S, 1000).lvl > -60, 'Stimmeffekte (Tonhöhe, Comic, Riese, Roboter, Telefon, Halle, Megafon) laufen');

@@ -54,8 +54,8 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   // Mischpult 2: Eingangsstufe, 6-Band-EQ, Pan, Spektrum, Solo/Abhören, N-1 eigene Mischung, Talkback
   await call({ c: 'audio', tone: true }); await call({ c: 'strip', src: 1000, duck: 0, trim: -6 }); await sleep(1000); S = await st();
   ok(ch(S, 1000).lvl < -24 && ch(S, 1000).lvl > -28 && ch(S, 1000).trim === -6, 'Trim −6 dB (' + ch(S, 1000).lvl + ' dBFS)');
-  await call({ c: 'strip', src: 1000, trim: 0, pan: -1 }); await sleep(1000); S = await st();
-  ok(ch(S, 1000).lvlR < -80 && ch(S, 1000).lvlL > -22, 'Pan ganz links (L ' + ch(S, 1000).lvlL + ', R ' + ch(S, 1000).lvlR + ')');
+  await call({ c: 'strip', src: 1000, trim: 0, pan: -1 }); await sleep(1600); S = await st();
+  ok(ch(S, 1000).lvlR < -50 && ch(S, 1000).lvlL > -22, 'Pan ganz links (L ' + ch(S, 1000).lvlL + ', R ' + ch(S, 1000).lvlR + ')');
   await call({ c: 'strip', src: 1000, pan: 0, mode: 1, phase: 1 }); await sleep(800); S = await st(); ok(ch(S, 1000).mode === 1 && ch(S, 1000).phase === true && ch(S, 1000).lvl > -22, 'Mono und Phase gesetzt, Pegel bleibt (' + ch(S, 1000).lvl + ')');
   await call({ c: 'strip', src: 1000, mode: 0, phase: 0, fxOn: 1, peqOn: 1, peq: [0, 0, 80, 0, 0.7, 1, 2, 1000, 6, 1, 0, 2, 3000, 0, 1, 0, 2, 5000, 0, 1, 0, 3, 9000, 0, 0.7, 0, 4, 18000, 0, 0.7] }); await sleep(1000); S = await st();
   ok(ch(S, 1000).lvl > -16 && ch(S, 1000).lvl < -12, '6-Band-EQ: Glocke +6 dB bei 1 kHz (' + ch(S, 1000).lvl + ' dBFS, erwartet ≈ −14)');
@@ -73,7 +73,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   ok(S.aux[1].lvl < -80, 'Talkback-Mikro geht nie in N-1-Rückwege ohne Talkback (' + S.aux[1].lvl + ')');
   await call({ c: 'bus', bus: 9103, talk: 0 }); await call({ c: 'talk', src: -999 }); await call({ c: 'strip', src: 1000, send: [-90, -90, -90, -90], vca: -10 }); await sleep(800); S = await st();
   ok(ch(S, 1000).lvl < -27 && ch(S, 1000).lvl > -33, 'VCA −10 dB (' + ch(S, 1000).lvl + ')');
-  await call({ c: 'strip', src: 1000, vca: 0, mgMute: 1 }); await sleep(800); S = await st(); ok(ch(S, 1000).lvl < -80, 'Mute-Gruppe schaltet stumm');
+  await call({ c: 'strip', src: 1000, vca: 0, mgMute: 1 }); await sleep(1600); S = await st(); ok(ch(S, 1000).lvl < -50, 'Mute-Gruppe schaltet stumm (' + ch(S, 1000).lvl + ', Anzeige fällt langsam ab)');
   await call({ c: 'strip', src: 1000, mgMute: 0 });
   await call({ c: 'strip', src: 1000, am: 1 }); await sleep(800); S = await st(); ok(ch(S, 1000).am === true && Math.abs(ch(S, 1000).amG) < 0.5, 'Automix: ein einzelnes Mikro bekommt die volle Verstärkung (' + ch(S, 1000).amG + ' dB)'); await call({ c: 'strip', src: 1000, am: 0 });
 

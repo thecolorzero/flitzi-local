@@ -177,9 +177,11 @@ static void plDecode(Player* P) {
 }
 
 static void plClose(int k) {   // Faden beenden, Speicher freigeben (GPU-Teil im Takt-Faden)
-  Player* P = gPl[k]; if (!P) return; { std::lock_guard<std::mutex> l(P->m); P->stop = true; } P->cv.notify_all(); if (P->th.joinable()) P->th.join();
-  post([P, k] { flushGpu(); rel(P->yuv.r); rel(P->rgb.r); for (auto& u : P->up) rel(u); srvFree(P->srvY); srvFree(P->srvR);
-    for (PFrame* f : P->q) delete f; for (PFrame* f : P->pool) delete f; delete P->show; std::lock_guard<std::mutex> l(gPlM); if (gPl[k] == P) gPl[k] = nullptr; delete P; });
+  // Sofort aus der Liste nehmen (unter gPlM): ein gleich danach folgendes Laden in denselben Platz sieht den alten Player nicht mehr
+  // und gibt ihn nicht ein zweites Mal frei (Dauertest 19.12.: Schließen + Neuladen → doppeltes Freigeben → Absturz).
+  Player* P; { std::lock_guard<std::mutex> l(gPlM); P = gPl[k]; gPl[k] = nullptr; } if (!P) return; { std::lock_guard<std::mutex> l(P->m); P->stop = true; } P->cv.notify_all(); if (P->th.joinable()) P->th.join();
+  post([P] { flushGpu(); rel(P->yuv.r); rel(P->rgb.r); for (auto& u : P->up) rel(u); srvFree(P->srvY); srvFree(P->srvR);
+    for (PFrame* f : P->q) delete f; for (PFrame* f : P->pool) delete f; delete P->show; delete P; });
 }
 
 /* ---------- im Takt: sichtbar? Abspielkopf, Bild wählen, hochladen ---------- */

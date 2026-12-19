@@ -116,11 +116,13 @@ static void plDecode(Player* P) {
       bool is709 = src->colorspace == AVCOL_SPC_BT709 || (src->colorspace == AVCOL_SPC_UNSPECIFIED && src->height >= 700);
       bool limited = src->color_range != AVCOL_RANGE_JPEG && !(d && (d->flags & AV_PIX_FMT_FLAG_RGB)) && src->format != AV_PIX_FMT_YUVJ420P && src->format != AV_PIX_FMT_YUVJ422P && src->format != AV_PIX_FMT_YUVJ444P;
       int fmt = (!hasAl && is709 && limited && !(d && (d->flags & AV_PIX_FMT_FLAG_RGB)) && (src->width % 2) == 0) ? 0 : 1;   // schneller Weg: UYVY → gleiche GPU-Wandlung wie SDI
-      AVPixelFormat dst = fmt == 0 ? AV_PIX_FMT_UYVY422 : AV_PIX_FMT_RGBA;
+      // 10-Bit-Verarbeitung und Quelle mit mehr als 8 Bit (ProRes 422/4444, HEVC Main10, DNxHR HQX …): Tiefe behalten
+      if (gBits == 10 && d && d->comp[0].depth > 8) { static int x2 = -1; if (x2 < 0) x2 = sws_isSupportedOutput(AV_PIX_FMT_X2BGR10LE) ? 1 : 0; fmt = hasAl || !x2 ? 3 : 2; }
+      AVPixelFormat dst = fmt == 0 ? AV_PIX_FMT_UYVY422 : fmt == 2 ? AV_PIX_FMT_X2BGR10LE : fmt == 3 ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA;
       sws = sws_getCachedContext(sws, src->width, src->height, (AVPixelFormat)src->format, src->width, src->height, dst, SWS_BILINEAR, nullptr, nullptr, nullptr);
       if (!sws) return false;
-      if (fmt == 1) { const int* cf = sws_getCoefficients(is709 ? SWS_CS_ITU709 : SWS_CS_ITU601); int sr = limited ? 0 : 1; sws_setColorspaceDetails(sws, cf, sr, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16); }
-      PFrame* pf = plGetFrame(P); pf->fmt = fmt; pf->w = src->width; pf->h = src->height; pf->pitch = (((UINT)src->width * (fmt == 0 ? 2 : 4)) + 255) & ~255u; pf->px.resize((size_t)pf->pitch * src->height);
+      if (fmt >= 1) { const int* cf = sws_getCoefficients(is709 ? SWS_CS_ITU709 : SWS_CS_ITU601); int sr = limited ? 0 : 1; sws_setColorspaceDetails(sws, cf, sr, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16); }
+      PFrame* pf = plGetFrame(P); pf->fmt = fmt; pf->w = src->width; pf->h = src->height; pf->pitch = (((UINT)src->width * (fmt == 0 ? 2 : fmt == 3 ? 8 : 4)) + 255) & ~255u; pf->px.resize((size_t)pf->pitch * src->height);
       uint8_t* dd[4] = {pf->px.data(), nullptr, nullptr, nullptr}; int dl[4] = {(int)pf->pitch, 0, 0, 0}; sws_scale(sws, src->data, src->linesize, 0, src->height, dd, dl);
       pf->t = tlBase + (pts - segIn);
       { std::lock_guard<std::mutex> l(P->m); if (P->gen != myGen) { if (P->pool.size() < 8) P->pool.push_back(pf); else delete pf; return false; } P->q.push_back(pf); }
@@ -168,6 +170,7 @@ static void plClose(int k) {   // Faden beenden, Speicher freigeben (GPU-Teil im
 }
 
 /* ---------- im Takt: sichtbar? Abspielkopf, Bild wählen, hochladen ---------- */
+static DXGI_FORMAT plDxgi(int fmt) { return fmt == 2 ? DXGI_FORMAT_R10G10B10A2_UNORM : fmt == 3 ? DXGI_FORMAT_R16G16B16A16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM; }
 struct Ovl { int src = SRC_BLACK; float a = 0, want = 0, rate = 4; bool top = false; };   // top: über der Grafik (Stinger, Vollbild-Clips)   // Overlay-Ebenen: Clips mit Alpha über Program, unter der Grafik
 static Ovl gOvl[2]; static std::mutex gOvlM;
 static float plVis(int src) {   // wie stark die Quelle gerade zu sehen ist (für Ton folgt Bild und Auto-Start)
@@ -205,14 +208,14 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
     if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upPitch != f->pitch) { flushGpu(); for (auto& u : P->up) rel(u); rel(P->yuv.r); rel(P->rgb.r);
       if (P->srvY < 0) P->srvY = srvAlloc(); if (P->srvR < 0) P->srvR = srvAlloc(); if (P->srvY < 0 || P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); continue; }
       if (f->fmt == 0) { mkTex(P->yuv, f->w / 2, f->h, P->srvY, -1, D3D12_RESOURCE_STATE_COPY_DEST); mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
-      else mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_COPY_DEST);
+      else mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_COPY_DEST, plDxgi(f->fmt));
       for (int s = 0; s < FRAMES; s++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_UPLOAD; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)f->pitch * f->h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), (void**)&P->up[s]); }
-      P->upFmt = f->fmt; P->upW = f->w; P->upH = f->h; P->upPitch = f->pitch; logf("Player %d: %dx%d %s", k + 1, f->w, f->h, f->fmt == 0 ? "YUV (GPU-Wandlung)" : "RGBA"); }
+      P->upFmt = f->fmt; P->upW = f->w; P->upH = f->h; P->upPitch = f->pitch; logf("Player %d: %dx%d %s", k + 1, f->w, f->h, f->fmt == 0 ? "YUV (GPU-Wandlung)" : f->fmt == 2 ? "10 Bit RGB" : f->fmt == 3 ? "16 Bit RGBA (10/12 Bit mit Alpha)" : "RGBA"); }
     uint8_t* mp = nullptr; D3D12_RANGE none = {0, 0}; if (!P->up[fi] || FAILED(P->up[fi]->Map(0, &none, (void**)&mp))) continue; memcpy(mp, f->px.data(), f->px.size()); D3D12_RANGE wr = {0, f->px.size()}; P->up[fi]->Unmap(0, &wr);
     Tex& T = f->fmt == 0 ? P->yuv : P->rgb; barrier(T.r, T.st, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = T.r; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_TEXTURE_COPY_LOCATION sl = {}; sl.pResource = P->up[fi]; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; sl.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)(f->fmt == 0 ? f->w / 2 : f->w), (UINT)f->h, 1, f->pitch};
+    D3D12_TEXTURE_COPY_LOCATION sl = {}; sl.pResource = P->up[fi]; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; sl.PlacedFootprint.Footprint = {plDxgi(f->fmt), (UINT)(f->fmt == 0 ? f->w / 2 : f->w), (UINT)f->h, 1, f->pitch};
     cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr); barrier(T.r, T.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (f->fmt == 0) { barrier(P->rgb.r, P->rgb.st, D3D12_RESOURCE_STATE_RENDER_TARGET); draw(rtv(P->rgb.rtv), f->w, f->h, P->yuv.srv, psoYuv, 0, 0, 1, 1, 1, -1, (float)f->w); barrier(P->rgb.r, P->rgb.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
     P->hasImg = true;

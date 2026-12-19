@@ -72,6 +72,21 @@ const f = n => path.join(TMP, n);
   ok(gt.ok === false && gt.fallback === true, 'GPU-Grafikweg: ungültiger Handle → Rückfall auf CPU-Weg');
   ok((await call({ c: 'hello' })).ok, 'Maschine läuft nach den Fehlerfällen weiter');
 
+  // 7) 10-Bit-Verarbeitung: Program in R10G10B10A2, 10-Bit-ProRes bleibt 10 Bit, Encoder liefert v210 an ffmpeg
+  { ff(['-f', 'lavfi', '-i', 'color=c=0x3366CC:size=640x360:rate=25:duration=2', '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le', f('p10.mov')]);
+    await call({ c: 'ovl', layer: 0, src: -1 }); await call({ c: 'ovl', layer: 1, src: -1 });
+    await call({ c: 'format', w: 640, h: 360, fps: 25, den: 1, bits: 10 }); await sleep(600);
+    const st = await call({ c: 'stats' }); ok(st.bits === 10, '10-Bit-Verarbeitung eingeschaltet');
+    await call({ c: 'cut', src: 1000 }); await sleep(300); const bw = await px(0.03, 0.3); console.log('Balken 10 Bit', JSON.stringify(bw)); ok(bw && Math.abs(bw[0] - 191) < 6 && Math.abs(bw[1] - 191) < 6, 'Farbbalken in 10 Bit richtig');
+    const L = await call({ c: 'plload', p: 5, file: f('p10.mov'), end: 'loop' }); ok(L.ok, '10-Bit-ProRes geladen'); await call({ c: 'cut', src: 2005 }); await call({ c: 'plplay', p: 5 }); await sleep(800);
+    const cp = await px(0.5, 0.5); console.log('ProRes 10 Bit Pixel', JSON.stringify(cp)); ok(cp && Math.abs(cp[0] - 0x33) < 8 && Math.abs(cp[1] - 0x66) < 8 && Math.abs(cp[2] - 0xCC) < 8, '10-Bit-Clip: Farbe stimmt');
+    const E = await call({ c: 'enc', src: 0, bits: 10 }); console.log('enc 10 Bit', JSON.stringify(E)); ok(E.ok && E.v210 === true, 'Encoder liefert v210');
+    if (E.ok && E.v210) { const out = await new Promise(res => { const p = spawn(FF, ['-hide_banner', '-loglevel', 'error', '-f', 'v210', '-video_size', '640x360', '-framerate', '25', '-i', E.pipe, '-vf', 'crop=2:2:320:180', '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']); const ch = []; p.stdout.on('data', d => ch.push(d)); const t = setTimeout(() => { try { p.kill(); } catch (e) {} }, 15000); p.on('exit', () => { clearTimeout(t); res(Buffer.concat(ch)); }); });
+      console.log('v210 → ffmpeg', [...out.slice(0, 3)]); ok(out.length >= 3 && Math.abs(out[0] - 0x33) < 10 && Math.abs(out[1] - 0x66) < 10 && Math.abs(out[2] - 0xCC) < 10, 'v210 über die Pipe: ffmpeg liest die richtige Farbe'); }
+    if (E.ok) await call({ c: 'encclose', out: E.win });
+    await call({ c: 'plclose', p: 5 }); await call({ c: 'format', w: 640, h: 360, fps: 25, den: 1, bits: 8 }); await sleep(400); ok((await call({ c: 'stats' })).bits === 8, 'zurück auf 8 Bit');
+    try { const lg = fs.readFileSync(path.join(TMP, 'eng-pl.log'), 'utf8'); ok(/10 Bit RGB|16 Bit RGBA/.test(lg), 'Player hat den 10-Bit-Weg genommen'); } catch (e) {} }
+
   const list = await call({ c: 'pllist' }); console.log('Player', JSON.stringify(list));
   aud.destroy(); await call({ c: 'quit' }); await sleep(800); try { eng.kill(); } catch (e) {}
   try { console.log(fs.readFileSync(path.join(TMP, 'eng-pl.log'), 'utf8').split('\n').filter(l => /Player|FFmpeg/.test(l)).slice(-20).join('\n')); } catch (e) {}

@@ -216,6 +216,24 @@ async function engsAuto() { let o = null; try { o = JSON.parse(fs.readFileSync(E
   ENGS.fmt = o.fmt; for (const i of o.inputs || []) ENGS.inputs.add(i); for (const [k, v] of o.indl || []) ENGS.indl.set(k, v); for (const [k, v] of o.lut || []) ENGS.lut.set(k, v);
   for (const [k, v] of o.wins || []) ENGS.wins.set(k, v); for (const [k, v] of o.dls || []) ENGS.dls.set(k, v); ENGS.pgm = o.pgm; ENGS.pvw = o.pvw; for (const [k, v] of o.pl || []) ENGS.pl.set(k, v); ENGS.ovl = o.ovl || {}; if (o.gfx) GFX.cfg = o.gfx;
   log('Videomaschine lief beim Beenden – starte sie wieder'); try { await engStart(); await engRestore(); engEvent({ t: 'restart', n: 0, restored: true, auto: true }); } catch (e) { log('Videomaschine Autostart: ' + e.message); } }
+/* ---------- In-to-Out-Latenz der SDI-Ausgänge (wie Aximmetry): Bilder Vorlauf bei der Karte. Wird sie nicht gehalten, kommt eine Meldung mit Lösung. ---------- */
+const LAT = { prev: new Map(), lastMsg: new Map(), busy: false };
+async function latApply() { if (ENG.sock && HWS.outLat) await engRaw({ c: 'outlat', lat: HWS.outLat }); }
+setInterval(async () => { if (!ENG.sock || LAT.busy) return; const r = await engRaw({ c: 'outs' }, 2500); if (!r || !r.ok) return; const now = Date.now();
+  for (const o of r.list || []) { if (o.kind !== 'sdi') continue; const bad = (o.latMiss || 0) + (o.late || 0) + (o.dropped || 0), p = LAT.prev.get(o.win); LAT.prev.set(o.win, bad);
+    if (p == null || bad <= p) continue; if (now - (LAT.lastMsg.get(o.win) || 0) < 15000) continue; LAT.lastMsg.set(o.win, now);
+    const msg = `SDI-Ausgang ${o.name || o.win}: In-to-Out-Latenz von ${o.lat} Bildern wird nicht gehalten (${bad - p} Bilder zu spät).`, hint = `Lösung: Einstellungen → Ausgänge → In-to-Out-Latenz auf ${Math.min(8, (o.lat || 3) + 1)} stellen oder „Latenz automatisch ermitteln“.`;
+    log(msg + ' ' + hint); engEvent({ t: 'latency', win: o.win, lat: o.lat, msg, hint }); } }, 2000);
+async function latAuto() {   // kleinsten Wert suchen, der sauber läuft (je Stufe 4 s messen)
+  if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, error: 'Nur in der Vorbereitung – beim Messen kann ein Bild hängen.' };
+  const sdi = async () => { const r = await engRaw({ c: 'outs' }, 2500); return ((r && r.list) || []).filter(o => o.kind === 'sdi'); };
+  if (!(await sdi()).length) return { ok: false, error: 'Kein SDI-Ausgang offen – erst einen Ausgang anlegen.' };
+  LAT.busy = true; const res = []; let found = 0;
+  try { for (let lat = 1; lat <= 6 && !found; lat++) { await engRaw({ c: 'outlat', lat }); await new Promise(r => setTimeout(r, 1500));
+      const a = await sdi(); const sum = L => L.reduce((n, o) => n + (o.latMiss || 0) + (o.late || 0) + (o.dropped || 0), 0); const s0 = sum(a);
+      await new Promise(r => setTimeout(r, 4000)); const s1 = sum(await sdi()); res.push({ lat, bad: s1 - s0 }); if (s1 - s0 === 0) found = lat; } }
+  finally { LAT.busy = false; LAT.prev.clear(); }
+  const lat = found || 6; HWS.outLat = lat; hwsSave(); await engRaw({ c: 'outlat', lat }); log('In-to-Out-Latenz automatisch: ' + lat + ' Bilder', JSON.stringify(res)); return { ok: true, lat, tried: res, clean: !!found }; }
 /* ---------- Langzeit-Protokoll (z. B. 8-h-Test): alle 10 s eine Zeile CSV mit Takt, Bildern, Drift, Last, Ton, Notbetrieb ---------- */
 const PROT = { on: false, file: '', t0: 0, f0: 0, n: 0, last: null, sum: null, tm: null };
 function protDir() { const d = path.join(app.getPath('userData'), 'protokolle'); try { fs.mkdirSync(d, { recursive: true }); } catch (e) {} return d; }
@@ -275,6 +293,7 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c; if (
   if (c === 'amon') { if (cmd.off) ATON.amon = null; else ATON.amon = Object.assign(ATON.amon || {}, ...['dev', 'name', 'gain'].filter(q => q in cmd).map(q => ({ [q]: cmd[q] }))); atonSave(); return; }
   if (c === 'open') setTimeout(() => atonApply(cmd.i), 50);
   if (c === 'format') setTimeout(() => notPush().catch(() => {}), 80);
+  if (c === 'format') setTimeout(() => latApply().catch(() => {}), 60);
   if (c === 'format' && Object.keys(ATON.g).length) setTimeout(() => engRaw(Object.assign({ c: 'audio' }, ATON.g)).catch(() => {}), 50);
   if (c === 'format' && !ENGS._devs) { ENGS._devs = true; setTimeout(() => atonDevs().catch(() => {}), 120); }
   if (c === 'format') { ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter, bits: cmd.bits | 0 || 8 }; if (GFX.cfg && (GFX.w !== cmd.w || GFX.h !== cmd.h)) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 300); }
@@ -306,7 +325,7 @@ async function atonDevs() {   // Ton-Geräte (ASIO, Mikrofone, Abhören) – auc
   const ND = ATON.ndi; if (ND) { for (const [k, x] of Object.entries(ND.in || {})) await engRaw({ c: 'ndiin', k: +k, src: x.src, name: x.name }); for (const [o, x] of Object.entries(ND.out || {})) await engRaw(Object.assign({ c: 'ndiout', out: +o }, x)); } }
 setInterval(async () => { if (!ENG.sock || !ENGS.pl.size) return; const r = await engRaw({ c: 'pllist' }, 1500); if (!r || !r.ok) return; const now = Date.now(); for (const x of r.list || []) ENGS.plpos.set(x.p, { pos: x.pos, state: x.state, t: now }); }, 1000);
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
-  await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }
+  await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); await latApply().catch(() => {}); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }
   for (const [i, x] of ENGS.lut) await engRaw({ c: 'lut', i, file: x.file, mix: x.mix });
   if (Object.keys(ATON.g).length) await engRaw(Object.assign({ c: 'audio' }, ATON.g)); await notPush().catch(() => {});
   for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); if (w.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, w.crop)); } }
@@ -499,6 +518,7 @@ setInterval(async () => { if (!KERN.sched.length || !ENG.sock) return; const now
 const K3R = { job: null, enc: 'nvenc' };
 function k3Safe(n) { return String(n || 'Kulisse').replace(/[^\p{L}\p{N} _.-]/gu, '').trim().slice(0, 60) || 'Kulisse'; }
 async function k3Render(cmd) {
+  if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, live: true, error: 'Rendern nur in der Vorbereitung – Hintergründe und Logo-Animationen bitte vor der Sendung rendern. Das schützt die Sendung.' };
   if (K3R.job && (K3R.job.state === 'rechnet' || K3R.job.state === 'startet')) return { ok: false, error: 'Es wird schon eine Kulisse gerechnet' };
   if (!ffExe()) { try { await ffGet(); } catch (e) {} } const ff = ffExe(); if (!ff) return { ok: false, error: 'ffmpeg fehlt noch – kurz warten (wird geladen) und nochmal' };
   const alpha = !!cmd.alpha, dir = path.join(app.getPath('userData'), 'medien', 'kulissen'); fs.mkdirSync(dir, { recursive: true });
@@ -586,6 +606,9 @@ async function engCall(cmd) {
   if (cmd.c === 'map' && cmd.win != null && ENGS.map.has(cmd.win)) cmd = Object.assign({}, cmd, { _orig: cmd.win, win: ENGS.map.get(cmd.win) });
   if (cmd.c === 'start') return { ok: true };
   if (cmd.c === 'k3render') return k3Render(cmd);
+  if (cmd.c === 'latauto') return latAuto();
+  if (cmd.c === 'outlatset') { const v = Math.max(1, Math.min(8, cmd.lat | 0 || 3)); HWS.outLat = v; hwsSave(); if (ENG.sock) await engRaw({ c: 'outlat', lat: v }); LAT.prev.clear(); return { ok: true, lat: v }; }
+  if (cmd.c === 'outlatget') { const r = ENG.sock ? await engRaw({ c: 'outlat' }) : null; return { ok: true, lat: (r && r.lat) || HWS.outLat || 3 }; }
   const res = await engRaw(cmd, cmd.c === 'asio' || cmd.c === 'asiolist' ? 20000 : undefined); engTrack(cmd, res); return res;
 }
 ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; GFX.cfg = null; gfxClose(); for (const S of [...STR.values()]) strStop(S); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; ENGS.pl.clear(); ENGS.lut.clear(); ENGS.ovl = {}; engsSave(); const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });

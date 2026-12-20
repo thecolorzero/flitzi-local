@@ -135,6 +135,8 @@ static K3Scene gK3[K3_N];
 static ID3D12RootSignature* k3Root = nullptr; static ID3D12PipelineState *k3Pso = nullptr, *k3PsoWall = nullptr, *k3PsoShd = nullptr, *k3PsoTm = nullptr;
 static ID3D12DescriptorHeap *k3Rtv = nullptr, *k3Dsv = nullptr; static UINT k3RtvInc = 0, k3DsvInc = 0; static std::string k3Err; static int k3Ok = -1;
 static std::mutex gK3GcM; static std::vector<std::pair<int64_t, std::function<void()>>> gK3Gc; static int64_t gK3Tick = 0;
+static void k3Bar(ID3D12GraphicsCommandList* c, ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES to) {   // wie barrier(), aber auf der angegebenen Befehlsliste (Rechnen-Faden!)
+  if (cur == to) return; D3D12_RESOURCE_BARRIER b = {}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition.pResource = r; b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; b.Transition.StateBefore = cur; b.Transition.StateAfter = to; c->ResourceBarrier(1, &b); cur = to; }
 static void k3Later(std::function<void()> f) { std::lock_guard<std::mutex> l(gK3GcM); gK3Gc.push_back({gK3Tick + FRAMES + 3, std::move(f)}); }   // freigeben, wenn die GPU sicher fertig ist
 
 static bool k3Init() {   // Pipeline einmal bauen (beim ersten Laden)
@@ -336,19 +338,19 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
   c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   auto parts = [&](bool mats) { for (auto& p : D.parts) { if (!p.vb) continue; D3D12_VERTEX_BUFFER_VIEW vb = {p.vb->GetGPUVirtualAddress(), p.nV * 44, 44}; D3D12_INDEX_BUFFER_VIEW ib = {p.ib->GetGPUVirtualAddress(), p.nI * 4, DXGI_FORMAT_R32_UINT};
       c->IASetVertexBuffers(0, 1, &vb); c->IASetIndexBuffer(&ib); for (auto& g : p.groups) { if (!g.count) continue; if (mats) c->SetGraphicsRoot32BitConstants(1, 28, D.mats[g.mat].data(), 0); c->DrawIndexedInstanced(g.count, 1, g.start, 0, 0); } } };
-  if (sh) { barrier(R.shd, R.shdSt, D3D12_RESOURCE_STATE_DEPTH_WRITE); auto dh = k3DsvH(R.slot * 2 + 1); c->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+  if (sh) { k3Bar(c, R.shd, R.shdSt, D3D12_RESOURCE_STATE_DEPTH_WRITE); auto dh = k3DsvH(R.slot * 2 + 1); c->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
     D3D12_VIEWPORT vp = {0, 0, (float)K3_SHD, (float)K3_SHD, 0, 1}; D3D12_RECT sc = {0, 0, K3_SHD, K3_SHD}; c->RSSetViewports(1, &vp); c->RSSetScissorRects(1, &sc); c->OMSetRenderTargets(0, nullptr, FALSE, &dh);
     c->SetPipelineState(k3PsoShd); parts(false); }
-  barrier(R.shd, R.shdSt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-  barrier(R.hdr, R.hdrSt, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  k3Bar(c, R.shd, R.shdSt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  k3Bar(c, R.hdr, R.hdrSt, D3D12_RESOURCE_STATE_RENDER_TARGET);
   { auto rh = k3RtvH(R.slot * 2); auto dh = k3DsvH(R.slot * 2); const float z[4] = {0, 0, 0, 0}; c->ClearRenderTargetView(rh, z, 0, nullptr); c->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
     D3D12_VIEWPORT vp = {0, 0, (float)R.w, (float)R.h, 0, 1}; D3D12_RECT sc = {0, 0, R.w, R.h}; c->RSSetViewports(1, &vp); c->RSSetScissorRects(1, &sc); c->OMSetRenderTargets(1, &rh, FALSE, &dh);
     c->SetPipelineState(k3Pso); parts(true);
     if (f.wall[3] > 0.001f && sh) { c->SetPipelineState(k3PsoWall); c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); c->DrawInstanced(4, 1, 0, 0); } }
-  barrier(R.hdr, R.hdrSt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-  if (tonemapOut) { barrier(R.out.r, R.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); auto oh = k3RtvH(R.slot * 2 + 1); c->OMSetRenderTargets(1, &oh, FALSE, nullptr);
+  k3Bar(c, R.hdr, R.hdrSt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  if (tonemapOut) { k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); auto oh = k3RtvH(R.slot * 2 + 1); c->OMSetRenderTargets(1, &oh, FALSE, nullptr);
     D3D12_VIEWPORT vp = {0, 0, (float)R.w, (float)R.h, 0, 1}; D3D12_RECT sc = {0, 0, R.w, R.h}; c->RSSetViewports(1, &vp); c->RSSetScissorRects(1, &sc);
-    c->SetPipelineState(k3PsoTm); c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->DrawInstanced(3, 1, 0, 0); barrier(R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
+    c->SetPipelineState(k3PsoTm); c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->DrawInstanced(3, 1, 0, 0); k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
 }
 
 // ---------- im Takt: Kulissen rechnen, die gerade gebraucht werden ----------
@@ -395,10 +397,10 @@ static void k3OffRun(std::shared_ptr<K3Data> D, int w, int h, double fps, double
       double t = from + f / fps; if (t > to) t = to;
       ID3D12DescriptorHeap* hs[] = {srvHeap}; U.l->SetDescriptorHeaps(1, hs);
       k3Record(U.l, *D, R, t, 0, R.blk[0], true, loopOv);
-      barrier(R.out.r, R.out.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      k3Bar(U.l, R.out.r, R.out.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
       D3D12_TEXTURE_COPY_LOCATION s = {}, d = {}; s.pResource = R.out.r; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; d.pResource = rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
       d.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.PlacedFootprint.Footprint.Width = w; d.PlacedFootprint.Footprint.Height = h; d.PlacedFootprint.Footprint.Depth = 1; d.PlacedFootprint.Footprint.RowPitch = pitch;
-      U.l->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr); barrier(R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      U.l->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr); k3Bar(U.l, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       U.run();
       uint8_t* m = nullptr; D3D12_RANGE rr = {0, (SIZE_T)pitch * h}; if (FAILED(rb->Map(0, &rr, (void**)&m))) { fail("Lesen ging nicht"); break; }
       for (int y = 0; y < h; y++) memcpy(&row[(size_t)y * w * 4], m + (size_t)y * pitch, (size_t)w * 4); D3D12_RANGE nr = {0, 0}; rb->Unmap(0, &nr);
@@ -417,7 +419,7 @@ static void k3OffRun(std::shared_ptr<K3Data> D, int w, int h, double fps, double
 
 // ---------- Befehle ----------
 static std::string k3Handle(const std::string& c, const JObj& o, std::function<void(std::string)> reply) {
-  JW r; r.b("ok", true); int k = (int)jnum(o, "id", 0); if (k < 0 || k >= K3_N) return JW().b("ok", false).t("error", "Kulisse 0–3").done(); K3Scene& S = gK3[k];
+  JW r; r.b("ok", true); int k = (int)jnum(o, "k", jnum(o, "out", 0)); if (k < 0 || k >= K3_N) return JW().b("ok", false).t("error", "Kulisse 0–3").done();   K3Scene& S = gK3[k];   // „k“ (nicht „id“: das ist die Anfrage-Nummer) K3Scene& S = gK3[k];
   if (c == "k3load") {   // { id, file } – lädt im Hintergrund, Antwort wenn fertig
     std::string file = jstr(o, "file"); if (file.empty()) return JW().b("ok", false).t("error", "Datei fehlt").done();
     { std::mutex mm; std::condition_variable cv; bool d = false, ok = false; post([&] { ok = k3Init(); std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); }); std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(20), [&] { return d; });

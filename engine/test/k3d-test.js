@@ -46,6 +46,7 @@ function norm(v) { const l = Math.hypot(...v); return v.map(x => x / l); }
   const f1 = path.join(TMP, 'kul-a.fzk3'), f2 = path.join(TMP, 'kul-b.fzk3'), fbad = path.join(TMP, 'kul-kaputt.fzk3');
   fs.writeFileSync(f1, scene({ wall: 1, loop: 1 })); fs.writeFileSync(f2, scene({ front: [0.05, 0.1, 0.9], bg: [0.0, 0.0, 0.0, 0] })); fs.writeFileSync(fbad, scene({}).subarray(0, 300));
   const eng = spawn(path.resolve('flitzi-engine.exe'), ['--pipe', PIPE, '--warp', '--log', path.join(TMP, 'eng-k3.log')], { stdio: 'ignore' }); await sleep(2000);
+  eng.on('exit', (c, sig) => { console.log('!!! Maschine beendet: Code ' + c + ' ' + (sig || '')); });
   const ctl = net.connect('\\\\.\\pipe\\' + PIPE); await new Promise((r, x) => { ctl.once('connect', r); ctl.once('error', x); });
   let buf = '', id = 0; const W = new Map(); ctl.setEncoding('utf8'); ctl.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const o = JSON.parse(l); if (W.has(o.id)) { W.get(o.id)(o); W.delete(o.id); } } catch (e) {} } });
   const call = (o, ms) => new Promise(r => { const i = ++id; W.set(i, r); const b = Object.assign({}, o); b.id = i; ctl.write(JSON.stringify(b) + '\n'); setTimeout(() => { if (W.has(i)) { W.delete(i); r({ ok: false, error: 'Zeit' }); } }, ms || 20000); });
@@ -53,41 +54,59 @@ function norm(v) { const l = Math.hypot(...v); return v.map(x => x / l); }
   await call({ c: 'format', w: 640, h: 360, fps: 25, den: 1 });
   const px = async (which, pts) => { const r = await call({ c: 'probe', which, w: 320, h: 180, pts: pts.flat() }); return r.px || []; };
 
-  const L = await call({ c: 'k3load', id: 0, file: f1 }, 60000); ok(L.ok && L.src === 6000, '3D-Kulisse laden (' + (L.ok ? L.tris + ' Dreiecke, ' + Math.round(L.ms) + ' ms' : L.error) + ')');
+  const L = await call({ c: 'k3load', k: 0, file: f1 }, 60000); ok(L.ok && L.src === 6000, '3D-Kulisse laden (' + (L.ok ? L.tris + ' Dreiecke, ' + Math.round(L.ms) + ' ms' : L.error) + ')');
   ok(L.ok && Math.abs(L.dur - 2) < 0.01 && L.samples === 51, 'Länge 2 s, 51 Stellen der Kamerafahrt');
   await sleep(500);
   let P = await px(6000, [[0.5, 0.5], [0.04, 0.06], [0.5, 0.06]]); console.log('  Bildpunkte Mitte/Ecke/oben:', JSON.stringify(P));
   ok(P[0] && P[0][0] > 90 && P[0][0] > P[0][1] * 1.6 && P[0][0] > P[0][2] * 1.6, 'Vorderseite rot und beleuchtet (' + JSON.stringify(P[0]) + ')');
   ok(P[1] && P[1][0] + P[1][1] + P[1][2] < 30, 'Hintergrund durchsichtig (über Schwarz)');
   // Schatten-Wand: neben der Box (Licht von links oben) wird es dunkler als ohne Wand – nur Alpha, also über Weiß prüfen wir es im Program mit Weißfläche nicht; hier reicht: kein Fehler, Bild steht
-  const st0 = await call({ c: 'k3stat', id: 0 }); ok(st0.loaded && !st0.error, 'Status: geladen');
+  const st0 = await call({ c: 'k3stat', k: 0 }); ok(st0.loaded && !st0.error, 'Status: geladen');
   await call({ c: 'cut', src: 6000 }); await sleep(400); P = await px(-1, [[0.5, 0.5]]); ok(P[0] && P[0][0] > 90, 'Kulisse auf Sendung (Program zeigt sie)');
-  const t1 = (await call({ c: 'k3stat', id: 0 })).t; await sleep(600); const t2 = (await call({ c: 'k3stat', id: 0 })).t; ok(t2 > t1 + 0.3 && (await call({ c: 'k3stat', id: 0 })).playing, 'Läuft ab, sobald sie auf Sendung ist (' + t1.toFixed(2) + ' → ' + t2.toFixed(2) + ' s)');
-  await sleep(2200); const t3 = (await call({ c: 'k3stat', id: 0 })).t; ok(t3 > 2.0, 'Schleife: läuft über das Ende weiter (' + t3.toFixed(2) + ' s)');
+  const t1 = (await call({ c: 'k3stat', k: 0 })).t; await sleep(600); const t2 = (await call({ c: 'k3stat', k: 0 })).t; ok(t2 > t1 + 0.3 && (await call({ c: 'k3stat', k: 0 })).playing, 'Läuft ab, sobald sie auf Sendung ist (' + t1.toFixed(2) + ' → ' + t2.toFixed(2) + ' s)');
+  await sleep(2200); const t3 = (await call({ c: 'k3stat', k: 0 })).t; ok(t3 > 2.0, 'Schleife: läuft über das Ende weiter (' + t3.toFixed(2) + ' s)');
   // Schnitt: kurz vor und nach 1 s – die Kamera springt (Bild ändert sich stark), keine Zwischenbilder
-  await call({ c: 'k3ctl', id: 0, play: 0, seek: 0.96 }); await sleep(300); const A = await px(6000, [[0.3, 0.5], [0.7, 0.5], [0.5, 0.3]]);
-  await call({ c: 'k3ctl', id: 0, seek: 1.0 }); await sleep(300); const Bp = await px(6000, [[0.3, 0.5], [0.7, 0.5], [0.5, 0.3]]);
+  await call({ c: 'k3ctl', k: 0, play: 0, seek: 0.96 }); await sleep(300); const A = await px(6000, [[0.3, 0.5], [0.7, 0.5], [0.5, 0.3]]);
+  await call({ c: 'k3ctl', k: 0, seek: 1.0 }); await sleep(300); const Bp = await px(6000, [[0.3, 0.5], [0.7, 0.5], [0.5, 0.3]]);
   const diff = A.reduce((s, p, i) => s + Math.abs(p[0] - (Bp[i] || [0])[0]) + Math.abs(p[1] - (Bp[i] || [0, 0])[1]), 0); ok(diff > 20, 'Schnitt in der Kamerafahrt: Bild springt (' + diff + ')');
   // neu laden im laufenden Betrieb (blaue Vorderseite)
-  const L2 = await call({ c: 'k3load', id: 0, file: f2 }, 60000); await sleep(500); P = await px(6000, [[0.5, 0.5]]); ok(L2.ok && P[0] && P[0][2] > P[0][0] * 1.5, 'Neu laden im Betrieb: Vorderseite jetzt blau (' + JSON.stringify(P[0]) + ')');
+  const L2 = await call({ c: 'k3load', k: 0, file: f2 }, 60000); await sleep(500); P = await px(6000, [[0.5, 0.5]]); ok(L2.ok && P[0] && P[0][2] > P[0][0] * 1.5, 'Neu laden im Betrieb: Vorderseite jetzt blau (' + JSON.stringify(P[0]) + ')');
   // zweite Kulisse gleichzeitig, als Ebene
-  const L3 = await call({ c: 'k3load', id: 1, file: f1 }, 60000); ok(L3.ok && L3.src === 6001, 'Zweite Kulisse gleichzeitig (Quelle 6001)');
-  const bad = await call({ c: 'k3load', id: 2, file: fbad }, 30000); ok(!bad.ok && /beschädigt/.test(bad.error || ''), 'Kaputte Datei meldet Fehler (' + bad.error + ')');
-  const none = await call({ c: 'k3load', id: 2, file: path.join(TMP, 'gibt-es-nicht.fzk3') }, 30000); ok(!none.ok, 'Fehlende Datei meldet Fehler');
+  const L3 = await call({ c: 'k3load', k: 1, file: f1 }, 60000); ok(L3.ok && L3.src === 6001, 'Zweite Kulisse gleichzeitig (Quelle 6001)');
+  const bad = await call({ c: 'k3load', k: 2, file: fbad }, 30000); ok(!bad.ok && /beschädigt/.test(bad.error || ''), 'Kaputte Datei meldet Fehler (' + bad.error + ')');
+  const none = await call({ c: 'k3load', k: 2, file: path.join(TMP, 'gibt-es-nicht.fzk3') }, 30000); ok(!none.ok, 'Fehlende Datei meldet Fehler');
   // Als Video rechnen: Maschine schreibt RGBA in eine Pipe, ffmpeg macht ProRes 4444 mit Alpha
   const out = path.join(TMP, 'kulisse.mov'); try { fs.unlinkSync(out); } catch (e) {}
-  const R = await call({ c: 'k3render', id: 1, w: 320, h: 180, fps: 25 }); ok(R.ok && R.frames === 50 && R.pipe, 'Rechnen startet (' + (R.frames || R.error) + ' Bilder)');
+  const R = await call({ c: 'k3render', k: 1, w: 320, h: 180, fps: 25 }); ok(R.ok && R.frames === 50 && R.pipe, 'Rechnen startet (' + (R.frames || R.error) + ' Bilder)');
   if (R.ok) { const ff = spawn(FF, ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-video_size', R.w + 'x' + R.h, '-framerate', '25', '-i', R.pipe, '-c:v', 'prores_ks', '-profile:v', '4', '-pix_fmt', 'yuva444p10le', out], { stdio: 'inherit' });
     const done = new Promise(r => ff.on('close', r)); let S; const t0 = Date.now();
-    for (let i = 0; i < 300; i++) { S = await call({ c: 'k3stat', id: 1 }); if (S.rstate >= 3) break; await sleep(200); }
+    for (let i = 0; i < 300; i++) { S = await call({ c: 'k3stat', k: 1 }); if (S.rstate >= 3) break; await sleep(200); }
     const code = await done; ok(S.rstate === 3 && S.rdone === 50, 'Alle 50 Bilder gerechnet (' + (Date.now() - t0) + ' ms, Zustand ' + S.rstate + (S.rerror ? ', ' + S.rerror : '') + ')');
     ok(code === 0 && fs.existsSync(out) && fs.statSync(out).size > 20000, 'Video-Datei geschrieben (' + (fs.existsSync(out) ? fs.statSync(out).size : 0) + ' Bytes)');
     const probe = await new Promise(r => { const p = spawn(FF, ['-hide_banner', '-i', out, '-f', 'null', '-'], { stdio: ['ignore', 'ignore', 'pipe'] }); let e = ''; p.stderr.on('data', d => e += d); p.on('close', () => r(e)); });
     ok(/prores/.test(probe) && /yuva444p/.test(probe) && /frame=\s*50/.test(probe), 'ProRes 4444 mit Alpha, 50 Bilder'); }
+  // echte Szenen aus dem 3D-Werkzeug (Schrift, Material, Textur, Licht, Kamerafahrt) – Bilder zum Ansehen als Artefakt
+  const zlib = require('zlib'); const SH = path.join(TMP, 'k3shots'); fs.mkdirSync(SH, { recursive: true });
+  const png = (file, w, h, rgba) => { const raw = Buffer.alloc((w * 4 + 1) * h); for (let y = 0; y < h; y++) { raw[y * (w * 4 + 1)] = 0; rgba.copy(raw, y * (w * 4 + 1) + 1, y * w * 4, (y + 1) * w * 4); }
+    const crcT = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; crcT[n] = c >>> 0; }
+    const crc = b => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+    const ch = (t, d) => { const l = Buffer.alloc(4); l.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]); const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([l, td, c]); };
+    const ih = Buffer.alloc(13); ih.writeUInt32BE(w, 0); ih.writeUInt32BE(h, 4); ih[8] = 8; ih[9] = 6; fs.writeFileSync(file, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), ch('IHDR', ih), ch('IDAT', zlib.deflateSync(raw)), ch('IEND', Buffer.alloc(0))])); };
+  await call({ c: 'format', w: 1280, h: 720, fps: 25, den: 1 }); await sleep(800);
+  for (const [nm, ts] of [['messe', [0, 10, 19.9, 20.0, 45]], ['gold', [0, 6, 30, 55]]]) {
+    const f = path.join(TMP, 'kul-' + nm + '.fzk3'); fs.writeFileSync(f, zlib.gunzipSync(fs.readFileSync(path.join(__dirname, 'assets', 'kulisse-' + nm + '.fzk3.gz'))));
+    const t0 = Date.now(); const Lr = await call({ c: 'k3load', k: 2, file: f }, 60000); ok(Lr.ok && Lr.dur === 60, 'Echte Szene „' + nm + '“ laden (' + (Lr.ok ? Lr.tris + ' Dreiecke, ' + Math.round(Lr.ms) + ' ms' : Lr.error) + ')');
+    if (!Lr.ok) continue; await sleep(400);
+    for (const t of ts) { await call({ c: 'k3ctl', k: 2, play: 0, seek: t }); await sleep(500); const T = await call({ c: 'thumb', which: 6002, w: 1280, h: 720 });
+      if (T.ok && T.rgba) { const buf = Buffer.from(T.rgba, 'base64'); png(path.join(SH, nm + '-' + String(t).replace('.', '_') + 's.png'), T.w, T.h, buf); let lit = 0; for (let i = 0; i < buf.length; i += 4 * 97) if (buf[i] + buf[i + 1] + buf[i + 2] > 60) lit++; ok(lit > 20, '„' + nm + '“ bei ' + t + ' s: Bild hat Inhalt (' + lit + ' helle Stichproben)'); } }
+    await call({ c: 'cut', src: 6002 }); await call({ c: 'k3ctl', k: 2, play: 1 }); await sleep(3000); const Sx = await call({ c: 'stats' });
+    console.log('  Takt mit „' + nm + '“ auf Sendung (WARP, 1280×720): GPU ' + (Sx.gpuMs || 0).toFixed(1) + ' ms (max ' + (Sx.gpuMsMax || 0).toFixed(1) + '), CPU ' + (Sx.cpuMs || 0).toFixed(1) + ' ms, verspätet ' + Sx.late);
+    await call({ c: 'cut', src: -1 }); }
+  await call({ c: 'k3close', k: 2 });
   // Live-Bild blieb im Takt, während gerechnet wurde
   ok((await call({ c: 'hello' })).ok, 'Maschine läuft');
-  await call({ c: 'k3close', id: 0 }); await call({ c: 'k3close', id: 1 }); await sleep(300); P = await px(6000, [[0.5, 0.5]]); ok(!P.length || P[0][0] + P[0][1] + P[0][2] < 10, 'Schließen: Quelle leer');
+  await call({ c: 'k3close', k: 0 }); await call({ c: 'k3close', k: 1 }); await sleep(300); P = await px(6000, [[0.5, 0.5]]); ok(!P.length || P[0][0] + P[0][1] + P[0][2] < 10, 'Schließen: Quelle leer');
   aud.destroy(); await call({ c: 'quit' }); await sleep(600); try { eng.kill(); } catch (e) {}
   try { console.log(fs.readFileSync(path.join(TMP, 'eng-k3.log'), 'utf8').split('\n').filter(l => /3D|Kulisse|Shader/.test(l)).join('\n')); } catch (e) {}
   console.log(fails ? fails + ' Fehler' : '3D-Kulissen-Test OK'); process.exit(fails ? 1 : 0);
-})().catch(e => { console.error(e); process.exit(1); });
+})().catch(e => { console.error(e); try { console.log(require('fs').readFileSync(require('path').join(process.env.RUNNER_TEMP || '.', 'eng-k3.log'), 'utf8').split('\n').slice(-60).join('\n')); } catch (x) {} process.exit(1); });

@@ -1,0 +1,66 @@
+name: 3D-Kulisse schnell prüfen (nur Maschine)
+on:
+  workflow_dispatch: {}
+  push:
+    branches: ['kulisse-*']
+    paths: ['engine/**', '.github/workflows/k3-quick.yml']
+env:
+  FZ_ASIO_ON: '0'
+jobs:
+  k3:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: FFmpeg 8.1 (LGPL, geteilte Bibliotheken) für den Medien-Player der Maschine
+        shell: pwsh
+        run: |
+          $u = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip'
+          Invoke-WebRequest -Uri $u -OutFile "$env:RUNNER_TEMP\ffs.zip"
+          Expand-Archive "$env:RUNNER_TEMP\ffs.zip" -DestinationPath "$env:RUNNER_TEMP\ffsx" -Force
+          $d = Get-ChildItem "$env:RUNNER_TEMP\ffsx" -Directory | Select-Object -First 1; Move-Item $d.FullName "$env:RUNNER_TEMP\ffs"
+          Get-ChildItem "$env:RUNNER_TEMP\ffs\bin" | Select-Object Name, Length
+      - name: RNNoise (Xiph, BSD-Lizenz) für den KI-Entrauscher
+        shell: bash
+        run: |
+          git clone -q --depth 1 https://github.com/xiph/rnnoise "$RUNNER_TEMP/rnnoise"
+          cd "$RUNNER_TEMP/rnnoise"; h=$(cat model_version); curl -sSL -o model.tgz "https://media.xiph.org/rnnoise/models/rnnoise_data-$h.tar.gz"
+          echo "$h  model.tgz" | sha256sum -c -; tar xzf model.tgz; ls src/rnnoise_data.*
+          echo "RNN=$RUNNER_TEMP\\rnnoise" | sed 's#/#\\#g' >> $GITHUB_ENV
+      - name: Videomaschine als eigener Prozess bauen (C++/Direct3D 12, Medien-Player mit FFmpeg)
+        working-directory: engine
+        shell: cmd
+        run: |
+          set FFS=%RUNNER_TEMP%\ffs
+          rem RNNoise (C) als Objekte
+          cl /nologo /c /O2 /DNDEBUG /DRNNOISE_BUILD /I"%RNN%\include" /I"%RNN%\src" "%RNN%\src\denoise.c" "%RNN%\src\rnn.c" "%RNN%\src\pitch.c" "%RNN%\src\kiss_fft.c" "%RNN%\src\celt_lpc.c" "%RNN%\src\nnet.c" "%RNN%\src\nnet_default.c" "%RNN%\src\parse_lpcnet_weights.c" "%RNN%\src\rnnoise_data.c" "%RNN%\src\rnnoise_tables.c"
+          if errorlevel 1 exit /b 1
+          rem ASIO-SDK ohne UNICODE übersetzen (der Steinberg-Code nutzt die ANSI-Registry-Funktionen)
+          set ASO=& set ASD=
+          if not "%FZ_ASIO_ON%"=="1" goto noasio
+          cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\common\asio.cpp" /Foasio_sdk.obj && cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\host\asiodrivers.cpp" /Foasiodrivers.obj && cl /nologo /c /O2 /EHsc /MT /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc" "%ASIO%\host\pc\asiolist.cpp" /Foasiolist.obj
+          if errorlevel 1 exit /b 1
+          set ASO=asio_sdk.obj asiodrivers.obj asiolist.obj
+          set ASD=/DFZ_ASIO /I"%ASIO%" /I"%ASIO%\common" /I"%ASIO%\host" /I"%ASIO%\host\pc"
+          :noasio
+          cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE /DFZ_RNNOISE /I"third_party\ndi" %ASD% /I..\app\native\macadam\decklink\Win\include /I%FFS%\include src\engine.cpp %ASO% denoise.obj rnn.obj pitch.obj kiss_fft.obj celt_lpc.obj nnet.obj nnet_default.obj parse_lpcnet_weights.obj rnnoise_data.obj rnnoise_tables.obj ..\app\native\macadam\decklink\Win\include\DeckLinkAPI_i.c /Fe:flitzi-engine.exe /link /LIBPATH:%FFS%\lib d3d12.lib dxgi.lib d3dcompiler.lib avrt.lib winmm.lib ole32.lib advapi32.lib pdh.lib psapi.lib oleaut32.lib user32.lib gdi32.lib avformat.lib avcodec.lib avutil.lib swscale.lib swresample.lib delayimp.lib /DELAYLOAD:avformat-62.dll /DELAYLOAD:avcodec-62.dll /DELAYLOAD:avutil-60.dll /DELAYLOAD:swscale-9.dll /DELAYLOAD:swresample-6.dll
+          if errorlevel 1 exit /b 1
+          flitzi-engine.exe --test
+          if errorlevel 1 exit /b 1
+          copy /Y %FFS%\bin\*.dll . >nul
+          copy /Y %FFS%\bin\ffmpeg.exe . >nul
+      - name: 3D-Kulisse in der Maschine
+        working-directory: engine
+        shell: pwsh
+        run: node test/k3d-test.js "$env:RUNNER_TEMP\ffs\bin\ffmpeg.exe"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: 3D-Kulisse-Bilder-schnell
+          path: |
+            ${{ runner.temp }}/k3shots
+            ${{ runner.temp }}/eng-k3.log
+          retention-days: 7

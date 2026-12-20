@@ -482,7 +482,7 @@ async function k3Render(cmd) {
   const base = path.join(dir, k3Safe(cmd.name) + ' ' + stamp), file = base + (alpha ? '.mov' : '.mp4'), proxy = base + ' Vorschau.mp4';
   const J = { state: 'startet', done: 0, total: 0, file, proxy, alpha, err: '', t0: Date.now() }; K3R.job = J;
   const go = async enc => {
-    const e = await engRaw({ c: 'k3render', id: cmd.id | 0, w: cmd.w | 0 || undefined, h: cmd.h | 0 || undefined, fps: +cmd.fps || undefined }, 15000);
+    const e = await engRaw({ c: 'k3render', k: cmd.k | 0, w: cmd.w | 0 || undefined, h: cmd.h | 0 || undefined, fps: +cmd.fps || undefined }, 15000);
     if (!e || !e.ok) { J.state = 'fehler'; J.err = (e && e.error) || 'Maschine rechnet nicht'; return; }
     J.total = e.frames; J.state = 'rechnet';
     const a = ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-video_size', `${e.w}x${e.h}`, '-framerate', String(e.fps), '-i', e.pipe, '-map', '0:v'];
@@ -492,7 +492,7 @@ async function k3Render(cmd) {
     a.push('-map', '0:v', '-vf', 'scale=640:-2,format=nv12', '-c:v', 'h264_mf', '-b:v', '2M', '-movflags', '+faststart', proxy);
     const p = spawn(ff, a, { windowsHide: true }); J.proc = p; let errTxt = ''; p.stderr.on('data', d => { errTxt = (errTxt + d).slice(-2000); });
     const code = await new Promise(r => p.on('close', r)); J.proc = null;
-    let S = null; for (let i = 0; i < 50; i++) { S = await engRaw({ c: 'k3stat', id: cmd.id | 0 }, 3000); if (!S || S.rstate >= 3 || S.rstate === 0) break; await new Promise(r => setTimeout(r, 100)); }
+    let S = null; for (let i = 0; i < 50; i++) { S = await engRaw({ c: 'k3stat', k: cmd.k | 0 }, 3000); if (!S || S.rstate >= 3 || S.rstate === 0) break; await new Promise(r => setTimeout(r, 100)); }
     if (J.state === 'abgebrochen') return;
     if (code !== 0 && !alpha && enc === 'nvenc' && /nvenc|nvcuda|No capable devices|Cannot load|OpenEncodeSessionEx|Unknown encoder/i.test(errTxt)) { K3R.enc = 'mf'; log('3D-Kulisse: NVENC geht nicht – nehme Media Foundation'); J.state = 'startet'; return go('mf'); }
     if (code !== 0 || !fs.existsSync(file)) { J.state = 'fehler'; J.err = (S && S.rerror) || errTxt.trim().split('\n').pop() || 'ffmpeg brach ab'; log('3D-Kulisse rechnen:', J.err); return; }
@@ -501,7 +501,7 @@ async function k3Render(cmd) {
   return { ok: true, file, proxy };
 }
 async function k3RStat() { const J = K3R.job; if (!J) return { ok: true, state: 'keins' };
-  if (J.state === 'rechnet') { const S = ENG.sock ? await engRaw({ c: 'k3stat', id: 0 }, 2000) : null; if (S && S.ok) J.done = S.rdone || J.done; }
+  if (J.state === 'rechnet') { const S = ENG.sock ? await engRaw({ c: 'k3stat', k: 0 }, 2000) : null; if (S && S.ok) J.done = S.rdone || J.done; }
   return { ok: true, state: J.state, done: J.done, total: J.total, file: J.file, proxy: J.proxy, alpha: J.alpha, err: J.err, size: J.size || 0, sec: Math.round((Date.now() - J.t0) / 1000) }; }
 async function engCall(cmd) {
   if (cmd.c === 'kern') { KERN.hb = Date.now(); if (cmd.mode) KERN.mode = String(cmd.mode); if (Array.isArray(cmd.sched)) KERN.sched = cmd.sched.slice(0, 200).map(x => ({ id: String(x.id), at: String(x.at), src: x.src | 0, tr: x.tr | 0, sec: +x.sec || 0, name: String(x.name || '').slice(0, 60) })); return { ok: true, n: KERN.n }; }
@@ -533,7 +533,7 @@ async function engCall(cmd) {
     if (cmd.listen) { AB.listenT = Date.now() + 6000; await abStart(); abDev(); abEng(); if (cmd.listen && AB.cfg.dev && !ffExe()) ffGet().catch(() => {}); }
     return { ok: true, cfg: AB.cfg, level: AB.level, regie: AB.lvlR > 0.005, dev: AB.lvlD > 0.005, eng: AB.lvlE > 0.005, engOn: !!AB.engSock, devErr: AB.devErr, encoders: AB.clients.size, ff: !!ffExe() }; }
   if (cmd.c === 'k3rstat') return k3RStat();
-  if (cmd.c === 'k3rcancel') { const J = K3R.job; if (J && (J.state === 'rechnet' || J.state === 'startet')) { J.state = 'abgebrochen'; if (ENG.sock) await engRaw({ c: 'k3cancel', id: 0 }); try { J.proc && J.proc.kill(); } catch (e) {} } return { ok: true }; }
+  if (cmd.c === 'k3rcancel') { const J = K3R.job; if (J && (J.state === 'rechnet' || J.state === 'startet')) { J.state = 'abgebrochen'; if (ENG.sock) await engRaw({ c: 'k3cancel', k: 0 }); try { J.proc && J.proc.kill(); } catch (e) {} } return { ok: true }; }
   if (cmd.c === 'syncmeasure') return syncMeasure(+cmd.sec || 6, cmd.src | 0);
   if (cmd.c === 'strshow') { if (cmd.file) shell.showItemInFolder(String(cmd.file)); return { ok: true }; }
 

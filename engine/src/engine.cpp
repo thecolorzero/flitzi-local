@@ -187,7 +187,7 @@ struct CB { float rect[4]; float uvr[4]; float alpha, wipe, srcW, pad; };
 static float gPad = 0;
 
 /* Shader-Ablage: übersetzte Shader auf der Platte (wie vMix/Aximmetry) – zweiter Start ohne Übersetzen, keine Ruckler beim ersten Einsatz */
-static std::wstring shDir() { static std::wstring d; if (d.empty()) { const wchar_t* la = _wgetenv(L"LOCALAPPDATA"); d = la ? std::wstring(la) + L"\\Flitzi" : L"."; CreateDirectoryW(d.c_str(), nullptr); d += L"\\Shader"; CreateDirectoryW(d.c_str(), nullptr); } return d; }
+static std::wstring shDir() { static std::wstring d; if (d.empty()) { size_t k = gLogPath.find_last_of(L"\\/"); if (k != std::wstring::npos) d = gLogPath.substr(0, k); else { const wchar_t* la = _wgetenv(L"TEMP"); d = la ? la : L"."; } d += L"\\shader"; CreateDirectoryW(d.c_str(), nullptr); } return d; }   // im App-Ordner neben dem Log (Flitzi Local), nirgends sonst
 static HRESULT compileCached(const char* src, size_t n, const char* name, const char* entry, const char* prof, ID3DBlob** out, ID3DBlob** err) {
   uint64_t h = 1469598103934665603ull; auto mix = [&](const char* p, size_t k) { for (size_t i = 0; i < k; i++) { h ^= (uint8_t)p[i]; h *= 1099511628211ull; } }; mix(src, n); mix(entry, strlen(entry)); mix(prof, strlen(prof)); mix(FZ_VERSION, strlen(FZ_VERSION));
   wchar_t fn[64]; swprintf(fn, 64, L"\\%016llx.cso", (unsigned long long)h); std::wstring path = shDir() + fn;

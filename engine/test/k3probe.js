@@ -2,7 +2,7 @@
 const { spawn } = require('child_process'); const net = require('net'); const path = require('path'); const fs = require('fs'); const zlib = require('zlib');
 const TMP = process.env.RUNNER_TEMP || '.'; const sleep = ms => new Promise(r => setTimeout(r, ms));
 const f = path.join(TMP, 'kul-probe.fzk3'); fs.writeFileSync(f, zlib.gunzipSync(fs.readFileSync(path.join(__dirname, 'assets', 'kulisse-gold.fzk3.gz'))));
-const MODES = [[8 | 4 | 16, 'nichts zeichnen'], [8 | 4 | 1, 'nur Tonwert-Schritt (rot)'], [8 | 4, 'leeres Bild + Tonwert'], [4 | 2, 'Form grün, ohne Schatten'], [4 | 3, 'Normalen, ohne Schatten'], [4, 'voll, ohne Schatten'], [8 | 1, 'nur Schatten-Schritt'], [0, 'alles']];
+const MODES = [[8 | 4 | 1 | 32, 'Tonwert rot, alle Plätze leer'], [8 | 4 | 1 | 64, 'Tonwert rot, Texturen leer'], [8 | 4 | 1 | 128, 'Tonwert rot, Umgebung leer'], [8 | 4 | 1 | 256, 'Tonwert rot, Schatten leer'], [8 | 4 | 1 | 512, 'Tonwert rot, HDR leer'], [4 | 2 | 32, 'Form grün, alles leer'], [8 | 4 | 1, 'Tonwert rot']];
 (async () => {
   for (const [m, name] of MODES) {
     const PIPE = 'fzk3p' + m, LOG = path.join(TMP, 'eng-k3p-' + m + '.log');

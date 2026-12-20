@@ -342,6 +342,9 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
     for (int r = 0; r < 4; r++) cl4[r] = cb.VP.m[r] * w4[0] + cb.VP.m[4 + r] * w4[1] + cb.VP.m[8 + r] * w4[2] + cb.VP.m[12 + r] * w4[3];
     logf("3D-Diagnose: t=%.2f Kamera (%.2f %.2f %.2f) fov %.3f Belichtung %.2f, Punkt0 Welt (%.2f %.2f %.2f) → NDC (%.3f %.3f %.4f) w %.3f, Teile %zu, Licht %d, Schatten %d", t, cb.camPos[0], cb.camPos[1], cb.camPos[2], f.fov, f.expo, w4[0], w4[1], w4[2], cl4[0] / cl4[3], cl4[1] / cl4[3], cl4[2] / cl4[3], cl4[3], D.parts.size(), D.nLight, sh ? 1 : 0); }
   memcpy(R.cbp + (size_t)cbI * K3_CB, &cb, std::min(sizeof cb, (size_t)K3_CB)); D3D12_GPU_VIRTUAL_ADDRESS cba = R.cb->GetGPUVirtualAddress() + (UINT64)cbI * K3_CB;
+  if (dbg & (32 | 64 | 128 | 256 | 512)) for (int i = 0; i < 15; i++) { bool z = (dbg & 32) || ((dbg & 64) && i < 12) || ((dbg & 128) && i == 12) || ((dbg & 256) && i == 13) || ((dbg & 512) && i == 14); if (!z) continue;   // Fehlersuche: Plätze leeren
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd = {}; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Format = i == 13 ? DXGI_FORMAT_R32_FLOAT : i >= 12 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.ViewDimension = i == 14 ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D; if (i != 14) sd.Texture2D.MipLevels = 1; dev->CreateShaderResourceView(nullptr, &sd, srvCpu(blk + i)); }
   c->SetGraphicsRootSignature(k3Root); c->SetGraphicsRootConstantBufferView(0, cba); c->SetGraphicsRootDescriptorTable(2, srvGpu(blk));
   c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   auto parts = [&](bool mats) { for (auto& p : D.parts) { if (!p.vb) continue; D3D12_VERTEX_BUFFER_VIEW vb = {p.vb->GetGPUVirtualAddress(), p.nV * 44, 44}; D3D12_INDEX_BUFFER_VIEW ib = {p.ib->GetGPUVirtualAddress(), p.nI * 4, DXGI_FORMAT_R32_UINT};

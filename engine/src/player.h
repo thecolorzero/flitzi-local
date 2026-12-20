@@ -159,7 +159,7 @@ static void plDecode(Player* P) {
       bool limited = src->color_range != AVCOL_RANGE_JPEG && !(d && (d->flags & AV_PIX_FMT_FLAG_RGB)) && src->format != AV_PIX_FMT_YUVJ420P && src->format != AV_PIX_FMT_YUVJ422P && src->format != AV_PIX_FMT_YUVJ444P;
       int fmt = (!hasAl && is709 && limited && !(d && (d->flags & AV_PIX_FMT_FLAG_RGB)) && (src->width % 2) == 0) ? 0 : 1;   // schneller Weg: UYVY → gleiche GPU-Wandlung wie SDI
       // 10-Bit-Verarbeitung und Quelle mit mehr als 8 Bit (ProRes 422/4444, HEVC Main10, DNxHR HQX …): Tiefe behalten
-      if (gBits == 10 && d && d->comp[0].depth > 8) { static int x2 = -1; if (x2 < 0) x2 = sws_isSupportedOutput(AV_PIX_FMT_X2BGR10LE) ? 1 : 0; fmt = hasAl || !x2 ? 3 : 2; }
+      if (gBits >= 10 && d && d->comp[0].depth > 8) { static int x2 = -1; if (x2 < 0) x2 = sws_isSupportedOutput(AV_PIX_FMT_X2BGR10LE) ? 1 : 0; fmt = hasAl || !x2 ? 3 : 2; }
       AVPixelFormat dst = fmt == 0 ? AV_PIX_FMT_UYVY422 : fmt == 2 ? AV_PIX_FMT_X2BGR10LE : fmt == 3 ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA;
       sws = sws_getCachedContext(sws, src->width, src->height, (AVPixelFormat)src->format, src->width, src->height, dst, SWS_BILINEAR, nullptr, nullptr, nullptr);
       if (!sws) return false;
@@ -234,7 +234,7 @@ static std::atomic<uint64_t> gPlEv{0};   // zählt Ereignisse (Ende, NEXT), dami
 static std::vector<AVFrame*> gHwRel[FRAMES];
 static void plDrawHw(Player* P, int k, PFrame* f) {
   AVD3D12VAFrame* hf = f->hw ? (AVD3D12VAFrame*)f->hw->data[0] : nullptr; if (!hf || !hf->texture || !psoNv12) return;
-  DXGI_FORMAT rf = f->fmt == 9 && gBits == 10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+  DXGI_FORMAT rf = f->fmt == 9 && gBits >= 10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
   if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upBits != gBits) { flushGpu(); for (auto& u : P->up) rel(u); rel(P->yuv.r); rel(P->rgb.r);
     if (P->srvR < 0) P->srvR = srvAlloc(); if (P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); return; }
     mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, rf);

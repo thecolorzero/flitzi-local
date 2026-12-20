@@ -464,6 +464,7 @@ static void k3OffRun(std::shared_ptr<K3Data> D, int w, int h, double fps, double
     OVERLAPPED ov = {}; ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); ConnectNamedPipe(p, &ov); bool con = GetLastError() == ERROR_PIPE_CONNECTED;
     if (!con && GetLastError() == ERROR_IO_PENDING) { for (int i = 0; i < 300 && !gK3Off.stop; i++) if (WaitForSingleObject(ov.hEvent, 100) == WAIT_OBJECT_0) { con = true; break; } }
     if (!con) { CancelIo(p); CloseHandle(ov.hEvent); fail(gK3Off.stop ? "abgebrochen" : "ffmpeg hat sich nicht verbunden"); break; }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // Sendung geht vor: Rechnen nur in den Lücken
     gK3Off.state = 2; int N = gK3Off.total; std::vector<uint8_t> row((size_t)w * 4 * h);
     for (int f = 0; f < N && !gK3Off.stop; f++) {
       double t = from + f / fps; if (t > to) t = to;
@@ -473,7 +474,7 @@ static void k3OffRun(std::shared_ptr<K3Data> D, int w, int h, double fps, double
       D3D12_TEXTURE_COPY_LOCATION s = {}, d = {}; s.pResource = R.out.r; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; d.pResource = rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
       d.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.PlacedFootprint.Footprint.Width = w; d.PlacedFootprint.Footprint.Height = h; d.PlacedFootprint.Footprint.Depth = 1; d.PlacedFootprint.Footprint.RowPitch = pitch;
       U.l->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr); k3Bar(U.l, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-      U.run();
+      double tq = qnow(); U.run(); { double d = qnow() - tq; if (d > 0.0005) Sleep((DWORD)std::min(25.0, d * 1000 * 0.6 + 1)); }   // Grafikkarte im Wechsel mit der Sendung teilen (17 verlorene Bilder im Test)
       uint8_t* m = nullptr; D3D12_RANGE rr = {0, (SIZE_T)pitch * h}; if (FAILED(rb->Map(0, &rr, (void**)&m))) { fail("Lesen ging nicht"); break; }
       for (int y = 0; y < h; y++) memcpy(&row[(size_t)y * w * 4], m + (size_t)y * pitch, (size_t)w * 4); D3D12_RANGE nr = {0, 0}; rb->Unmap(0, &nr);
       size_t off = 0; bool ok = true; while (ok && off < row.size()) { DWORD wr = 0; ResetEvent(ov.hEvent); BOOL r = WriteFile(p, row.data() + off, (DWORD)std::min<size_t>(row.size() - off, 1 << 22), &wr, &ov);

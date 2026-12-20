@@ -10,6 +10,10 @@ Flitzi Local 2.7.0 – Maschine in Profi-Qualität
 - SDI-Bilder laufen über die Kopier-Einheit der Grafikkarte, parallel zum Mischen
 - Shader werden auf der Platte gemerkt – zweiter Start schneller, kein Ruckler beim ersten Einsatz
 - Stream und Aufnahme auf einer zweiten NVIDIA-Karte kodieren (Einstellungen → Hardware)
+- Lief die Maschine beim Beenden, startet sie beim nächsten App-Start wieder – mit Format, Eingängen, Monitor- und SDI-Ausgängen, LUTs und Programm
+- 3D-Kulisse: alte Szene-Dateien werden aufgeräumt (vorher bis zu 700 MB in Minuten), Abbrechen löscht die halbe Datei, Rechnen läuft mit niedrigerer Priorität (keine verlorenen Bilder in der Sendung)
+- 3D-Kulisse: Änderungen springen nicht mehr an den Anfang, Textur-Größe „grob“ macht die Muster größer, Textur-Raster passt ins Fenster, 3D-Titel laufen einmal statt in Schleife
+- Show-Looks: lange Opener-Titel bei Neon und Bildbox brechen um, Gala Gold passt im Hochformat; ProRes in der App über ffmpeg der App (keine 2-GB-Grenze), landet im Medien-Ordner unter „exporte“
 - Kleinigkeiten: Show-Looks oben in der Liste, Suchfeld breiter, Mischpult-Kacheln bleiben im Raster, keine Fehlerflut ohne Event-Server
 
 Flitzi Local 2.6.0 – 3D-Kulisse nativ auf der Grafikkarte

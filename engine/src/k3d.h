@@ -361,7 +361,11 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
     c->SetPipelineState(k3Pso); if (!(dbg & 8)) parts(true);
     if (f.wall[3] > 0.001f && sh) { c->SetPipelineState(k3PsoWall); c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); c->DrawInstanced(4, 1, 0, 0); } }
   k3Bar(c, R.hdr, R.hdrSt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-  if (tonemapOut && !(dbg & 16)) { k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); auto oh = k3RtvH(R.slot * 2 + 1); c->OMSetRenderTargets(1, &oh, FALSE, nullptr);
+  if (tonemapOut && (dbg & (1024 | 2048))) { k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); auto oh = k3RtvH(R.slot * 2 + 1);
+    if (dbg & 1024) { const float red[4] = {1, 0, 0, 1}; c->ClearRenderTargetView(oh, red, 0, nullptr); }
+    else { c->SetGraphicsRootSignature(rootSig); draw(oh, R.w, R.h, -1, psoBars, 0, 0, 1, 1, 1, -1, 0); c->SetGraphicsRootSignature(k3Root); }
+    k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
+  else if (tonemapOut && !(dbg & 16)) { k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); auto oh = k3RtvH(R.slot * 2 + 1); c->OMSetRenderTargets(1, &oh, FALSE, nullptr);
     D3D12_VIEWPORT vp = {0, 0, (float)R.w, (float)R.h, 0, 1}; D3D12_RECT sc = {0, 0, R.w, R.h}; c->RSSetViewports(1, &vp); c->RSSetScissorRects(1, &sc);
     c->SetPipelineState(k3PsoTm); c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->DrawInstanced(3, 1, 0, 0); k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
 }

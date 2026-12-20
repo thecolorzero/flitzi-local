@@ -197,7 +197,7 @@ struct CB { float rect[4]; float uvr[4]; float alpha, wipe, srcW, pad; };
 static float gPad = 0;
 
 /* Shader-Ablage: übersetzte Shader auf der Platte (wie vMix/Aximmetry) – zweiter Start ohne Übersetzen, keine Ruckler beim ersten Einsatz */
-static std::wstring shDir() { static std::wstring d; if (d.empty()) { size_t k = gLogPath.find_last_of(L"\\/"); if (k != std::wstring::npos) d = gLogPath.substr(0, k); else { const wchar_t* la = _wgetenv(L"TEMP"); d = la ? la : L"."; } d += L"\\shader"; CreateDirectoryW(d.c_str(), nullptr); } return d; }   // im App-Ordner neben dem Log (Flitzi Local), nirgends sonst
+static std::wstring shDir() { static std::wstring d; if (d.empty()) { const wchar_t* la = _wgetenv(L"LOCALAPPDATA"); if (la && *la) { d = std::wstring(la) + L"\\Flitzi Local"; CreateDirectoryW(d.c_str(), nullptr); } else { size_t k = gLogPath.find_last_of(L"\\/"); d = k != std::wstring::npos ? gLogPath.substr(0, k) : L"."; } d += L"\\Shader"; CreateDirectoryW(d.c_str(), nullptr); } return d; }   // lokale SSD (%LOCALAPPDATA%\Flitzi Local\Shader), nicht im Roaming-Bereich
 static HRESULT compileCached(const char* src, size_t n, const char* name, const char* entry, const char* prof, ID3DBlob** out, ID3DBlob** err) {
   uint64_t h = 1469598103934665603ull; auto mix = [&](const char* p, size_t k) { for (size_t i = 0; i < k; i++) { h ^= (uint8_t)p[i]; h *= 1099511628211ull; } }; mix(src, n); mix(entry, strlen(entry)); mix(prof, strlen(prof)); mix(FZ_VERSION, strlen(FZ_VERSION));
   wchar_t fn[64]; swprintf(fn, 64, L"\\%016llx.cso", (unsigned long long)h); std::wstring path = shDir() + fn;
@@ -524,7 +524,24 @@ class OutCb : public IDeckLinkVideoOutputCallback {
   HRESULT STDMETHODCALLTYPE ScheduledPlaybackHasStopped() override { return S_OK; }
  private: DlOut* o_; std::atomic<ULONG> ref_{1};
 };
+/* SDI ohne zweite Kopie (Blackmagic-Weg „eigene Bildklasse“): Die Grafikkarte schreibt das fertige UYVY/v210 in einen Lesepuffer,
+   die DeckLink-Karte holt es sich direkt dort ab (DMA). Kein memcpy durch den Prozessor. Ein Puffer gehört bis zum
+   „Bild gezeigt“-Rückruf der Karte; dann ist er wieder frei. */
+static std::atomic<int> gOutLat{3};   // In-to-Out-Latenz der SDI-Ausgänge in Bildern (Vorlauf bei der Karte), 1–8
+class RbFrame : public IDeckLinkVideoFrame {
+ public:
+  ID3D12Resource* rb = nullptr; uint8_t* p = nullptr; long w = 0, h = 0, row = 0; BMDPixelFormat pf = bmdFormat8BitYUV; std::atomic<int> state{0};   // 0 frei, 1 Grafikkarte schreibt, 2 bei der Karte
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, LPVOID* ppv) override { if (iid == IID_IUnknown || iid == IID_IDeckLinkVideoFrame) { *ppv = static_cast<IDeckLinkVideoFrame*>(this); AddRef(); return S_OK; } *ppv = nullptr; return E_NOINTERFACE; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; } ULONG STDMETHODCALLTYPE Release() override { return --ref_; }   // gehört dem Ausgang, wird dort gelöscht
+  long STDMETHODCALLTYPE GetWidth() override { return w; } long STDMETHODCALLTYPE GetHeight() override { return h; } long STDMETHODCALLTYPE GetRowBytes() override { return row; }
+  BMDPixelFormat STDMETHODCALLTYPE GetPixelFormat() override { return pf; } BMDFrameFlags STDMETHODCALLTYPE GetFlags() override { return bmdFrameFlagDefault; }
+  HRESULT STDMETHODCALLTYPE GetBytes(void** b) override { *b = p; return S_OK; }
+  HRESULT STDMETHODCALLTYPE GetTimecode(BMDTimecodeFormat, IDeckLinkTimecode** t) override { *t = nullptr; return S_FALSE; }
+  HRESULT STDMETHODCALLTYPE GetAncillaryData(IDeckLinkVideoFrameAncillary** a) override { *a = nullptr; return S_FALSE; }
+ private: std::atomic<ULONG> ref_{1};
+};
 struct DlOut {
+  std::vector<RbFrame*> rbf; RbFrame* slotF[FRAMES] = {}; UINT64 slotFv[FRAMES] = {}; RbFrame* lastSent = nullptr; bool zc = false; std::atomic<uint64_t> under{0}, latMiss{0}, adjust{0}; int prevLat = 0;
   Crop crop; DOut dly; bool aOn = false; int64_t rbTick[FRAMES] = {}; std::vector<int32_t> abuf; int id = 0, dev = 0, delay = 0, src = 0; bool master = false, dead = false; IDeckLinkOutput* out = nullptr; IDeckLinkStatus* st = nullptr; OutCb* cb = nullptr; std::string name, mode;
   std::mutex m; std::vector<IDeckLinkMutableVideoFrame*> free; HANDLE tick = nullptr; BMDTimeValue dur = 1000, next = 0; BMDTimeScale scale = 50000;
   std::atomic<uint64_t> late{0}, dropped{0}, done{0}; Tex uyvy; ID3D12Resource* rb[FRAMES] = {}; UINT pitch = 0; bool rbFull[FRAMES] = {}; int w = 0, h = 0; bool v210 = false; UINT rowB = 0; int texW = 0;
@@ -532,7 +549,8 @@ struct DlOut {
 };
 HRESULT OutCb::ScheduledFrameCompleted(IDeckLinkVideoFrame* f, BMDOutputFrameCompletionResult r) {
   if (r == bmdOutputFrameDisplayedLate) o_->late++; else if (r == bmdOutputFrameDropped) o_->dropped++; o_->done++;
-  { std::lock_guard<std::mutex> l(o_->m); o_->free.push_back((IDeckLinkMutableVideoFrame*)f); } if (o_->tick) ReleaseSemaphore(o_->tick, 1, nullptr); return S_OK;
+  bool mine = false; for (RbFrame* F : o_->rbf) if (static_cast<IDeckLinkVideoFrame*>(F) == f) { F->state = 0; mine = true; break; }   // unser Lesepuffer: wieder frei
+  if (!mine) { std::lock_guard<std::mutex> l(o_->m); o_->free.push_back((IDeckLinkMutableVideoFrame*)f); } if (o_->tick) ReleaseSemaphore(o_->tick, 1, nullptr); return S_OK;
 }
 static std::map<int, DlOut*> gDl;
 static BMDDisplayMode modeFor(int w, int h, int fpsN, int fpsD, bool inter) {
@@ -560,6 +578,11 @@ static void uyvyToV210(const uint8_t* s, int w, int h, uint8_t* d, UINT rowB) { 
     auto Y = [&](int x) -> uint32_t { x = std::min(x, w - 1); return (uint32_t)r[x * 2 + 1] << 2; };
     for (int g = 0; g * 6 < w + 5 && (UINT)(g * 4 + 3) < rowB / 4; g++) { int p = g * 6; q[g * 4] = px(p, 0) | Y(p) << 10 | px(p, 2) << 20; q[g * 4 + 1] = Y(p + 1) | px(p + 2, 0) << 10 | Y(p + 2) << 20;
       q[g * 4 + 2] = px(p + 2, 2) | Y(p + 3) << 10 | px(p + 4, 0) << 20; q[g * 4 + 3] = Y(p + 4) | px(p + 4, 2) << 10 | Y(p + 5) << 20; } } }
+static void dlPool(DlOut* O, int need) {   // Lesepuffer = Bilder für die Karte (dauerhaft abgebildet)
+  while ((int)O->rbf.size() < need) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)O->pitch * O->h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    RbFrame* F = new RbFrame(); if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&F->rb))) { delete F; break; }
+    if (FAILED(F->rb->Map(0, nullptr, (void**)&F->p)) || !F->p) { F->rb->Release(); delete F; break; }
+    F->w = O->w; F->h = O->h; F->row = (long)O->pitch; F->pf = O->v210 ? bmdFormat10BitYUV : bmdFormat8BitYUV; O->rbf.push_back(F); } }
 static std::string dlOpen(DlOut* O) {
   if (O->dev < 0 || O->dev >= (int)gIn.size()) return "Anschluss gibt es nicht";
   if (gIn[O->dev]->open) return "Anschluss ist gerade als Eingang offen";
@@ -575,19 +598,20 @@ static std::string dlOpen(DlOut* O) {
   O->tick = CreateSemaphoreW(nullptr, 0, 64, nullptr); O->cb = new OutCb(O); O->out->SetScheduledFrameCompletionCallback(O->cb);
   // 3 Bilder Vorlauf (Puffer), dann Wiedergabe starten
   O->aOn = O->out->EnableAudioOutput(bmdAudioSampleRate48kHz, bmdAudioSampleType32bitInteger, 2, bmdAudioOutputStreamTimestamped) == S_OK;   // Ton eingebettet (Kanal 1/2)
-  for (int k = 0; k < 3 && !O->free.empty(); k++) { auto* f = O->free.back(); O->free.pop_back(); O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
+  for (int k = 0; k < gOutLat && !O->free.empty(); k++) { auto* f = O->free.back(); O->free.pop_back(); O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
     if (O->aOn) { unsigned n = (unsigned)std::lround(48000.0 * O->dur / O->scale); O->abuf.assign((size_t)n * 2, 0); unsigned wr = 0; O->out->ScheduleAudioSamples(O->abuf.data(), n, O->next, O->scale, &wr); }
     O->next += O->dur; }
   if (O->out->StartScheduledPlayback(0, O->scale, 1.0) != S_OK) { O->out->DisableVideoOutput(); rel(O->out); rel(O->st); return "Ausgabe startet nicht"; }
   { UINT rb = 0; packSetup(O->uyvy, O->id, O->v210, rb, O->texW, O->pitch); }
-  for (int k = 0; k < FRAMES; k++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)O->pitch * gH; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&O->rb[k]); }
+  O->zc = O->pitch == O->rowB; if (!O->zc) logf("SDI-Ausgang %d: Zeilenlänge passt nicht direkt (%u/%u) – Bild wird kopiert", O->id, O->pitch, O->rowB);
+  dlPool(O, FRAMES + gOutLat + 3); O->prevLat = gOutLat;
   BSTR n = nullptr; gIn[O->dev]->dl->GetDisplayName(&n); O->name = bstr(n); O->mode = std::to_string(gH) + (gInter ? "i" : "p") + std::to_string((int)round((double)gFpsN / gFpsD * (gInter ? 2 : 1)));
   logf("SDI-Ausgang %d auf %s (%s)%s", O->id, O->name.c_str(), O->mode.c_str(), O->master ? " – gibt den Takt vor" : ""); return "";
 }
 static void dlClose(DlOut* O) { doutFree(O->dly); if (O->out && O->aOn) { O->out->DisableAudioOutput(); O->aOn = false; }
   if (O->out) { BMDTimeValue t = 0; O->out->StopScheduledPlayback(0, &t, O->scale); O->out->SetScheduledFrameCompletionCallback(nullptr); O->out->DisableVideoOutput(); }
   flushGpu(); { std::lock_guard<std::mutex> l(O->m); for (auto* f : O->free) f->Release(); O->free.clear(); }
+  for (RbFrame* F : O->rbf) { if (F->rb) { F->rb->Unmap(0, nullptr); F->rb->Release(); } delete F; } O->rbf.clear(); O->lastSent = nullptr; for (auto& x : O->slotF) x = nullptr;
   for (auto& b : O->rb) rel(b); rel(O->uyvy.r); rel(O->st); rel(O->out); if (O->cb) { O->cb->Release(); O->cb = nullptr; } if (O->tick) CloseHandle(O->tick); O->tick = nullptr;
 }
 static bool dlRefLocked(DlOut* O) { if (!O || !O->st) return false; LONGLONG v = 0; return SUCCEEDED(O->st->GetFlag(bmdDeckLinkStatusReferenceSignalLocked, (BOOL*)&v)) && v; }
@@ -598,29 +622,42 @@ static void dlRecord() {
     packDraw(O->uyvy, S, O->v210, O->texW, O->w, O->h, &O->crop);
     barrier(O->uyvy.r, O->uyvy.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION src = {}; src.pResource = O->uyvy.r; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = O->rb[fi]; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint.Footprint = {O->v210 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)O->texW, (UINT)O->h, 1, O->pitch};
-    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); O->rbFull[fi] = true; O->rbTick[fi] = gTick - 1; }
+    RbFrame* F = nullptr; for (RbFrame* x : O->rbf) if (x->state == 0 && x != O->lastSent) { F = x; break; }
+    if (!F) { dlPool(O, (int)O->rbf.size() + 1); if (!O->rbf.empty() && O->rbf.back()->state == 0) F = O->rbf.back(); }
+    if (!F) { O->dropped++; continue; } F->state = 1;
+    D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = F->rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint.Footprint = {O->v210 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)O->texW, (UINT)O->h, 1, O->pitch};
+    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); O->slotF[fi] = F; O->slotFv[fi] = fenceVal + 1; O->rbTick[fi] = gTick - 1; }
 }
-static void dlSend() {   // läuft, nachdem der Puffer dieses Platzes fertig ist (Fence gewartet)
-  for (auto& kv : gDl) { DlOut* O = kv.second; if (O->dead || !O->out || !O->rbFull[fi]) continue; O->rbFull[fi] = false;
-    IDeckLinkMutableVideoFrame* f = nullptr; { std::lock_guard<std::mutex> l(O->m); if (!O->free.empty()) { f = O->free.back(); O->free.pop_back(); } }
-    if (!f) { O->dropped++; continue; }   // Karte hat alle Puffer: Bild auslassen
-    uint8_t* p = nullptr; D3D12_RANGE r = {0, (SIZE_T)O->pitch * O->h}; void* d = nullptr; f->GetBytes(&d);
-    if (SUCCEEDED(O->rb[fi]->Map(0, &r, (void**)&p))) { for (int y = 0; y < O->h; y++) memcpy((uint8_t*)d + (size_t)y * O->rowB, p + (size_t)y * O->pitch, (size_t)O->rowB); D3D12_RANGE none = {0, 0}; O->rb[fi]->Unmap(0, &none); }
-    if (++O->lastN % 5 == 0) { std::lock_guard<std::mutex> l(O->sm); O->last.assign((uint8_t*)d, (uint8_t*)d + (size_t)O->rowB * O->h); }   // Standbild für den Notbetrieb (alle 5 Bilder)
-    std::lock_guard<std::mutex> sl(O->sm);
-    // nicht zu weit vorlaufen: hängt die Karte hinterher, Zeitstempel nachziehen
-    unsigned int buf = 0; O->out->GetBufferedVideoFrameCount(&buf); if (buf == 0) { BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp); O->next = hw + O->dur * 2; }
-    O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
-    if (O->aOn) { const ABlk* B = O->src == 3 ? nullptr : aBlk(O->rbTick[fi] - (O->src == 0 ? O->delay : 0)); unsigned n = B ? (unsigned)(B->s.size() / 2) : (unsigned)std::lround(48000.0 * O->dur / O->scale);
-      O->abuf.resize((size_t)n * 2); for (size_t k = 0; k < (size_t)n * 2; k++) O->abuf[k] = B ? (int32_t)std::lround(std::max(-1.f, std::min(1.f, B->s[k])) * 2147483520.0) : 0;
-      unsigned wr = 0; O->out->ScheduleAudioSamples(O->abuf.data(), n, O->next, O->scale, &wr); }
-    O->next += O->dur; }
+static void dlSchedOne(DlOut* O, IDeckLinkVideoFrame* f, int64_t atick) {   // ein Bild (und den Ton dazu) an die Karte
+  HRESULT hr = O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
+  if (O->aOn) { const ABlk* B = O->src == 3 ? nullptr : aBlk(atick - (O->src == 0 ? O->delay : 0)); unsigned n = B ? (unsigned)(B->s.size() / 2) : (unsigned)std::lround(48000.0 * O->dur / O->scale);
+    O->abuf.resize((size_t)n * 2); for (size_t k = 0; k < (size_t)n * 2; k++) O->abuf[k] = B ? (int32_t)std::lround(std::max(-1.f, std::min(1.f, B->s[k])) * 2147483520.0) : 0;
+    unsigned wr = 0; O->out->ScheduleAudioSamples(O->abuf.data(), n, O->next, O->scale, &wr); }
+  O->next += O->dur; (void)hr; }
+static void dlSend() {   // fertige Bilder (Grafikkarte durch) an die Karte – auch das jüngere, wenn es schon fertig ist (ein Bild weniger Latenz)
+  UINT64 done = fence->GetCompletedValue();
+  for (auto& kv : gDl) { DlOut* O = kv.second; if (O->dead || !O->out) continue;
+    int ord[FRAMES]; for (int k = 0; k < FRAMES; k++) ord[k] = k; std::sort(ord, ord + FRAMES, [&](int a, int b) { return O->slotFv[a] < O->slotFv[b]; });
+    for (int oi = 0; oi < FRAMES; oi++) { int k = ord[oi]; RbFrame* F = O->slotF[k]; if (!F || O->slotFv[k] > done) continue; O->slotF[k] = nullptr;
+      std::lock_guard<std::mutex> sl(O->sm); const int lat = gOutLat;
+      unsigned int buf = 0; O->out->GetBufferedVideoFrameCount(&buf);
+      if (buf == 0) { O->under++; O->latMiss++; BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp); O->next = hw + O->dur * lat; }   // Karte leergelaufen: Latenz nicht gehalten
+      else if ((int)buf > lat + 1) { F->state = 0; O->adjust++; continue; }   // zu viel Vorlauf (Latenz verkleinert): dieses Bild auslassen
+      IDeckLinkVideoFrame* send = F; IDeckLinkMutableVideoFrame* cp = nullptr;
+      if (!O->zc) { { std::lock_guard<std::mutex> l(O->m); if (!O->free.empty()) { cp = O->free.back(); O->free.pop_back(); } }
+        if (!cp) { F->state = 0; O->dropped++; continue; } void* d = nullptr; cp->GetBytes(&d); for (int y = 0; y < O->h; y++) memcpy((uint8_t*)d + (size_t)y * O->rowB, F->p + (size_t)y * O->pitch, (size_t)O->rowB); F->state = 0; send = cp; }
+      if (buf > 0 && (int)buf + 1 < lat) {   // Latenz vergrößert: einmal Vorlauf auffüllen (Kopie in ein Karten-Bild, nur beim Umstellen)
+        IDeckLinkMutableVideoFrame* fill = nullptr; { std::lock_guard<std::mutex> l(O->m); if (!O->free.empty()) { fill = O->free.back(); O->free.pop_back(); } }
+        if (fill) { void* d = nullptr; fill->GetBytes(&d); for (int y = 0; y < O->h; y++) memcpy((uint8_t*)d + (size_t)y * O->rowB, F->p + (size_t)y * O->pitch, (size_t)O->rowB); dlSchedOne(O, fill, O->rbTick[k]); O->adjust++; } }
+      if (O->zc) { F->state = 2; O->lastSent = F; }
+      else if (++O->lastN % 5 == 0) { void* d = nullptr; cp->GetBytes(&d); O->last.assign((uint8_t*)d, (uint8_t*)d + (size_t)O->rowB * O->h); }   // Kopier-Weg: Standbild für den Notbetrieb
+      dlSchedOne(O, send, O->rbTick[k]); } }
 }
 static void notFill(DlOut* O, uint8_t* d) {   // Bild für den Notbetrieb: Notbild (passende Größe), sonst letztes Bild, sonst Schwarz
   size_t n = (size_t)O->rowB * O->h; int md = gNotMode;
   if (md == 1) { std::lock_guard<std::mutex> l(gNotM); size_t n8 = (size_t)O->w * O->h * 2; if (gNotW == O->w && gNotH == O->h && gNotImg.size() == n8) { if (O->v210) uyvyToV210(gNotImg.data(), O->w, O->h, d, O->rowB); else memcpy(d, gNotImg.data(), n); return; } }
-  if (md != 2) { std::lock_guard<std::mutex> l(O->sm); if (O->last.size() == n) { memcpy(d, O->last.data(), n); return; } }
+  if (md != 2) { if (O->zc && O->lastSent) { for (int y = 0; y < O->h; y++) memcpy(d + (size_t)y * O->rowB, O->lastSent->p + (size_t)y * O->pitch, (size_t)O->rowB); return; }   // Notbetrieb: letztes gezeigtes Bild (sm hält der Aufrufer)
+    if (O->last.size() == n) { memcpy(d, O->last.data(), n); return; } }
   if (O->v210) { v210Black(d, O->rowB, O->h); return; } for (size_t i = 0; i < n; i += 2) { d[i] = 128; d[i + 1] = 16; } }
 static void notThread() {
   while (gRun) { Sleep(10); double b = gBeat; if (b <= 0) continue; double per = (double)gFpsD / gFpsN, late = qnow() - b;
@@ -629,7 +666,7 @@ static void notThread() {
     if (!hang) continue;
     gNotBusy = true; if (qnow() - gBeat < 0.05) { gNotBusy = false; continue; }   // Schleife ist gerade wieder losgelaufen
     for (auto& kv : gDl) { DlOut* O = kv.second; if (O->dead || !O->out) continue; std::lock_guard<std::mutex> sl(O->sm);
-      unsigned buf = 0; O->out->GetBufferedVideoFrameCount(&buf); if (buf >= 3) continue;
+      unsigned buf = 0; O->out->GetBufferedVideoFrameCount(&buf); if ((int)buf >= gOutLat) continue;
       IDeckLinkMutableVideoFrame* f = nullptr; { std::lock_guard<std::mutex> l(O->m); if (!O->free.empty()) { f = O->free.back(); O->free.pop_back(); } } if (!f) continue;
       void* d = nullptr; f->GetBytes(&d); notFill(O, (uint8_t*)d);
       if (buf == 0) { BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp); O->next = hw + O->dur * 2; }
@@ -1095,6 +1132,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     post([=] { Win* W = new Win(); W->id = id; W->monitor = mon; W->which = which; int slot = 0; for (bool f = true; f; ) { f = false; for (auto& kv : gWins) if (kv.second->slot == slot) { slot++; f = true; } } W->slot = slot;
       if (ms) { for (auto& kv : gWins) kv.second->master = false; for (auto& kv : gDl) kv.second->master = false; } W->master = ms; std::string e; if (!winOpen(W, e)) { logf("%s", e.c_str()); delete W; return; } gWins[id] = W; });
     return r.n("win", id).done(); }
+  if (c == "outlat") { if (o.count("lat")) { int v = (int)jnum(o, "lat", 3); gOutLat = std::max(1, std::min(8, v)); logf("In-to-Out-Latenz SDI: %d Bilder", (int)gOutLat); } return r.n("lat", gOutLat).done(); }
   if (c == "dlouts") { std::string a = "["; bool f = true; for (size_t i = 0; i < gIn.size(); i++) { IDeckLinkOutput* o = nullptr; if (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) == S_OK && o) { o->Release(); if (!f) a += ","; f = false; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("busyIn", gIn[i]->open).done(); } } return r.k("list").raw(a + "]").done(); }
   if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = std::max(0, std::min(3, (int)jnum(o, "src", 0))); bool ms = jnum(o, "master", 0) != 0; int id = ++gWinId; std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
     post([&] { DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; } gDl[id] = O; } else delete O; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
@@ -1108,7 +1146,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (nd >= 0) { std::lock_guard<std::mutex> l(gNdiOutM); auto n = gNdiOut.find(nd); if (n != gNdiOut.end()) n->second->crop = C; } });
     return r.done(); }
   if (c == "outs") { std::string a = "["; bool f = true; for (auto& kv : gWins) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "monitor").n("mon", kv.second->monitor).b("sync", kv.second->master).n("hz", kv.second->period > 0 ? 1 / kv.second->period : 0).n("dropped", (double)kv.second->glitches).n("delay", kv.second->delay).n("src", kv.second->which).n("w", kv.second->w).n("h", kv.second->h).k("crop").raw(cropJson(kv.second->crop)).done(); }
-    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
+    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("under", (double)kv.second->under).n("latMiss", (double)kv.second->latMiss).n("lat", gOutLat).b("direct", kv.second->zc).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
     for (auto& kv : gEnc) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "enc").b("conn", kv.second->conn).n("sent", (double)kv.second->sent).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).done(); }
     return r.k("list").raw(a + "]").done(); }
   if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }

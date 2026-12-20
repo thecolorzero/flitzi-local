@@ -87,6 +87,7 @@ static void runLater(std::function<void()> fn) { std::lock_guard<std::mutex> l(g
 static void laterTick(bool all = false) { UINT64 done = fence ? fence->GetCompletedValue() : UINT64_MAX; std::vector<LaterRel> go;
   { std::lock_guard<std::mutex> l(gLaterM); for (size_t i = 0; i < gLater.size();) { if (all || gLater[i].fv <= done) { go.push_back(std::move(gLater[i])); gLater[i] = std::move(gLater.back()); gLater.pop_back(); } else i++; } }
   for (auto& x : go) { if (x.p) x.p->Release(); if (x.srv >= 0) srvFree(x.srv); if (x.fn) x.fn(); } }
+static void waitFence(UINT64 v);   // weiter unten
 static bool mkTex(Tex& t, int w, int h, int srv, int rtvI, D3D12_RESOURCE_STATES st, DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM) {
   if (t.r && srv >= 0 && srv == t.srv) waitFence(fenceVal);   // fester Platz: Deskriptor erst überschreiben, wenn kein abgeschicktes Bild ihn mehr liest (selten: Format-/Größenwechsel)
   relLater(t.r); D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = w; d.Height = h; d.DepthOrArraySize = 1; d.MipLevels = 1; d.Format = fmt; d.SampleDesc.Count = 1;

@@ -59,7 +59,7 @@ static std::string gGpuName; static bool gWarp = false; static IDXGIAdapter3* gA
 static int gW = 1920, gH = 1080, gFpsN = 50, gFpsD = 1;
 
 enum { SRV_NULL = 0, SRV_PGM = 1, SRV_PVW = 2, SRV_IN0 = 8 };
-static const int SRV_HEAP = 464, SRV_PLP0 = 256;   // 320–463: 3D-Kulissen (k3d.h)
+static const int SRV_HEAP = 624, SRV_PLP0 = 256;   // 320–623: 3D-Kulissen (k3d.h)
    // 256–319: Player-Ebenen aus dem Videodekoder (je Player und Bild-Platz ein Paar Y/UV)       // Eingang i: SRV_IN0+2i = UYVY, +1 = RGB
 enum { RTV_PGM = 0, RTV_PVW = 1, RTV_IN0 = 4, RTV_WIN0 = 64 };      // Fenster: RTV_WIN0 + 4*slot + buffer
 static D3D12_CPU_DESCRIPTOR_HANDLE srvCpu(int i) { auto h = srvHeap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * srvInc; return h; }

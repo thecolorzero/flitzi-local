@@ -2,7 +2,7 @@
 const { spawn } = require('child_process'); const net = require('net'); const path = require('path'); const fs = require('fs'); const zlib = require('zlib');
 const TMP = process.env.RUNNER_TEMP || '.'; const sleep = ms => new Promise(r => setTimeout(r, ms));
 const f = path.join(TMP, 'kul-probe.fzk3'); fs.writeFileSync(f, zlib.gunzipSync(fs.readFileSync(path.join(__dirname, 'assets', 'kulisse-gold.fzk3.gz'))));
-const MODES = [[8 | 4 | 1024, 'Ausgang nur löschen (rot)'], [8 | 4 | 2048, 'Ausgang mit Maschinen-Pipeline (Balken)'], [8 | 1024, 'Schatten + Löschen'], [4 | 2 | 1024, 'Form grün + Löschen'], [8 | 4 | 1, 'Tonwert rot']];
+const MODES = [[8 | 4 | 1, 'Tonwert rot'], [0, 'alles']];
 (async () => {
   for (const [m, name] of MODES) {
     const PIPE = 'fzk3p' + m, LOG = path.join(TMP, 'eng-k3p-' + m + '.log');

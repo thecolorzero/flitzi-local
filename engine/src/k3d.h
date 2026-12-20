@@ -19,7 +19,7 @@ cbuffer Mt : register(b1) { float4 mA; float4 mB; float4 mC; float4 mD; float4 m
 Texture2D TX[12] : register(t0);
 Texture2D ENV : register(t12);
 Texture2D<float> SHD : register(t13);
-Texture2DMS<float4> HDR : register(t14);
+Texture2D<float4> HDR : register(t14);   // aufgelöstes HDR-Bild (Kantenglättung schon gemittelt)
 SamplerState S0 : register(s0); SamplerState S1 : register(s1); SamplerComparisonState S2 : register(s2);
 static const float PI = 3.14159265;
 struct VI { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float3 c : COLOR0; };
@@ -88,8 +88,8 @@ float3 toS(float3 c) { c = saturate(c); return c <= 0.0031308 ? c * 12.92 : 1.05
 float4 ps_tm(float4 p : SV_Position) : SV_Target {   // je Abtastpunkt Tonwerte, dann mitteln: glatte Kanten auch an sehr hellen Stellen
   if (vpS.z > 0.5 && vpS.z < 1.5) return float4(1, 0, 0, 1);
   int2 q = int2(p.xy); float3 acc = 0; float aa = 0;
-  [unroll] for (int s = 0; s < 4; s++) { float4 h = HDR.Load(q, s); float a = saturate(h.a); if (a < 1e-5) continue; acc += toS(neutral(max(h.rgb / a, 0) * camPos.w)) * a; aa += a; }
-  float A = aa / 4; float3 C = aa > 0 ? acc / aa : 0;
+  { float4 h = HDR.Load(int3(q, 0)); float a = saturate(h.a); if (a > 1e-5) { acc = toS(neutral(max(h.rgb / a, 0) * camPos.w)) * a; aa = a; } }
+  float A = aa; float3 C = aa > 0 ? acc / aa : 0;
   float3 bc = bgC.rgb; if (bg2C.w > 0.5) { float2 u = p.xy / vpS.xy; bc = lerp(bgC.rgb, bg2C.rgb, saturate(u.x * 0.35 + u.y * 0.65)); }   // Verlauf (wie im Werkzeug)
   float oa = A + bgC.a * (1 - A); float3 o = oa > 1e-5 ? (C * A + bc * bgC.a * (1 - A)) / oa : 0; return float4(o, oa); }
 )";
@@ -131,7 +131,7 @@ struct K3Data {
   ~K3Data() { for (auto& p : parts) { rel(p.vb); rel(p.ib); } for (auto& t : tex) rel(t.r); rel(env); }
 };
 // Zeichenziele (je Kulisse eins, eins für „Als Video rechnen“)
-struct K3Rt { int w = 0, h = 0; ID3D12Resource *hdr = nullptr, *dep = nullptr, *shd = nullptr, *cb = nullptr; uint8_t* cbp = nullptr; Tex out; int slot = 0;
+struct K3Rt { int w = 0, h = 0; ID3D12Resource *res = nullptr; D3D12_RESOURCE_STATES resSt = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; ID3D12Resource *hdr = nullptr, *dep = nullptr, *shd = nullptr, *cb = nullptr; uint8_t* cbp = nullptr; Tex out; int slot = 0;
   D3D12_RESOURCE_STATES hdrSt = D3D12_RESOURCE_STATE_RENDER_TARGET, shdSt = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; int blk[2] = {0, 0}; int cur = 0; int cbN = 0; };
 struct K3Scene { std::shared_ptr<K3Data> D, pend; K3Rt rt; int64_t swapT = -100; double ph = 0; int state = 0; bool autoPlay = true, wasOn = false, loopOv = false; int loop = -1; std::string err, file; std::atomic<int> loading{0}; uint64_t drawn = 0; bool dirty = true; };
 static K3Scene gK3[K3_N];
@@ -200,20 +200,21 @@ static D3D12_RESOURCE_DESC k3Tex2D(int w, int h, DXGI_FORMAT f, int ms, D3D12_RE
 static D3D12_RESOURCE_DESC k3Buf(UINT64 n) { D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = n; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; return d; }
 
 static void k3RtFree(K3Rt& R, bool now) {
-  ID3D12Resource *a = R.hdr, *b = R.dep, *c = R.shd, *d = R.cb, *e = R.out.r; R.hdr = R.dep = R.shd = R.cb = nullptr; R.out.r = nullptr; R.cbp = nullptr; R.w = R.h = 0;
-  auto f = [=]() mutable { rel(a); rel(b); rel(c); rel(d); rel(e); }; if (now) f(); else k3Later(f); }
+  ID3D12Resource *a = R.hdr, *b = R.dep, *c = R.shd, *d = R.cb, *e = R.out.r, *g = R.res; R.hdr = R.dep = R.shd = R.cb = R.res = nullptr; R.out.r = nullptr; R.cbp = nullptr; R.w = R.h = 0;
+  auto f = [=]() mutable { rel(a); rel(b); rel(c); rel(d); rel(e); rel(g); }; if (now) f(); else k3Later(f); }
 static void k3RtSrvs(K3Rt& R, int blk, K3Data* D) {   // Tabelle: 0–11 Texturen, 12 Umgebung, 13 Schatten, 14 HDR-Bild
   for (int i = 0; i < 15; i++) { D3D12_SHADER_RESOURCE_VIEW_DESC sd = {}; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     ID3D12Resource* r = nullptr;
     if (i < K3_TEX) { if (D && i < (int)D->tex.size()) { r = D->tex[i].r; sd.Format = D->tex[i].srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM; sd.Texture2D.MipLevels = D->tex[i].mips; } }
     else if (i == 12) { sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; if (D && D->env) { r = D->env; sd.Texture2D.MipLevels = D->envMips; } }
     else if (i == 13) { sd.Format = DXGI_FORMAT_R32_FLOAT; r = R.shd; }
-    else { sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS; r = R.hdr; }
+    else { sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; r = R.res; }
     dev->CreateShaderResourceView(r, &sd, srvCpu(blk + i)); } }
 static bool k3RtMake(K3Rt& R, int w, int h, bool withOut) {
   R.w = w; R.h = h;
   D3D12_CLEAR_VALUE c0 = {}; c0.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
   R.hdr = k3Res(k3Tex2D(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, K3_MS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET, &c0); R.hdrSt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+  R.res = k3Res(k3Tex2D(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_NONE), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr); R.resSt = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
   D3D12_CLEAR_VALUE c1 = {}; c1.Format = DXGI_FORMAT_D32_FLOAT; c1.DepthStencil.Depth = 0;
   R.dep = k3Res(k3Tex2D(w, h, DXGI_FORMAT_D32_FLOAT, K3_MS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_DEPTH_WRITE, &c1);
   D3D12_CLEAR_VALUE c2 = {}; c2.Format = DXGI_FORMAT_D32_FLOAT; c2.DepthStencil.Depth = 1;
@@ -222,7 +223,7 @@ static bool k3RtMake(K3Rt& R, int w, int h, bool withOut) {
   if (withOut) { D3D12_CLEAR_VALUE c3 = {}; c3.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     R.out.r = k3Res(k3Tex2D(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &c3);
     R.out.w = w; R.out.h = h; R.out.st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; R.out.rtv = -1; }
-  if (!R.hdr || !R.dep || !R.shd || !R.cb || (withOut && !R.out.r)) { k3RtFree(R, true); return false; }
+  if (!R.hdr || !R.res || !R.dep || !R.shd || !R.cb || (withOut && !R.out.r)) { k3RtFree(R, true); return false; }
   { D3D12_RANGE nr = {0, 0}; R.cb->Map(0, &nr, (void**)&R.cbp); }
   dev->CreateRenderTargetView(R.hdr, nullptr, k3RtvH(R.slot * 2)); if (withOut) dev->CreateRenderTargetView(R.out.r, nullptr, k3RtvH(R.slot * 2 + 1));
   dev->CreateDepthStencilView(R.dep, nullptr, k3DsvH(R.slot * 2));
@@ -346,7 +347,7 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
   memcpy(R.cbp + (size_t)cbI * K3_CB, &cb, std::min(sizeof cb, (size_t)K3_CB)); D3D12_GPU_VIRTUAL_ADDRESS cba = R.cb->GetGPUVirtualAddress() + (UINT64)cbI * K3_CB;
   if (dbg & (32 | 64 | 128 | 256 | 512)) for (int i = 0; i < 15; i++) { bool z = (dbg & 32) || ((dbg & 64) && i < 12) || ((dbg & 128) && i == 12) || ((dbg & 256) && i == 13) || ((dbg & 512) && i == 14); if (!z) continue;   // Fehlersuche: Plätze leeren
     D3D12_SHADER_RESOURCE_VIEW_DESC sd = {}; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Format = i == 13 ? DXGI_FORMAT_R32_FLOAT : i >= 12 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.ViewDimension = i == 14 ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D; if (i != 14) sd.Texture2D.MipLevels = 1; dev->CreateShaderResourceView(nullptr, &sd, srvCpu(blk + i)); }
+    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1; dev->CreateShaderResourceView(nullptr, &sd, srvCpu(blk + i)); }
   c->SetGraphicsRootSignature(k3Root); c->SetGraphicsRootConstantBufferView(0, cba); c->SetGraphicsRootDescriptorTable(2, srvGpu(blk));
   c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   auto parts = [&](bool mats) { for (auto& p : D.parts) { if (!p.vb) continue; D3D12_VERTEX_BUFFER_VIEW vb = {p.vb->GetGPUVirtualAddress(), p.nV * 44, 44}; D3D12_INDEX_BUFFER_VIEW ib = {p.ib->GetGPUVirtualAddress(), p.nI * 4, DXGI_FORMAT_R32_UINT};
@@ -360,7 +361,8 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
     D3D12_VIEWPORT vp = {0, 0, (float)R.w, (float)R.h, 0, 1}; D3D12_RECT sc = {0, 0, R.w, R.h}; c->RSSetViewports(1, &vp); c->RSSetScissorRects(1, &sc); c->OMSetRenderTargets(1, &rh, FALSE, &dh);
     c->SetPipelineState(k3Pso); if (!(dbg & 8)) parts(true);
     if (f.wall[3] > 0.001f && sh) { c->SetPipelineState(k3PsoWall); c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); c->DrawInstanced(4, 1, 0, 0); } }
-  k3Bar(c, R.hdr, R.hdrSt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  k3Bar(c, R.hdr, R.hdrSt, D3D12_RESOURCE_STATE_RESOLVE_SOURCE); k3Bar(c, R.res, R.resSt, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+  c->ResolveSubresource(R.res, 0, R.hdr, 0, DXGI_FORMAT_R16G16B16A16_FLOAT); k3Bar(c, R.res, R.resSt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   if (tonemapOut && (dbg & (1024 | 2048))) { k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); auto oh = k3RtvH(R.slot * 2 + 1);
     if (dbg & 1024) { const float red[4] = {1, 0, 0, 1}; c->ClearRenderTargetView(oh, red, 0, nullptr); }
     else { c->SetGraphicsRootSignature(rootSig); draw(oh, R.w, R.h, -1, psoBars, 0, 0, 1, 1, 1, -1, 0); c->SetGraphicsRootSignature(k3Root); }

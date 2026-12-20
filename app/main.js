@@ -205,7 +205,7 @@ function engStart() {
   }); return ENG.starting;
 }
 /* Zustand merken, damit die Maschine nach einem Absturz genau so weiterläuft (Format, Eingänge, Ausgänge mit Sync, Programm/Vorschau) */
-const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null, pl: new Map(), plpos: new Map(), ovl: {} };
+const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null, pl: new Map(), plpos: new Map(), ovl: {}, lut: new Map() };
 /* ---------- Langzeit-Protokoll (z. B. 8-h-Test): alle 10 s eine Zeile CSV mit Takt, Bildern, Drift, Last, Ton, Notbetrieb ---------- */
 const PROT = { on: false, file: '', t0: 0, f0: 0, n: 0, last: null, sum: null, tm: null };
 function protDir() { const d = path.join(app.getPath('userData'), 'protokolle'); try { fs.mkdirSync(d, { recursive: true }); } catch (e) {} return d; }
@@ -267,13 +267,14 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c;
   if (c === 'format') setTimeout(() => notPush().catch(() => {}), 80);
   if (c === 'format' && Object.keys(ATON.g).length) setTimeout(() => engRaw(Object.assign({ c: 'audio' }, ATON.g)).catch(() => {}), 50);
   if (c === 'format' && !ENGS._devs) { ENGS._devs = true; setTimeout(() => atonDevs().catch(() => {}), 120); }
-  if (c === 'format') { ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter }; if (GFX.cfg && (GFX.w !== cmd.w || GFX.h !== cmd.h)) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 300); }
+  if (c === 'format') { ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter, bits: cmd.bits | 0 || 8 }; if (GFX.cfg && (GFX.w !== cmd.w || GFX.h !== cmd.h)) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 300); }
   else if (c === 'dlout') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.dls.set(res.win, { dev: cmd.dev, master: !!cmd.master, src: cmd.src | 0 }); ENGS.map.set(res.win, res.win); }
   else if (c === 'dlclose') ENGS.dls.delete(cmd._orig || cmd.id);
   else if (c === 'indelay') { if (+cmd.ms > 0) ENGS.indl.set(cmd.i, +cmd.ms); else ENGS.indl.delete(cmd.i); }
   else if (c === 'src') { const id = cmd._orig || cmd.id, w = ENGS.wins.get(id), d = ENGS.dls.get(id); if (w) w.which = cmd.src; if (d) d.src = cmd.src; }
   else if (c === 'delay') { const id = cmd._orig || cmd.id, w = ENGS.wins.get(id) || ENGS.dls.get(id); if (w) w.ms = cmd.ms; }
   else if (c === 'master') { const id = cmd._orig || cmd.id; for (const [k, w] of ENGS.wins) w.master = k === id; for (const [k, w] of ENGS.dls) w.master = k === id; }
+  else if (c === 'lut') { if (cmd.file) ENGS.lut.set(cmd.i, { file: cmd.file, mix: cmd.mix }); else ENGS.lut.delete(cmd.i); }
   else if (c === 'open') ENGS.inputs.add(cmd.i); else if (c === 'close') ENGS.inputs.delete(cmd.i);
   else if (c === 'win') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.wins.set(res.win, { mon: cmd.mon, which: cmd.which, master: !!cmd.master }); ENGS.map.set(res.win, res.win); }
   else if (c === 'winclose') ENGS.wins.delete(cmd._orig || cmd.id);
@@ -296,6 +297,7 @@ async function atonDevs() {   // Ton-Geräte (ASIO, Mikrofone, Abhören) – auc
 setInterval(async () => { if (!ENG.sock || !ENGS.pl.size) return; const r = await engRaw({ c: 'pllist' }, 1500); if (!r || !r.ok) return; const now = Date.now(); for (const x of r.list || []) ENGS.plpos.set(x.p, { pos: x.pos, state: x.state, t: now }); }, 1000);
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
   await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }
+  for (const [i, x] of ENGS.lut) await engRaw({ c: 'lut', i, file: x.file, mix: x.mix });
   if (Object.keys(ATON.g).length) await engRaw(Object.assign({ c: 'audio' }, ATON.g)); await notPush().catch(() => {});
   for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); if (w.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, w.crop)); } }
   for (const [orig, d] of ENGS.dls) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0 }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); if (d.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, d.crop)); } }
@@ -556,6 +558,11 @@ async function engCall(cmd) {
   if (cmd.c === 'hw') { const A = ENG.sock ? await engRaw({ c: 'adapters' }, 3000) : null, H = ENG.sock ? await engRaw({ c: 'hello' }, 2000) : null;
     const same = H && H.ok && GPU.ven ? (GPU.ven === H.vendor && GPU.dev === H.device) : null;
     return { ok: true, cfg: HWS, adapters: (A && A.list) || [], engine: H && H.ok ? { name: H.gpu, luid: H.luid, vramMB: H.vramMB, warp: H.warp } : null, chrome: { name: GPU.name, ven: GPU.ven, dev: GPU.dev }, same, fatal: ENG.fatal || '', gfx: { mode: GFX.mode, err: GFX.err || '' } }; }
+  if (cmd.c === 'lutsave') {   // .cube aus dem Fenster in den App-Ordner (die Maschine liest Dateien von der Platte)
+    const t = String(cmd.text || ''); if (!/LUT_3D_SIZE/.test(t) || t.length > 64 * 1024 * 1024) return { ok: false, error: 'Keine 3D-LUT (.cube)' };
+    const dir = path.join(app.getPath('userData'), 'luts'); try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
+    const nm = String(cmd.name || 'lut').replace(/[^\w\- .äöüÄÖÜß]+/g, '_').replace(/\.cube$/i, '').slice(0, 80) || 'lut'; const f = path.join(dir, nm + '.cube');
+    try { fs.writeFileSync(f, t); } catch (e) { return { ok: false, error: 'Konnte LUT nicht speichern' }; } return { ok: true, file: f, name: nm }; }
   if (cmd.c === 'hwset') { if (cmd.adapter != null) { HWS.adapter = String(cmd.adapter || ''); HWS.adapterName = String(cmd.name || ''); } if (cmd.gfxPath === 'gpu' || cmd.gfxPath === 'cpu') HWS.gfxPath = cmd.gfxPath; if (cmd.encGpu != null) HWS.encGpu = /^\d$/.test(String(cmd.encGpu)) ? +cmd.encGpu : null; hwsSave(); log('Hardware-Einstellung:', JSON.stringify(HWS)); return { ok: true, cfg: HWS, restart: true }; }
   if (cmd.c === 'relaunch') { if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, error: 'Im Live- oder Show-Modus wird nicht neu gestartet – erst auf „Vorbereiten“ stellen.' }; log('Neustart auf Wunsch (Hardware-Einstellung)'); quitting = true; ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} setTimeout(() => { app.relaunch(); app.exit(0); }, 700); return { ok: true }; }
   // Windows-Show-Profil (Energie, Bildschirmschoner, Benachrichtigungen, Windows Update, Priorität) – an/aus/Status

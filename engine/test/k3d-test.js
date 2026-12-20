@@ -107,6 +107,19 @@ function norm(v) { const l = Math.hypot(...v); return v.map(x => x / l); }
     console.log('  Takt mit „' + nm + '“ auf Sendung (WARP, 1280×720): GPU ' + (Sx.gpuMs || 0).toFixed(1) + ' ms (max ' + (Sx.gpuMsMax || 0).toFixed(1) + '), CPU ' + (Sx.cpuMs || 0).toFixed(1) + ' ms, verspätet ' + Sx.late);
     await call({ c: 'cut', src: -1 }); }
   await call({ c: 'k3close', k: 2 });
+  // Maschine: LUT aufs Programm (umkehren), Stärke, aus; 16 Bit Gleitkomma
+  { const cube = path.join(TMP, 'umkehr.cube'); let t = 'TITLE "umkehr"\nLUT_3D_SIZE 2\n'; for (let b = 0; b < 2; b++) for (let g = 0; g < 2; g++) for (let r = 0; r < 2; r++) t += (1 - r) + ' ' + (1 - g) + ' ' + (1 - b) + '\n'; fs.writeFileSync(cube, t);
+    await call({ c: 'cut', src: 6000 }); await sleep(500); const A = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0];
+    const Lu = await call({ c: 'lut', i: -1, file: cube, mix: 1 }); ok(Lu.ok && Lu.size === 2, 'LUT laden (' + (Lu.error || Lu.size + '³') + ')'); await sleep(500);
+    const B = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0]; ok(Math.abs(B[0] - (255 - A[0])) < 14 && Math.abs(B[2] - (255 - A[2])) < 14, 'LUT kehrt das Programm um (' + JSON.stringify(A) + ' → ' + JSON.stringify(B) + ')');
+    await call({ c: 'lut', i: -1, file: cube, mix: 0.5 }); await sleep(400); const Cm = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0]; ok(Math.abs(Cm[0] - 128) < 16, 'LUT halb stark (' + JSON.stringify(Cm) + ')');
+    const Ls = await call({ c: 'luts' }); ok(Ls.ok && Ls.list && Ls.list.length === 1 && Ls.list[0].i === -1, 'LUT-Liste');
+    const Lb = await call({ c: 'lut', i: 0, file: path.join(TMP, 'gibtsnicht.cube') }); ok(!Lb.ok && /nicht gefunden/.test(Lb.error || ''), 'Fehlende LUT meldet Fehler');
+    await call({ c: 'lut', i: -1, file: '' }); await sleep(400); const D = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0]; ok(Math.abs(D[0] - A[0]) < 8, 'LUT aus: wie vorher');
+    const F = await call({ c: 'format', w: 1280, h: 720, fps: 25, den: 1, bits: 16 }); await sleep(800); const E = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0];
+    ok(F.ok && Math.abs(E[0] - A[0]) < 12 && Math.abs(E[1] - A[1]) < 12, '16 Bit Gleitkomma: gleiches Bild (' + JSON.stringify(E) + ')');
+    await call({ c: 'lut', i: -1, file: cube, mix: 1 }); await sleep(500); const G = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0]; ok(Math.abs(G[0] - (255 - A[0])) < 14, 'LUT auch in 16 Bit');
+    await call({ c: 'lut', i: -1, file: '' }); await call({ c: 'format', w: 1280, h: 720, fps: 25, den: 1, bits: 8 }); await sleep(500); await call({ c: 'cut', src: -1 }); }
   // Live-Bild blieb im Takt, während gerechnet wurde
   ok((await call({ c: 'hello' })).ok, 'Maschine läuft');
   await call({ c: 'k3close', k: 0 }); await call({ c: 'k3close', k: 1 }); await sleep(300); P = await px(6000, [[0.5, 0.5]]); ok(!P.length || P[0][0] + P[0][1] + P[0][2] < 10, 'Schließen: Quelle leer');

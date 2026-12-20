@@ -26,7 +26,7 @@ static bool ggInit() {
 
 static bool ggMid(DXGI_FORMAT fmt, int w, int h) {   // Zwischenpuffer im Format der Chromium-Textur (Kopieren braucht gleiches Format)
   if (gGG.fmt == fmt && gGG.w == w && gGG.h == h && gGG.mid[0].r) return true;
-  flushGpu(); for (int k = 0; k < 4; k++) { rel(gGG.mid[k].r); gGG.mid[k] = Tex(); gGG.used[k] = 0; }
+  for (int k = 0; k < 4; k++) { relLater(gGG.mid[k].r); gGG.mid[k] = Tex(); gGG.used[k] = 0; }
   for (int k = 0; k < 4; k++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = (UINT64)w; d.Height = (UINT)h; d.DepthOrArraySize = 1; d.MipLevels = 1; d.Format = fmt; d.SampleDesc.Count = 1;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void**)&gGG.mid[k].r))) return false;
     gGG.mid[k].w = w; gGG.mid[k].h = h; gGG.mid[k].st = D3D12_RESOURCE_STATE_COMMON; gGG.mid[k].srv = SRV_GG0 + k;
@@ -58,7 +58,7 @@ static std::string ggFrame(double hv, int cx, int cy, int cw, int ch) {
 // im Takt (aus gfxUpload): neuesten Puffer in die Grafik-Textur zeichnen (Kanalfolge wie beim CPU-Weg)
 static bool ggTick() {
   if (!gGG.on) return false; int idx; { std::lock_guard<std::mutex> l(gGG.m); idx = gGG.latest; } if (idx < 0) return gG.has;
-  if (gG.tex.w != gGG.w || gG.tex.h != gGG.h || gG.tex.rtv < 0) { flushGpu(); mkTex(gG.tex, gGG.w, gGG.h, SRV_GFX, RTV_GFX, D3D12_RESOURCE_STATE_RENDER_TARGET); gG.w = gGG.w; gG.h = gGG.h; }
+  if (gG.tex.w != gGG.w || gG.tex.h != gGG.h || gG.tex.rtv < 0) { mkTex(gG.tex, gGG.w, gGG.h, SRV_GFX, RTV_GFX, D3D12_RESOURCE_STATE_RENDER_TARGET); gG.w = gGG.w; gG.h = gGG.h; }
   if (idx == gGG.drawn) return true;
   Tex& M = gGG.mid[idx]; barrier(M.r, M.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(gG.tex.r, gG.tex.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
   draw(rtv(gG.tex.rtv), gGG.w, gGG.h, M.srv, psoSwz, 0, 0, 1, 1, 1, -1, 0);

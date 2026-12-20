@@ -268,11 +268,15 @@ static bool k3RtMake(K3Rt& R, int w, int h, bool withOut) {
 }
 
 // ---------- Datei lesen und auf die Grafikkarte bringen (eigener Faden, eigene Befehlsliste) ----------
+/* Hintergrund-Warteschlange (normale Priorität) für Laden und Rendern – die Sendung hat ihre eigene mit höchster Priorität */
+static ID3D12CommandQueue* k3BgQueue() { static ID3D12CommandQueue* q = nullptr; static std::once_flag once; std::call_once(once, [] {
+    D3D12_COMMAND_QUEUE_DESC d = {}; d.Type = D3D12_COMMAND_LIST_TYPE_DIRECT; d.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL; if (FAILED(dev->CreateCommandQueue(&d, __uuidof(ID3D12CommandQueue), (void**)&q))) q = nullptr; });
+  return q ? q : queue; }
 struct K3Up { ID3D12CommandAllocator* al = nullptr; ID3D12GraphicsCommandList* l = nullptr; ID3D12Fence* f = nullptr; HANDLE ev = nullptr; UINT64 v = 0; std::vector<ID3D12Resource*> tmp;
   bool init() { if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&al))) return false;
     if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&l))) return false;
     dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&f); ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); return f && ev; }
-  void run() { l->Close(); ID3D12CommandList* ls[] = {l}; queue->ExecuteCommandLists(1, ls); queue->Signal(f, ++v); if (f->GetCompletedValue() < v) { f->SetEventOnCompletion(v, ev); WaitForSingleObject(ev, 30000); }
+  void run() { l->Close(); ID3D12CommandList* ls[] = {l}; ID3D12CommandQueue* q = k3BgQueue(); q->ExecuteCommandLists(1, ls); q->Signal(f, ++v); if (f->GetCompletedValue() < v) { f->SetEventOnCompletion(v, ev); WaitForSingleObject(ev, 30000); }
     for (auto* r : tmp) r->Release(); tmp.clear(); al->Reset(); l->Reset(al, nullptr); }
   ~K3Up() { if (l) l->Close(); for (auto* r : tmp) r->Release(); rel(l); rel(al); rel(f); if (ev) CloseHandle(ev); }
   ID3D12Resource* buffer(const void* p, size_t n, D3D12_RESOURCE_STATES fin) {
@@ -452,42 +456,56 @@ static void k3Tick() {
 struct K3Off { std::atomic<int> state{0}; std::atomic<int> done{0}, total{0}; std::atomic<bool> stop{false}; std::string err, pipe; std::mutex m; K3Rt rt; double t0 = 0; };
 static K3Off gK3Off;
 static void k3OffRun(std::shared_ptr<K3Data> D, int w, int h, double fps, double from, double to, std::wstring pname, int loopOv) {
-  K3Rt& R = gK3Off.rt; int fin = 3; { K3Up U; ID3D12Resource* rb = nullptr; HANDLE p = INVALID_HANDLE_VALUE;
-  auto fail = [&](const std::string& e) { std::lock_guard<std::mutex> l(gK3Off.m); gK3Off.err = e; fin = 4; logf("3D-Kulisse rechnen: %s", e.c_str()); };
+  /* Rendern wie Media Encoder: 3 Puffer im Wechsel – die Grafikkarte rechnet das nächste Bild, während das vorige an ffmpeg geht.
+     Eigene Warteschlange mit normaler Priorität; die Sendung behält ihre höchste. Gerendert wird nur in der Vorbereitung (App-Kern sperrt Live/Show). */
+  const int NB = 3; K3Rt& R = gK3Off.rt; int fin = 3;
+  { ID3D12CommandAllocator* al[NB] = {}; ID3D12GraphicsCommandList* L = nullptr; ID3D12Fence* F = nullptr; HANDLE fev = CreateEventW(nullptr, FALSE, FALSE, nullptr); UINT64 fv[NB] = {}, v = 0; ID3D12Resource* rb[NB] = {};
+  HANDLE p = INVALID_HANDLE_VALUE; ID3D12CommandQueue* Q = k3BgQueue();
+  auto fail = [&](const std::string& e) { std::lock_guard<std::mutex> l(gK3Off.m); gK3Off.err = e; fin = 4; logf("3D-Rendern: %s", e.c_str()); };
+  auto waitV = [&](UINT64 x) { if (x && F->GetCompletedValue() < x) { F->SetEventOnCompletion(x, fev); WaitForSingleObject(fev, 30000); } };
   do {
-    if (!U.init()) { fail("Grafikkarte: Befehlsliste ging nicht"); break; }
+    bool ok = !!fev && SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&F));
+    for (int i = 0; ok && i < NB; i++) ok = SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&al[i]));
+    if (ok) ok = SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al[0], nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&L)); if (ok) L->Close();
+    if (!ok) { fail("Grafikkarte: Befehlsliste ging nicht"); break; }
     R.slot = K3_N; R.blk[0] = SRV_K3OFF; R.pair = SRV_K3OFF + 16; R.out.srv = -1; if (!k3RtMake(R, w, h, true)) { fail("Grafikkarte: zu wenig Speicher für dieses Format"); break; }
     k3RtSrvs(R, R.blk[0], D.get());
-    UINT pitch = ((UINT)w * 4 + 255) & ~255u; rb = k3Res(k3Buf((UINT64)pitch * h), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, nullptr); if (!rb) { fail("Grafikkarte: Lese-Puffer ging nicht"); break; }
+    UINT pitch = ((UINT)w * 4 + 255) & ~255u; for (int i = 0; ok && i < NB; i++) ok = !!(rb[i] = k3Res(k3Buf((UINT64)pitch * h), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, nullptr));
+    if (!ok) { fail("Grafikkarte: Lese-Puffer ging nicht"); break; }
     p = CreateNamedPipeW(pname.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 23, 0, 0, nullptr);
     if (p == INVALID_HANDLE_VALUE) { fail("Pipe ging nicht"); break; }
     OVERLAPPED ov = {}; ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); ConnectNamedPipe(p, &ov); bool con = GetLastError() == ERROR_PIPE_CONNECTED;
     if (!con && GetLastError() == ERROR_IO_PENDING) { for (int i = 0; i < 300 && !gK3Off.stop; i++) if (WaitForSingleObject(ov.hEvent, 100) == WAIT_OBJECT_0) { con = true; break; } }
     if (!con) { CancelIo(p); CloseHandle(ov.hEvent); fail(gK3Off.stop ? "abgebrochen" : "ffmpeg hat sich nicht verbunden"); break; }
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // Sendung geht vor: Rechnen nur in den Lücken
-    gK3Off.state = 2; int N = gK3Off.total; std::vector<uint8_t> row((size_t)w * 4 * h);
-    for (int f = 0; f < N && !gK3Off.stop; f++) {
-      double t = from + f / fps; if (t > to) t = to;
-      ID3D12DescriptorHeap* hs[] = {srvHeap}; U.l->SetDescriptorHeaps(1, hs);
-      k3Record(U.l, *D, R, t, 0, R.blk[0], true, loopOv);
-      k3Bar(U.l, R.out.r, R.out.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      D3D12_TEXTURE_COPY_LOCATION s = {}, d = {}; s.pResource = R.out.r; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; d.pResource = rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-      d.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.PlacedFootprint.Footprint.Width = w; d.PlacedFootprint.Footprint.Height = h; d.PlacedFootprint.Footprint.Depth = 1; d.PlacedFootprint.Footprint.RowPitch = pitch;
-      U.l->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr); k3Bar(U.l, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-      double tq = qnow(); U.run(); { double d = qnow() - tq; if (d > 0.0005) Sleep((DWORD)std::min(25.0, d * 1000 * 0.6 + 1)); }   // Grafikkarte im Wechsel mit der Sendung teilen (17 verlorene Bilder im Test)
-      uint8_t* m = nullptr; D3D12_RANGE rr = {0, (SIZE_T)pitch * h}; if (FAILED(rb->Map(0, &rr, (void**)&m))) { fail("Lesen ging nicht"); break; }
-      for (int y = 0; y < h; y++) memcpy(&row[(size_t)y * w * 4], m + (size_t)y * pitch, (size_t)w * 4); D3D12_RANGE nr = {0, 0}; rb->Unmap(0, &nr);
-      size_t off = 0; bool ok = true; while (ok && off < row.size()) { DWORD wr = 0; ResetEvent(ov.hEvent); BOOL r = WriteFile(p, row.data() + off, (DWORD)std::min<size_t>(row.size() - off, 1 << 22), &wr, &ov);
-        if (!r && GetLastError() == ERROR_IO_PENDING) { while (!gK3Off.stop && WaitForSingleObject(ov.hEvent, 200) == WAIT_TIMEOUT) {} if (gK3Off.stop) { CancelIoEx(p, &ov); GetOverlappedResult(p, &ov, &wr, TRUE); ok = false; break; } r = GetOverlappedResult(p, &ov, &wr, FALSE); }
-        if (!r || !wr) ok = false; off += wr; }
-      if (!ok) { if (!gK3Off.stop) fail("ffmpeg hat die Verbindung beendet"); break; }
-      gK3Off.done = f + 1; }
-    FlushFileBuffers(p); CloseHandle(ov.hEvent);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    gK3Off.state = 2; int N = gK3Off.total; std::vector<uint8_t> row(pitch == (UINT)w * 4 ? 0 : (size_t)w * 4 * h);
+    auto put = [&](const uint8_t* src, size_t len) { size_t off = 0; while (off < len) { DWORD wr = 0; ResetEvent(ov.hEvent); BOOL r = WriteFile(p, src + off, (DWORD)std::min<size_t>(len - off, 1 << 22), &wr, &ov);
+        if (!r && GetLastError() == ERROR_IO_PENDING) { while (!gK3Off.stop && WaitForSingleObject(ov.hEvent, 200) == WAIT_TIMEOUT) {} if (gK3Off.stop) { CancelIoEx(p, &ov); GetOverlappedResult(p, &ov, &wr, TRUE); return false; } r = GetOverlappedResult(p, &ov, &wr, FALSE); }
+        if (!r || !wr) return false; off += wr; } return true; };
+    for (int f = 0; f < N + NB - 1 && ok && !gK3Off.stop; f++) {
+      if (f < N) {   // Bild f in Puffer f%3 rechnen und abschicken (ohne zu warten)
+        int k = f % NB; waitV(fv[k]); al[k]->Reset(); L->Reset(al[k], nullptr);
+        double t = from + f / fps; if (t > to) t = to;
+        ID3D12DescriptorHeap* hs[] = {srvHeap}; L->SetDescriptorHeaps(1, hs);
+        k3Record(L, *D, R, t, 0, R.blk[0], true, loopOv);
+        k3Bar(L, R.out.r, R.out.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION s = {}, d = {}; s.pResource = R.out.r; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; d.pResource = rb[k]; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        d.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.PlacedFootprint.Footprint.Width = w; d.PlacedFootprint.Footprint.Height = h; d.PlacedFootprint.Footprint.Depth = 1; d.PlacedFootprint.Footprint.RowPitch = pitch;
+        L->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr); k3Bar(L, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        L->Close(); ID3D12CommandList* ls[] = {L}; Q->ExecuteCommandLists(1, ls); Q->Signal(F, ++v); fv[k] = v; }
+      int g = f - (NB - 1); if (g < 0 || g >= N) continue;   // Bild g ist zwei Runden alt: fertig lesen und an ffmpeg
+      int k = g % NB; waitV(fv[k]); uint8_t* m = nullptr; D3D12_RANGE rr = {0, (SIZE_T)pitch * h}; if (FAILED(rb[k]->Map(0, &rr, (void**)&m))) { fail("Lesen ging nicht"); ok = false; break; }
+      bool wok; if (row.empty()) wok = put(m, (size_t)pitch * h); else { for (int y = 0; y < h; y++) memcpy(&row[(size_t)y * w * 4], m + (size_t)y * pitch, (size_t)w * 4); wok = put(row.data(), row.size()); }
+      D3D12_RANGE nr = {0, 0}; rb[k]->Unmap(0, &nr);
+      if (!wok) { if (!gK3Off.stop) fail("ffmpeg hat die Verbindung beendet"); ok = false; break; }
+      gK3Off.done = g + 1; }
+    waitV(v); FlushFileBuffers(p); CloseHandle(ov.hEvent);
     if (fin == 3 && gK3Off.stop) fin = 5;
   } while (false);
+  if (F && v) waitV(v);
   if (p != INVALID_HANDLE_VALUE) { DisconnectNamedPipe(p); CloseHandle(p); }
-  rel(rb); k3RtFree(R, true); }
-  logf("3D-Kulisse rechnen: fertig (%d Bilder, Zustand %d)", (int)gK3Off.done, fin); gK3Off.state = fin;   // erst ganz am Ende: dann ist alles freigegeben
+  for (auto& b : rb) rel(b); for (auto& a : al) rel(a); rel(L); rel(F); if (fev) CloseHandle(fev); k3RtFree(R, true); }
+  logf("3D-Rendern: fertig (%d Bilder, Zustand %d)", (int)gK3Off.done, fin); gK3Off.state = fin;   // erst ganz am Ende: dann ist alles freigegeben
 }
 
 // ---------- Befehle ----------

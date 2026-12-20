@@ -82,17 +82,16 @@ float4 ps_k3(VO i, bool ff : SV_IsFrontFace) : SV_Target {
   return float4(col, 1); }
 float4 ps_wall(WO i) : SV_Target { float s = shadowAt(i.wp); return float4(0, 0, 0, wallP.w * (1 - s)); }   // vormultipliziert: nur Abdunkeln
 
-float4 ps_red(float4 p : SV_Position) : SV_Target { return float4(1, 0, 0, 1); }
-float3 neutral(float3 c) { const float sc = 0.76, ds = 0.15; float x = min(c.r, min(c.g, c.b)); float off = x < 0.08 ? x - 6.25 * x * x : 0.04; c -= off;
-  float pk = max(c.r, max(c.g, c.b)); if (pk < sc) return c; float d = 1 - sc; float np = 1 - d * d / (pk + d - sc); c *= np / pk; float g = 1 - 1 / (ds * (pk - np) + 1); return lerp(c, float3(np, np, np), g); }
-float3 toS(float3 c) { c = saturate(c); return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055; }
-float4 ps_tm(float4 p : SV_Position) : SV_Target {   // je Abtastpunkt Tonwerte, dann mitteln: glatte Kanten auch an sehr hellen Stellen
-  if (vpS.z > 0.5 && vpS.z < 1.5) return float4(1, 0, 0, 1);
-  int2 q = int2(p.xy); float3 acc = 0; float aa = 0;
-  { float4 h = HDR.Load(int3(q, 0)); float a = saturate(h.a); if (a > 1e-5) { acc = toS(neutral(max(h.rgb / a, 0) * camPos.w)) * a; aa = a; } }
-  float A = aa; float3 C = aa > 0 ? acc / aa : 0;
-  float3 bc = bgC.rgb; if (bg2C.w > 0.5) { float2 u = p.xy / vpS.xy; bc = lerp(bgC.rgb, bg2C.rgb, saturate(u.x * 0.35 + u.y * 0.65)); }   // Verlauf (wie im Werkzeug)
-  float oa = A + bgC.a * (1 - A); float3 o = oa > 1e-5 ? (C * A + bc * bgC.a * (1 - A)) / oa : 0; return float4(o, oa); }
+float3 neutral(float3 c) { const float sc = 0.76, ds = 0.15; float x = min(c.r, min(c.g, c.b)); float off = lerp(0.04, x - 6.25 * x * x, step(x, 0.08)); c = c - off;   // Khronos PBR Neutral (wie im Werkzeug)
+  float pk = max(max(c.r, max(c.g, c.b)), 1e-6); float d = 1 - sc; float np = 1 - d * d / (pk + d - sc); float3 cm = c * (np / pk); float g = 1 - 1 / (ds * (pk - np) + 1); float3 hi = lerp(cm, float3(np, np, np), g);
+  return lerp(hi, c, step(pk, sc)); }
+float3 toS(float3 c) { c = saturate(c); float3 lo = c * 12.92, hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055; return lerp(hi, lo, step(c, 0.0031308)); }
+float4 ps_tm(float4 p : SV_Position) : SV_Target {
+  float4 h = HDR.Load(int3((int)p.x, (int)p.y, 0)); float A = saturate(h.a); float3 C = toS(neutral(max(h.rgb / max(A, 1e-5), 0) * camPos.w));
+  float2 u = p.xy / max(vpS.xy, 1); float3 bc = lerp(bgC.rgb, lerp(bgC.rgb, bg2C.rgb, saturate(u.x * 0.35 + u.y * 0.65)), step(0.5, bg2C.w));   // Verlauf (wie im Werkzeug)
+  float oa = A + bgC.a * (1 - A); float3 o = (C * A + bc * bgC.a * (1 - A)) / max(oa, 1e-5); return float4(o, oa); }
+float4 ps_tmA(float4 p : SV_Position) : SV_Target { return HDR.Load(int3((int)p.x, (int)p.y, 0)); }
+float4 ps_tmB(float4 p : SV_Position) : SV_Target { return float4(toS(neutral(float3(0.5, 0.2, 0.1) * camPos.w)), 1); }
 )";
 
 // ---------- kleine Mathe (Spalten-Matrizen wie three.js) ----------
@@ -161,8 +160,8 @@ static bool k3Init() {   // Pipeline einmal bauen (beim ersten Laden)
   D3D12_ROOT_SIGNATURE_DESC rs = {}; rs.NumParameters = 3; rs.pParameters = rp; rs.NumStaticSamplers = 3; rs.pStaticSamplers = ss; rs.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
   ID3DBlob *sig = nullptr, *se = nullptr; if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &se))) { k3Err = "3D: Wurzel-Signatur"; rel(se); return false; }
   dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&k3Root); rel(sig); rel(se); if (!k3Root) { k3Err = "3D: Wurzel-Signatur"; return false; }
-  ID3DBlob *vs = nullptr, *ps = nullptr, *vw = nullptr, *pw = nullptr, *vsh = nullptr, *vf = nullptr, *pt = nullptr, *pr = nullptr;
-  bool ok = cmp("vs_k3", "vs_5_1", &vs) && cmp("ps_k3", "ps_5_1", &ps) && cmp("vs_wall", "vs_5_1", &vw) && cmp("ps_wall", "ps_5_1", &pw) && cmp("vs_shd", "vs_5_1", &vsh) && cmp("vs_full", "vs_5_1", &vf) && cmp("ps_tm", "ps_5_1", &pt) && cmp("ps_red", "ps_5_1", &pr);
+  ID3DBlob *vs = nullptr, *ps = nullptr, *vw = nullptr, *pw = nullptr, *vsh = nullptr, *vf = nullptr, *pt = nullptr, *pr = nullptr, *pb = nullptr;
+  bool ok = cmp("vs_k3", "vs_5_1", &vs) && cmp("ps_k3", "ps_5_1", &ps) && cmp("vs_wall", "vs_5_1", &vw) && cmp("ps_wall", "ps_5_1", &pw) && cmp("vs_shd", "vs_5_1", &vsh) && cmp("vs_full", "vs_5_1", &vf) && cmp("ps_tm", "ps_5_1", &pt) && cmp("ps_tmA", "ps_5_1", &pr) && cmp("ps_tmB", "ps_5_1", &pb);
   if (ok) {
     D3D12_INPUT_ELEMENT_DESC il[4] = {{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}, {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
       {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}, {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
@@ -184,10 +183,9 @@ static bool k3Init() {   // Pipeline einmal bauen (beim ersten Laden)
     { auto d = base(); d.VS = {vf->GetBufferPointer(), vf->GetBufferSize()}; d.PS = {pt->GetBufferPointer(), pt->GetBufferSize()}; d.NumRenderTargets = 1; d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
       dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&k3PsoTm);
       d.PS = {pr->GetBufferPointer(), pr->GetBufferSize()}; dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&k3PsoRed);
-      d.InputLayout = {il, 4}; dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&k3PsoRedIL);
-      d.PS = {pt->GetBufferPointer(), pt->GetBufferSize()}; dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&k3PsoTmIL); }
+      d.PS = {pb->GetBufferPointer(), pb->GetBufferSize()}; dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&k3PsoRedIL); }
   }
-  rel(vs); rel(ps); rel(vw); rel(pw); rel(vsh); rel(vf); rel(pt); rel(pr);
+  rel(vs); rel(ps); rel(vw); rel(pw); rel(vsh); rel(vf); rel(pt); rel(pr); rel(pb);
   if (!ok) return false; if (!k3Pso || !k3PsoWall || !k3PsoShd || !k3PsoTm) { k3Err = "3D: Pipeline ließ sich nicht bauen"; logf("%s", k3Err.c_str()); return false; }
   D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = (K3_N + 1) * 2; dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&k3Rtv);
   hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&k3Dsv);
@@ -374,8 +372,8 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
     k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
   else if (tonemapOut && !(dbg & 16)) { k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); auto oh = k3RtvH(R.slot * 2 + 1); c->OMSetRenderTargets(1, &oh, FALSE, nullptr);
     D3D12_VIEWPORT vp = {0, 0, (float)R.w, (float)R.h, 0, 1}; D3D12_RECT sc = {0, 0, R.w, R.h}; c->RSSetViewports(1, &vp); c->RSSetScissorRects(1, &sc);
-    ID3D12PipelineState* tp = (dbg & 4096) ? k3PsoRed : (dbg & 8192) ? k3PsoRedIL : (dbg & 16384) ? k3PsoTmIL : k3PsoTm;
-    if ((dbg & (8192 | 16384)) && !D.parts.empty() && D.parts[0].vb) { D3D12_VERTEX_BUFFER_VIEW vb = {D.parts[0].vb->GetGPUVirtualAddress(), D.parts[0].nV * 44, 44}; c->IASetVertexBuffers(0, 1, &vb); }
+    ID3D12PipelineState* tp = (dbg & 4096) ? k3PsoRed : (dbg & 8192) ? k3PsoRedIL : k3PsoTm;
+    if (false && !D.parts.empty() && D.parts[0].vb) { D3D12_VERTEX_BUFFER_VIEW vb = {D.parts[0].vb->GetGPUVirtualAddress(), D.parts[0].nV * 44, 44}; c->IASetVertexBuffers(0, 1, &vb); }
     c->SetPipelineState(tp); c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->DrawInstanced(3, 1, 0, 0); k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
 }
 

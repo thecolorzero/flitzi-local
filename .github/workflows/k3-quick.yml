@@ -63,7 +63,6 @@ jobs:
         shell: pwsh
         env:
           FZ_D3DDEBUG: '1'
-          FZ_D3DGBV: '1'
         run: node test/k3d-test.js "$env:RUNNER_TEMP\ffs\bin\ffmpeg.exe"
       - uses: actions/upload-artifact@v4
         if: always()

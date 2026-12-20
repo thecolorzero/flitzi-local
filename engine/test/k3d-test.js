@@ -109,6 +109,6 @@ function norm(v) { const l = Math.hypot(...v); return v.map(x => x / l); }
   ok((await call({ c: 'hello' })).ok, 'Maschine läuft');
   await call({ c: 'k3close', k: 0 }); await call({ c: 'k3close', k: 1 }); await sleep(300); P = await px(6000, [[0.5, 0.5]]); ok(!P.length || P[0][0] + P[0][1] + P[0][2] < 10, 'Schließen: Quelle leer');
   aud.destroy(); await call({ c: 'quit' }); await sleep(600); try { eng.kill(); } catch (e) {}
-  try { console.log(fs.readFileSync(path.join(TMP, 'eng-k3.log'), 'utf8').split('\n').filter(l => /3D|Kulisse|Shader/.test(l)).join('\n')); } catch (e) {}
+  try { console.log(fs.readFileSync(path.join(TMP, 'eng-k3.log'), 'utf8').split('\n').filter(l => !/Takt langsam/.test(l)).slice(-120).join('\n')); } catch (e) {}
   console.log(fails ? fails + ' Fehler' : '3D-Kulissen-Test OK'); process.exit(fails ? 1 : 0);
-})().catch(e => { console.error(e); try { console.log(require('fs').readFileSync(require('path').join(process.env.RUNNER_TEMP || '.', 'eng-k3.log'), 'utf8').split('\n').slice(-60).join('\n')); } catch (x) {} process.exit(1); });
+})().catch(e => { console.error(e); try { console.log(require('fs').readFileSync(require('path').join(process.env.RUNNER_TEMP || '.', 'eng-k3.log'), 'utf8').split('\n').filter(l => !/Takt langsam/.test(l)).slice(-120).join('\n')); } catch (x) {} process.exit(1); });

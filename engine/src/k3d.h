@@ -51,6 +51,8 @@ float shadowAt(float3 wp) { if (envP.w < 0.5) return 1; float4 s = mul(SVP, floa
 float3 tex3(float idx, float2 uv, float3 d) { int i = (int)idx; return i >= 0 ? TX[i].Sample(S0, uv).rgb : d; }
 
 float4 ps_k3(VO i, bool ff : SV_IsFrontFace) : SV_Target {
+  if (vpS.z > 1.5 && vpS.z < 2.5) return float4(0, 1, 0, 1);
+  if (vpS.z > 2.5) return float4(abs(normalize(i.wn)) * 0.5 + 0.25 * mA.rgb, 1);
   float3 N = normalize(i.wn); if (!ff) N = -N; float2 uv = i.uv;
   float3 base = mA.rgb; if (mE.x >= 0) base *= TX[(int)mE.x].Sample(S0, uv).rgb; if (mF.y > 0.5) base *= i.c;
   float rough = mA.w, metal = mB.x; if (mE.z >= 0) rough *= TX[(int)mE.z].Sample(S0, uv).g; if (mE.w >= 0) metal *= TX[(int)mE.w].Sample(S0, uv).b;
@@ -84,6 +86,7 @@ float3 neutral(float3 c) { const float sc = 0.76, ds = 0.15; float x = min(c.r, 
   float pk = max(c.r, max(c.g, c.b)); if (pk < sc) return c; float d = 1 - sc; float np = 1 - d * d / (pk + d - sc); c *= np / pk; float g = 1 - 1 / (ds * (pk - np) + 1); return lerp(c, float3(np, np, np), g); }
 float3 toS(float3 c) { c = saturate(c); return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055; }
 float4 ps_tm(float4 p : SV_Position) : SV_Target {   // je Abtastpunkt Tonwerte, dann mitteln: glatte Kanten auch an sehr hellen Stellen
+  if (vpS.z > 0.5 && vpS.z < 1.5) return float4(1, 0, 0, 1);
   int2 q = int2(p.xy); float3 acc = 0; float aa = 0;
   [unroll] for (int s = 0; s < 4; s++) { float4 h = HDR.Load(q, s); float a = saturate(h.a); if (a < 1e-5) continue; acc += toS(neutral(max(h.rgb / a, 0) * camPos.w)) * a; aa += a; }
   float A = aa / 4; float3 C = aa > 0 ? acc / aa : 0;
@@ -319,7 +322,7 @@ static void k3At(const K3Data& D, double t, K3F& f, int loopOv) {
   f.fov = L(17); f.expo = L(18); f.envI = L(19); for (int k = 0; k < 4; k++) f.wall[k] = L(36 + k); for (int k = 0; k < 12; k++) f.shd[k] = L(40 + k); f.shd[0] = A[40];
   for (int l = 0; l < D.nLight; l++) for (int k = 0; k < 16; k++) f.L[l * 16 + k] = k == 0 ? A[52 + l * 16] : L(52 + l * 16 + k);
 }
-static int gK3Diag = 3;
+static int gK3Diag = 3; static std::atomic<int> gK3Dbg{0};
 static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, double t, int cbI, int blk, bool tonemapOut, int loopOv) {
   K3F f; k3At(D, t, f, loopOv);
   struct CBd { M4 VP, M, NM, SVP; float camPos[4], envP[4], shP[4], bgC[4], SH[9][4], LI[32][4], wallP[4], bg2C[4], vpS[4]; } cb = {};
@@ -333,7 +336,7 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
   for (int i = 0; i < 9; i++) for (int k = 0; k < 4; k++) cb.SH[i][k] = D.sh[i][k];
   for (int l = 0; l < D.nLight; l++) { const float* q = &f.L[l * 16];   // Typ, Ort, Richtung, Farbe·Stärke, Kegel, Weichheit, Schatten, Reichweite
     float v[16] = {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[10], q[7], q[8], q[9], q[11], q[12], q[13], q[14], q[15]}; memcpy(cb.LI[l * 4], v, sizeof v); }
-  for (int k = 0; k < 4; k++) { cb.wallP[k] = f.wall[k]; cb.bg2C[k] = D.bg2[k]; } cb.vpS[0] = (float)R.w; cb.vpS[1] = (float)R.h;
+  for (int k = 0; k < 4; k++) { cb.wallP[k] = f.wall[k]; cb.bg2C[k] = D.bg2[k]; } cb.vpS[0] = (float)R.w; cb.vpS[1] = (float)R.h; cb.vpS[2] = (float)gK3Dbg.load();
   static_assert(sizeof(CBd) <= K3_CB, "Konstanten zu groß");
   if (gK3Diag > 0 && !D.parts.empty()) { gK3Diag--; const float* p = D.parts[0].p0; float w4[4], cl4[4]; for (int r = 0; r < 4; r++) { w4[r] = cb.M.m[r] * p[0] + cb.M.m[4 + r] * p[1] + cb.M.m[8 + r] * p[2] + cb.M.m[12 + r]; }
     for (int r = 0; r < 4; r++) cl4[r] = cb.VP.m[r] * w4[0] + cb.VP.m[4 + r] * w4[1] + cb.VP.m[8 + r] * w4[2] + cb.VP.m[12 + r] * w4[3];
@@ -437,6 +440,7 @@ static std::string k3Handle(const std::string& c, const JObj& o, std::function<v
       reply(JW().b("ok", true).n("src", SRC_K30 + k).n("dur", dur).n("samples", ns).n("tris", (double)tri).n("ms", ms).done()); }).detach();
     return ""; }
   if (c == "k3ctl") {   // { id, play, seek, loop, auto }
+    if (o.count("dbg")) { gK3Dbg = (int)jnum(o, "dbg", 0); post([k] { gK3[k].dirty = true; }); }
     bool hasP = o.count("play") > 0, play = jnum(o, "play", 0) > 0; double seek = jnum(o, "seek", -1);
     int loop = o.count("loop") ? (int)jnum(o, "loop", -1) : -2; int au = o.count("auto") ? (jnum(o, "auto", 1) > 0 ? 1 : 0) : -1;
     post([k, hasP, play, seek, loop, au] { K3Scene& S = gK3[k]; if (seek >= 0) { S.ph = seek; S.dirty = true; } if (hasP && S.D) S.state = play ? 2 : 1; if (loop != -2) S.loop = loop; if (au >= 0) S.autoPlay = au != 0; });

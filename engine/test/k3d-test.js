@@ -58,6 +58,8 @@ function norm(v) { const l = Math.hypot(...v); return v.map(x => x / l); }
   ok(L.ok && Math.abs(L.dur - 2) < 0.01 && L.samples === 51, 'Länge 2 s, 51 Stellen der Kamerafahrt');
   await sleep(500);
   let P = await px(6000, [[0.5, 0.5], [0.04, 0.06], [0.5, 0.06]]); console.log('  Bildpunkte Mitte/Ecke/oben:', JSON.stringify(P));
+  for (const dbg of [1, 2, 3]) { await call({ c: 'k3ctl', k: 0, dbg }); await sleep(400); console.log('  Prüfbild ' + dbg + ' (1 = nur Tonwert-Schritt rot, 2 = Form grün, 3 = Normalen):', JSON.stringify(await px(6000, [[0.5, 0.5], [0.04, 0.06], [0.42, 0.42]]))); }
+  await call({ c: 'k3ctl', k: 0, dbg: 0 }); await sleep(300);
   ok(P[0] && P[0][0] > 90 && P[0][0] > P[0][1] * 1.6 && P[0][0] > P[0][2] * 1.6, 'Vorderseite rot und beleuchtet (' + JSON.stringify(P[0]) + ')');
   ok(P[1] && P[1][0] + P[1][1] + P[1][2] < 30, 'Hintergrund durchsichtig (über Schwarz)');
   // Schatten-Wand: neben der Box (Licht von links oben) wird es dunkler als ohne Wand – nur Alpha, also über Weiß prüfen wir es im Program mit Weißfläche nicht; hier reicht: kein Fehler, Bild steht

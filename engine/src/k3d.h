@@ -155,7 +155,7 @@ static bool k3Init() {   // Pipeline einmal bauen (beim ersten Laden)
   ss[1].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; ss[1].AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP; ss[1].AddressV = ss[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; ss[1].MaxLOD = D3D12_FLOAT32_MAX; ss[1].ShaderRegister = 1;
   ss[2].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; ss[2].AddressU = ss[2].AddressV = ss[2].AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER; ss[2].BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
   ss[2].ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL; ss[2].MaxLOD = D3D12_FLOAT32_MAX; ss[2].ShaderRegister = 2;
-  for (auto& s : ss) s.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+  for (auto& s : ss) { s.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL; if (!s.ComparisonFunc) s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER; }
   D3D12_ROOT_SIGNATURE_DESC rs = {}; rs.NumParameters = 3; rs.pParameters = rp; rs.NumStaticSamplers = 3; rs.pStaticSamplers = ss; rs.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
   ID3DBlob *sig = nullptr, *se = nullptr; if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &se))) { k3Err = "3D: Wurzel-Signatur"; rel(se); return false; }
   dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&k3Root); rel(sig); rel(se); if (!k3Root) { k3Err = "3D: Wurzel-Signatur"; return false; }
@@ -166,7 +166,9 @@ static bool k3Init() {   // Pipeline einmal bauen (beim ersten Laden)
       {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}, {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
     auto base = [&]() { D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {}; d.pRootSignature = k3Root; d.SampleMask = 0xffffffff; d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
       d.RasterizerState.FrontCounterClockwise = TRUE; d.RasterizerState.DepthClipEnable = TRUE; d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; d.SampleDesc.Count = 1;
-      for (auto& b : d.BlendState.RenderTarget) b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL; return d; };
+      for (auto& b : d.BlendState.RenderTarget) { b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL; b.SrcBlend = b.SrcBlendAlpha = D3D12_BLEND_ONE; b.DestBlend = b.DestBlendAlpha = D3D12_BLEND_ZERO; b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD; b.LogicOp = D3D12_LOGIC_OP_NOOP; }   // gültige Werte auch ohne Mischen (WARP gibt sonst auf)
+      auto& ds = d.DepthStencilState; ds.DepthFunc = D3D12_COMPARISON_FUNC_LESS; ds.StencilReadMask = ds.StencilWriteMask = 0xff; for (auto* f : {&ds.FrontFace, &ds.BackFace}) { f->StencilFailOp = f->StencilDepthFailOp = f->StencilPassOp = D3D12_STENCIL_OP_KEEP; f->StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS; }
+      d.RasterizerState.DepthBiasClamp = 0; d.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF; return d; };
     { auto d = base(); d.VS = {vs->GetBufferPointer(), vs->GetBufferSize()}; d.PS = {ps->GetBufferPointer(), ps->GetBufferSize()}; d.InputLayout = {il, 4}; d.NumRenderTargets = 1; d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
       d.DSVFormat = DXGI_FORMAT_D32_FLOAT; d.DepthStencilState.DepthEnable = TRUE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL; d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
       d.SampleDesc.Count = K3_MS; d.RasterizerState.MultisampleEnable = TRUE; dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&k3Pso); }

@@ -469,6 +469,40 @@ setInterval(async () => { if (!KERN.sched.length || !ENG.sock) return; const now
   for (const x of KERN.sched) { const m = String(x.at || '').match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/); if (!m) continue; const t = new Date(now); t.setHours(+m[1], +m[2], +(m[3] || 0), 0); const key = day + '|' + x.id + '|' + x.at;
     if (now >= t && now - t < 5000 && !KERN.fired.has(key)) { KERN.fired.add(key); KERN.n++; log('Ablauf-Kern: Oberfläche hängt – löse „' + (x.name || x.id) + '“ (' + x.at + ') selbst aus');
       await engRaw({ c: 'pvw', src: x.src }); await engRaw({ c: 'take', tr: x.tr | 0, sec: +x.sec || 0 }); } } }, 100);
+/* ===== 3D-Kulisse „Als Video rechnen“: die Maschine rechnet die Bilder (eigener Faden, so schnell die Grafikkarte kann),
+   ffmpeg schreibt daraus das Video in den Medien-Ordner – dazu eine kleine Vorschau (640 px) für Liste und Vorschaubilder der Regie.
+   Durchsichtig → ProRes 4444 mit Alpha (.mov), sonst H.264 hoher Qualität (NVENC, sonst Media Foundation). */
+const K3R = { job: null, enc: 'nvenc' };
+function k3Safe(n) { return String(n || 'Kulisse').replace(/[^\p{L}\p{N} _.-]/gu, '').trim().slice(0, 60) || 'Kulisse'; }
+async function k3Render(cmd) {
+  if (K3R.job && (K3R.job.state === 'rechnet' || K3R.job.state === 'startet')) return { ok: false, error: 'Es wird schon eine Kulisse gerechnet' };
+  if (!ffExe()) { try { await ffGet(); } catch (e) {} } const ff = ffExe(); if (!ff) return { ok: false, error: 'ffmpeg fehlt noch – kurz warten (wird geladen) und nochmal' };
+  const alpha = !!cmd.alpha, dir = path.join(app.getPath('userData'), 'medien', 'kulissen'); fs.mkdirSync(dir, { recursive: true });
+  const st = new Date(), stamp = `${st.getFullYear()}-${String(st.getMonth() + 1).padStart(2, '0')}-${String(st.getDate()).padStart(2, '0')} ${String(st.getHours()).padStart(2, '0')}-${String(st.getMinutes()).padStart(2, '0')}-${String(st.getSeconds()).padStart(2, '0')}`;
+  const base = path.join(dir, k3Safe(cmd.name) + ' ' + stamp), file = base + (alpha ? '.mov' : '.mp4'), proxy = base + ' Vorschau.mp4';
+  const J = { state: 'startet', done: 0, total: 0, file, proxy, alpha, err: '', t0: Date.now() }; K3R.job = J;
+  const go = async enc => {
+    const e = await engRaw({ c: 'k3render', id: cmd.id | 0, w: cmd.w | 0 || undefined, h: cmd.h | 0 || undefined, fps: +cmd.fps || undefined }, 15000);
+    if (!e || !e.ok) { J.state = 'fehler'; J.err = (e && e.error) || 'Maschine rechnet nicht'; return; }
+    J.total = e.frames; J.state = 'rechnet';
+    const a = ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-video_size', `${e.w}x${e.h}`, '-framerate', String(e.fps), '-i', e.pipe, '-map', '0:v'];
+    if (alpha) a.push('-c:v', 'prores_ks', '-profile:v', '4', '-vendor', 'apl0', '-pix_fmt', 'yuva444p10le', '-f', 'mov', file);
+    else if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', '-preset', 'p6', '-tune', 'hq', '-rc', 'vbr', '-cq', '16', '-b:v', '40M', '-maxrate', '60M', '-bufsize', '80M', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', file);
+    else a.push('-c:v', 'h264_mf', '-rate_control', 'cbr', '-b:v', '40M', '-pix_fmt', 'nv12', '-movflags', '+faststart', file);
+    a.push('-map', '0:v', '-vf', 'scale=640:-2,format=nv12', '-c:v', 'h264_mf', '-b:v', '2M', '-movflags', '+faststart', proxy);
+    const p = spawn(ff, a, { windowsHide: true }); J.proc = p; let errTxt = ''; p.stderr.on('data', d => { errTxt = (errTxt + d).slice(-2000); });
+    const code = await new Promise(r => p.on('close', r)); J.proc = null;
+    let S = null; for (let i = 0; i < 50; i++) { S = await engRaw({ c: 'k3stat', id: cmd.id | 0 }, 3000); if (!S || S.rstate >= 3 || S.rstate === 0) break; await new Promise(r => setTimeout(r, 100)); }
+    if (J.state === 'abgebrochen') return;
+    if (code !== 0 && !alpha && enc === 'nvenc' && /nvenc|nvcuda|No capable devices|Cannot load|OpenEncodeSessionEx|Unknown encoder/i.test(errTxt)) { K3R.enc = 'mf'; log('3D-Kulisse: NVENC geht nicht – nehme Media Foundation'); J.state = 'startet'; return go('mf'); }
+    if (code !== 0 || !fs.existsSync(file)) { J.state = 'fehler'; J.err = (S && S.rerror) || errTxt.trim().split('\n').pop() || 'ffmpeg brach ab'; log('3D-Kulisse rechnen:', J.err); return; }
+    J.done = J.total; J.state = 'fertig'; J.size = fs.statSync(file).size; log('3D-Kulisse gerechnet:', file, Math.round(J.size / 1e6) + ' MB', Math.round((Date.now() - J.t0) / 1000) + ' s'); };
+  go(alpha ? 'prores' : K3R.enc).catch(e => { J.state = 'fehler'; J.err = e.message; });
+  return { ok: true, file, proxy };
+}
+async function k3RStat() { const J = K3R.job; if (!J) return { ok: true, state: 'keins' };
+  if (J.state === 'rechnet') { const S = ENG.sock ? await engRaw({ c: 'k3stat', id: 0 }, 2000) : null; if (S && S.ok) J.done = S.rdone || J.done; }
+  return { ok: true, state: J.state, done: J.done, total: J.total, file: J.file, proxy: J.proxy, alpha: J.alpha, err: J.err, size: J.size || 0, sec: Math.round((Date.now() - J.t0) / 1000) }; }
 async function engCall(cmd) {
   if (cmd.c === 'kern') { KERN.hb = Date.now(); if (cmd.mode) KERN.mode = String(cmd.mode); if (Array.isArray(cmd.sched)) KERN.sched = cmd.sched.slice(0, 200).map(x => ({ id: String(x.id), at: String(x.at), src: x.src | 0, tr: x.tr | 0, sec: +x.sec || 0, name: String(x.name || '').slice(0, 60) })); return { ok: true, n: KERN.n }; }
   if (cmd.c === 'strstart') { if (!ENG.sock) return { ok: false, error: 'Maschine läuft nicht', off: true }; const C = cmd.cfg || {}; if (!['rtmp', 'srt', 'file'].includes(C.kind)) return { ok: false, error: 'Ziel fehlt' };
@@ -498,6 +532,8 @@ async function engCall(cmd) {
     if (cmd.set) { const x = cmd.set; if ('dev' in x) AB.cfg.dev = String(x.dev || '').replace(/["\r\n]/g, '').slice(0, 200); if ('regie' in x) AB.cfg.regie = !!x.regie; if ('eng' in x) AB.cfg.eng = !!x.eng; if ('delay' in x) AB.cfg.delay = Math.max(0, Math.min(20000, Math.round(+x.delay || 0))); if ('gain' in x) AB.cfg.gain = Math.max(0, Math.min(4, +x.gain || 0)); abSave(); }
     if (cmd.listen) { AB.listenT = Date.now() + 6000; await abStart(); abDev(); abEng(); if (cmd.listen && AB.cfg.dev && !ffExe()) ffGet().catch(() => {}); }
     return { ok: true, cfg: AB.cfg, level: AB.level, regie: AB.lvlR > 0.005, dev: AB.lvlD > 0.005, eng: AB.lvlE > 0.005, engOn: !!AB.engSock, devErr: AB.devErr, encoders: AB.clients.size, ff: !!ffExe() }; }
+  if (cmd.c === 'k3rstat') return k3RStat();
+  if (cmd.c === 'k3rcancel') { const J = K3R.job; if (J && (J.state === 'rechnet' || J.state === 'startet')) { J.state = 'abgebrochen'; if (ENG.sock) await engRaw({ c: 'k3cancel', id: 0 }); try { J.proc && J.proc.kill(); } catch (e) {} } return { ok: true }; }
   if (cmd.c === 'syncmeasure') return syncMeasure(+cmd.sec || 6, cmd.src | 0);
   if (cmd.c === 'strshow') { if (cmd.file) shell.showItemInFolder(String(cmd.file)); return { ok: true }; }
 
@@ -520,6 +556,7 @@ async function engCall(cmd) {
   if ((cmd.c === 'winclose' || cmd.c === 'dlclose' || cmd.c === 'master' || cmd.c === 'delay' || cmd.c === 'src') && ENGS.map.has(cmd.id)) cmd = Object.assign({}, cmd, { _orig: cmd.id, id: ENGS.map.get(cmd.id) });
   if (cmd.c === 'map' && cmd.win != null && ENGS.map.has(cmd.win)) cmd = Object.assign({}, cmd, { _orig: cmd.win, win: ENGS.map.get(cmd.win) });
   if (cmd.c === 'start') return { ok: true };
+  if (cmd.c === 'k3render') return k3Render(cmd);
   const res = await engRaw(cmd, cmd.c === 'asio' || cmd.c === 'asiolist' ? 20000 : undefined); engTrack(cmd, res); return res;
 }
 ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; GFX.cfg = null; gfxClose(); for (const S of [...STR.values()]) strStop(S); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
@@ -528,6 +565,9 @@ ipcMain.handle('fz-eng-has', () => !!engExe());
 ipcMain.handle('fz-media-save', async (e, a) => { try { const crypto = require('crypto'); const buf = Buffer.from(a.data); const h = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
   const ext = (String(a.name || '').match(/\.[a-z0-9]{1,5}$/i) || [''])[0].toLowerCase() || '.bin'; const dir = path.join(app.getPath('userData'), 'medien'); fs.mkdirSync(dir, { recursive: true });
   const f = path.join(dir, h + ext); if (!fs.existsSync(f) || fs.statSync(f).size !== buf.length) fs.writeFileSync(f, buf); return { ok: true, path: f }; } catch (err) { return { ok: false, error: err.message }; } });
+ipcMain.handle('fz-media-read', (e, f) => { try { const dir = path.join(app.getPath('userData'), 'medien'), p = path.resolve(String(f || ''));
+  if (!p.toLowerCase().startsWith(dir.toLowerCase() + path.sep)) return { ok: false, error: 'Nur Dateien aus dem Medien-Ordner' }; const st = fs.statSync(p); if (st.size > 300e6) return { ok: false, error: 'Datei zu groß' };
+  return { ok: true, data: fs.readFileSync(p) }; } catch (x) { return { ok: false, error: x.message }; } });
 ipcMain.handle('fz-media-exists', (e, f) => { try { return fs.existsSync(String(f)); } catch (x) { return false; } });
 ipcMain.handle('fz-eng-up', () => !!ENG.sock);
 app.on('before-quit', () => { ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });

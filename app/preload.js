@@ -43,7 +43,7 @@ contextBridge.exposeInMainWorld('fzApp', {
   /* Videomaschine als eigener Prozess (Direct3D 12): call({c:'…', …}) → Antwort; on(cb) für 'restart' */
   eng: { pcm: f32 => { if (f32 && f32.length && f32.length <= 48000) ipcRenderer.send('fz-pcm', f32); }, call: cmd => ipcRenderer.invoke('fz-eng', cmd), has: () => ipcRenderer.invoke('fz-eng-has'), up: () => ipcRenderer.invoke('fz-eng-up'), on: cb => { const f = (e, ev) => cb(ev); ipcRenderer.on('fz-eng-event', f); return () => ipcRenderer.removeListener('fz-eng-event', f); } },
   /* Medien-Dateien für die Maschine: echter Pfad einer gewählten Datei, sonst einmal speichern */
-  file: { path: f => { try { return webUtils.getPathForFile(f) || ''; } catch (e) { return ''; } }, save: (name, data) => ipcRenderer.invoke('fz-media-save', { name: String(name || ''), data }), exists: f => ipcRenderer.invoke('fz-media-exists', String(f || '')) },
+  file: { path: f => { try { return webUtils.getPathForFile(f) || ''; } catch (e) { return ''; } }, save: (name, data) => ipcRenderer.invoke('fz-media-save', { name: String(name || ''), data }), exists: f => ipcRenderer.invoke('fz-media-exists', String(f || '')), read: f => ipcRenderer.invoke('fz-media-read', String(f || '')) },
   info: () => ipcRenderer.invoke('fz-info'),
   /* Updates: info/check/download/install/versions; check({v:'2.2.0'}) = auf diese Version zurück */
   upd: { call: c => ipcRenderer.invoke('fz-upd', Object.assign({}, c)), on: cb => { const f = (e, x) => cb(x); ipcRenderer.on('fz-upd', f); return () => ipcRenderer.removeListener('fz-upd', f); } },

@@ -14,7 +14,7 @@ static const int SRV_K30 = 320, SRV_K3OFF = SRV_K30 + K3_N * 32;   // je Kulisse
 static const int K3_CB = 1024;   // Bytes je Konstanten-Satz
 
 static const char* K3HLSL = R"(
-cbuffer F : register(b0) { float4x4 VP; float4x4 M; float4x4 NM; float4x4 SVP; float4 camPos; float4 envP; float4 shP; float4 bgC; float4 SH[9]; float4 LI[32]; float4 wallP; };
+cbuffer F : register(b0) { float4x4 VP; float4x4 M; float4x4 NM; float4x4 SVP; float4 camPos; float4 envP; float4 shP; float4 bgC; float4 SH[9]; float4 LI[32]; float4 wallP; float4 bg2C; float4 vpS; };
 cbuffer Mt : register(b1) { float4 mA; float4 mB; float4 mC; float4 mD; float4 mE; float4 mF; float4 mG; };
 Texture2D TX[12] : register(t0);
 Texture2D ENV : register(t12);
@@ -87,7 +87,8 @@ float4 ps_tm(float4 p : SV_Position) : SV_Target {   // je Abtastpunkt Tonwerte,
   int2 q = int2(p.xy); float3 acc = 0; float aa = 0;
   [unroll] for (int s = 0; s < 4; s++) { float4 h = HDR.Load(q, s); float a = saturate(h.a); if (a < 1e-5) continue; acc += toS(neutral(max(h.rgb / a, 0) * camPos.w)) * a; aa += a; }
   float A = aa / 4; float3 C = aa > 0 ? acc / aa : 0;
-  float oa = A + bgC.a * (1 - A); float3 o = oa > 1e-5 ? (C * A + bgC.rgb * bgC.a * (1 - A)) / oa : 0; return float4(o, oa); }
+  float3 bc = bgC.rgb; if (bg2C.w > 0.5) { float2 u = p.xy / vpS.xy; bc = lerp(bgC.rgb, bg2C.rgb, saturate(u.x * 0.35 + u.y * 0.65)); }   // Verlauf (wie im Werkzeug)
+  float oa = A + bgC.a * (1 - A); float3 o = oa > 1e-5 ? (C * A + bc * bgC.a * (1 - A)) / oa : 0; return float4(o, oa); }
 )";
 
 // ---------- kleine Mathe (Spalten-Matrizen wie three.js) ----------
@@ -121,7 +122,7 @@ static uint16_t k3Half(float f) { uint32_t x; memcpy(&x, &f, 4); uint32_t s = (x
 struct K3Part { ID3D12Resource *vb = nullptr, *ib = nullptr; UINT nV = 0, nI = 0; struct G { UINT start, count, mat; }; std::vector<G> groups; };
 struct K3Img { ID3D12Resource* r = nullptr; bool srgb = false; int mips = 1; };
 struct K3Data {
-  int nLight = 0, nSamp = 0, sf = 0; float fps = 50, dur = 0; int loop = 1; float bg[4] = {0, 0, 0, 0}; float envRot = 0;
+  int nLight = 0, nSamp = 0, sf = 0; float fps = 50, dur = 0; int loop = 1; float bg[4] = {0, 0, 0, 0}; float envRot = 0; float bg2[4] = {0, 0, 0, 0};
   std::vector<std::array<float, 28>> mats; std::vector<K3Part> parts; std::vector<K3Img> tex; ID3D12Resource* env = nullptr; int envMips = 1; float sh[9][4] = {};
   std::vector<float> samp; std::string name;
   ~K3Data() { for (auto& p : parts) { rel(p.vb); rel(p.ib); } for (auto& t : tex) rel(t.r); rel(env); }
@@ -262,7 +263,7 @@ static std::string k3Load(const std::string& file, std::shared_ptr<K3Data>& out)
   if (off != buf.size()) return "Datei ließ sich nicht lesen";
   K3Rd R{buf.data(), buf.size()}; if (R.get<uint32_t>() != 0x334b5a46u) return "keine 3D-Kulisse (FZK3)"; uint32_t ver = R.get<uint32_t>(); if (ver != 1) return "Version der Kulisse passt nicht – App aktualisieren";
   auto D = std::make_shared<K3Data>(); uint32_t nMat = R.get<uint32_t>(), nPart = R.get<uint32_t>(), nLight = R.get<uint32_t>(), nSamp = R.get<uint32_t>(), envW = R.get<uint32_t>(), envH = R.get<uint32_t>(), nTex = R.get<uint32_t>();
-  D->fps = R.get<float>(); D->dur = R.get<float>(); D->loop = (int)R.get<float>(); for (float& v : D->bg) v = R.get<float>(); D->envRot = R.get<float>();
+  D->fps = R.get<float>(); D->dur = R.get<float>(); D->loop = (int)R.get<float>(); for (float& v : D->bg) v = R.get<float>(); D->envRot = R.get<float>(); for (float& v : D->bg2) v = R.get<float>();
   if (R.bad || nMat > 256 || nPart > 256 || nLight > K3_LMAX || nSamp < 1 || nSamp > 200000 || nTex > K3_TEX || envW > 4096 || envH > 2048 || !(D->fps > 0 && D->fps <= 240)) return "Kulisse ist beschädigt (Kopf)";
   D->nLight = (int)nLight; D->nSamp = (int)nSamp; D->sf = 52 + 16 * (int)nLight;
   K3Up U; if (!U.init()) return "Grafikkarte: Hochladen ging nicht";
@@ -317,7 +318,7 @@ static void k3At(const K3Data& D, double t, K3F& f, int loopOv) {
 }
 static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, double t, int cbI, int blk, bool tonemapOut, int loopOv) {
   K3F f; k3At(D, t, f, loopOv);
-  struct CBd { M4 VP, M, NM, SVP; float camPos[4], envP[4], shP[4], bgC[4], SH[9][4], LI[32][4], wallP[4]; } cb = {};
+  struct CBd { M4 VP, M, NM, SVP; float camPos[4], envP[4], shP[4], bgC[4], SH[9][4], LI[32][4], wallP[4], bg2C[4], vpS[4]; } cb = {};
   float asp = (float)R.w / std::max(1, R.h); M4 P = m4PerspRevInf(std::max(0.01f, f.fov), asp, 0.01f), V = m4RigidInv(f.cam); cb.VP = m4Mul(P, V); cb.M = f.model; cb.NM = m4Normal(f.model);
   cb.camPos[0] = f.cam.m[12]; cb.camPos[1] = f.cam.m[13]; cb.camPos[2] = f.cam.m[14]; cb.camPos[3] = f.expo;
   bool sh = f.shd[0] > 0.5f && f.shd[0] < 2.5f;
@@ -328,7 +329,8 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
   for (int i = 0; i < 9; i++) for (int k = 0; k < 4; k++) cb.SH[i][k] = D.sh[i][k];
   for (int l = 0; l < D.nLight; l++) { const float* q = &f.L[l * 16];   // Typ, Ort, Richtung, Farbe·Stärke, Kegel, Weichheit, Schatten, Reichweite
     float v[16] = {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[10], q[7], q[8], q[9], q[11], q[12], q[13], q[14], q[15]}; memcpy(cb.LI[l * 4], v, sizeof v); }
-  for (int k = 0; k < 4; k++) cb.wallP[k] = f.wall[k];
+  for (int k = 0; k < 4; k++) { cb.wallP[k] = f.wall[k]; cb.bg2C[k] = D.bg2[k]; } cb.vpS[0] = (float)R.w; cb.vpS[1] = (float)R.h;
+  static_assert(sizeof(CBd) <= K3_CB, "Konstanten zu groß");
   memcpy(R.cbp + (size_t)cbI * K3_CB, &cb, std::min(sizeof cb, (size_t)K3_CB)); D3D12_GPU_VIRTUAL_ADDRESS cba = R.cb->GetGPUVirtualAddress() + (UINT64)cbI * K3_CB;
   c->SetGraphicsRootSignature(k3Root); c->SetGraphicsRootConstantBufferView(0, cba); c->SetGraphicsRootDescriptorTable(2, srvGpu(blk));
   c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

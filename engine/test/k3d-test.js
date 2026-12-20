@@ -30,9 +30,9 @@ function scene(opt) {
     S.set([1, -2, 2.5, 3.5, 0, 0, 0, 0.9, 0.5, 14, 2, 0.0006], o + 40);
     const L1 = [1, -2, 2.5, 3.5, ...norm([2, -2.5, -3.5]), 60, 60, 60, Math.cos(0.45), Math.cos(0.45 * 0.6), 0.05, 1, 0, 0];
     const L2 = [2, 3, 1, 3, ...norm([-3, -1, -3]), 18, 18, 18, 0, 0, 0.8, 0, 0, 0]; S.set(L1, o + 52); S.set(L2, o + 68); }
-  const parts = [B]; const hdr = Buffer.alloc(68);
+  const parts = [B]; const hdr = Buffer.alloc(84);
   ['F', 'Z', 'K', '3'].forEach((ch, i) => hdr[i] = ch.charCodeAt(0)); [1, mats.length, parts.length, nL, nS, envW, envH, 1].forEach((v, i) => hdr.writeUInt32LE(v, 4 + i * 4));
-  [fps, dur, opt.loop ? 1 : 0, ...(opt.bg || [0, 0, 0, 0]), 0].forEach((v, i) => hdr.writeFloatLE(v, 36 + i * 4));
+  [fps, dur, opt.loop ? 1 : 0, ...(opt.bg || [0, 0, 0, 0]), 0, ...(opt.bg2 || [0, 0, 0, 0])].forEach((v, i) => hdr.writeFloatLE(v, 36 + i * 4));
   const out = [hdr];
   const th0 = Buffer.alloc(12); th0.writeUInt32LE(tw, 0); th0.writeUInt32LE(th, 4); th0.writeUInt32LE(1, 8); out.push(th0, tex);
   out.push(Buffer.from(new Float32Array(mats.flat()).buffer));

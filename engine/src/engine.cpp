@@ -803,7 +803,7 @@ static void outputs() {
 }
 static void readbackRecord() {
   if (!gRb.pending || gRb.fv) return; Tex& s = gRb.which == -2 ? pvw : pgm;
-  if (gRb.smallTex.w != gRb.w || gRb.smallTex.h != gRb.h) { mkTex(gRb.smallTex, gRb.w, gRb.h, 6, 3, D3D12_RESOURCE_STATE_RENDER_TARGET); rel(gRb.buf); gRb.pitch = ((UINT)gRb.w * 4 + 255) & ~255u;
+  if (gRb.smallTex.w != gRb.w || gRb.smallTex.h != gRb.h) { if (!mkTex(gRb.smallTex, gRb.w, gRb.h, 6, 3, D3D12_RESOURCE_STATE_RENDER_TARGET)) { static bool once = false; if (!once) { once = true; logf("Lese-Bild ließ sich nicht anlegen"); dredLog(); } gRb.smallTex.w = 0; gRb.pending = false; if (gRb.done) { auto d = gRb.done; gRb.done = nullptr; std::vector<uint8_t> z((size_t)gRb.w * gRb.h * 4); d(z.data(), gRb.w, gRb.h, (UINT)gRb.w * 4); } return; } rel(gRb.buf); gRb.pitch = ((UINT)gRb.w * 4 + 255) & ~255u;
     D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)gRb.pitch * gRb.h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&gRb.buf); }
   barrier(gRb.smallTex.r, gRb.smallTex.st, D3D12_RESOURCE_STATE_RENDER_TARGET);

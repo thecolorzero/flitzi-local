@@ -100,6 +100,7 @@ function norm(v) { const l = Math.hypot(...v); return v.map(x => x / l); }
     const t0 = Date.now(); const Lr = await call({ c: 'k3load', k: 2, file: f }, 60000); ok(Lr.ok && Lr.dur === 60, 'Echte Szene „' + nm + '“ laden (' + (Lr.ok ? Lr.tris + ' Dreiecke, ' + Math.round(Lr.ms) + ' ms' : Lr.error) + ')');
     if (!Lr.ok) continue; await sleep(400);
     for (const t of ts) { await call({ c: 'k3ctl', k: 2, play: 0, seek: t }); await sleep(500); const T = await call({ c: 'thumb', which: 6002, w: 1280, h: 720 });
+      if ([0, 20, 6, 30].includes(t)) { const Tq = await call({ c: 'thumb', which: 6002, w: 480, h: 270 }); if (Tq.ok && Tq.rgba) { const f2 = path.join(SH, 'klein.png'); png(f2, Tq.w, Tq.h, Buffer.from(Tq.rgba, 'base64')); console.log('BILD ' + nm + '-' + t + ' ' + fs.readFileSync(f2).toString('base64')); } }
       if (T.ok && T.rgba) { const buf = Buffer.from(T.rgba, 'base64'); png(path.join(SH, nm + '-' + String(t).replace('.', '_') + 's.png'), T.w, T.h, buf); let lit = 0; for (let i = 0; i < buf.length; i += 4 * 97) if (buf[i] + buf[i + 1] + buf[i + 2] > 60) lit++; ok(lit > 20, '„' + nm + '“ bei ' + t + ' s: Bild hat Inhalt (' + lit + ' helle Stichproben)'); } }
     await call({ c: 'cut', src: 6002 }); await call({ c: 'k3ctl', k: 2, play: 1 }); await sleep(3000); const Sx = await call({ c: 'stats' });
     console.log('  Takt mit „' + nm + '“ auf Sendung (WARP, 1280×720): GPU ' + (Sx.gpuMs || 0).toFixed(1) + ' ms (max ' + (Sx.gpuMsMax || 0).toFixed(1) + '), CPU ' + (Sx.cpuMs || 0).toFixed(1) + ' ms, verspätet ' + Sx.late);

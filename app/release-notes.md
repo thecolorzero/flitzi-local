@@ -1,20 +1,32 @@
-Flitzi Local 2.7.0 – Maschine in Profi-Qualität
+Flitzi Local 2.7.0 – Maschine auf Broadcast-Niveau
 
-- Kamera direkt in der Maschine: Ist die Videomaschine an, übernimmt sie SDI-Kameras aus der Regie automatisch (Soundcheck, Delay und SDI-Ton gehen dann)
-- Echtzeit-3D-Titel und -Kulissen liegen als Ebene über dem Programm (durchsichtiger Hintergrund)
-- 3D: Leuchten (Bloom) und Tiefenschärfe, im Kulissen-Fenster einstellbar
-- Skalieren in Sendequalität: vergrößern bicubisch, verkleinern mit Flächenfilter – keine Treppen, kein Flimmern bei 4K-Quellen
-- 1080i-Kameras im 50p-Projekt: Zeilensprung wird bewegungsadaptiv aufgelöst, 50 Halbbilder werden 50 Vollbilder
-- LUTs (.cube) je Eingang und fürs Programm, mit Stärke (Videomaschine → bei der Kachel bzw. bei Ausgänge)
-- Verarbeitung wahlweise in 16 Bit Gleitkomma (keine Stufen bei Verläufen und Überblendungen)
-- SDI-Bilder laufen über die Kopier-Einheit der Grafikkarte, parallel zum Mischen
-- Shader werden auf der Platte gemerkt – zweiter Start schneller, kein Ruckler beim ersten Einsatz
-- Stream und Aufnahme auf einer zweiten NVIDIA-Karte kodieren (Einstellungen → Hardware)
-- Lief die Maschine beim Beenden, startet sie beim nächsten App-Start wieder – mit Format, Eingängen, Monitor- und SDI-Ausgängen, LUTs und Programm
-- 3D-Kulisse: alte Szene-Dateien werden aufgeräumt (vorher bis zu 700 MB in Minuten), Abbrechen löscht die halbe Datei, Rechnen läuft mit niedrigerer Priorität (keine verlorenen Bilder in der Sendung)
-- 3D-Kulisse: Änderungen springen nicht mehr an den Anfang, Textur-Größe „grob“ macht die Muster größer, Textur-Raster passt ins Fenster, 3D-Titel laufen einmal statt in Schleife
-- Show-Looks: lange Opener-Titel bei Neon und Bildbox brechen um, Gala Gold passt im Hochformat; ProRes in der App über ffmpeg der App (keine 2-GB-Grenze), landet im Medien-Ordner unter „exporte“
-- Kleinigkeiten: Show-Looks oben in der Liste, Suchfeld breiter, Mischpult-Kacheln bleiben im Raster, keine Fehlerflut ohne Event-Server
+Sendung zuerst
+- Die Sendung hat bei der Grafikkarte die höchste Priorität (Echtzeit, wenn Windows es erlaubt). Laden, Aufräumen und Rendern warten nie mehr im Bildtakt
+- SDI-Ausgänge ohne zweite Kopie: Die DeckLink-Karte holt das fertige Bild direkt ab, fertige Bilder gehen bis zu ein Bild früher raus
+- In-to-Out-Latenz der SDI-Ausgänge einstellbar (wie Aximmetry), mit „Latenz automatisch ermitteln“. Wird sie nicht gehalten, kommt eine Meldung mit Lösung (⚙ Einstellungen → Hardware)
+- Renderzeit wie bei vMix unten in der Statusleiste („Render 6,2 / 20 ms“)
+- Show-Check beim Wechsel auf Live/Show: fehlende Dateien, Renderzeit, SDI-Latenz
+- Lief die Maschine beim Beenden, startet sie beim nächsten App-Start wieder (Format, Eingänge, Monitor- und SDI-Ausgänge, LUTs, Programm)
+
+3D-Szene (vorher „3D-Kulisse“)
+- Neue Namen: 3D-Szene mit „Hintergrund“ und „Logo-Animation“, „Rendern“, „Live einsetzen“
+- Rendern nur in der Vorbereitung. Der Eintrag steht sofort mit Standbild und Fortschritt im Ablauf, mehrere Aufträge kommen in eine Warteschlange. Beim Schalten auf Live: Rückfrage, Abbrechen löscht alles sauber
+- Rendern mit drei Puffern im Wechsel auf eigener Warteschlange
+- Leuchten (Bloom) und Tiefenschärfe; alte Szene-Dateien werden aufgeräumt; Abspielkopf springt nicht mehr; Textur-Größe „grob“ macht Muster größer
+- Live-Einsätze liegen als Ebene über dem Programm (durchsichtiger Hintergrund)
+
+Bild und Farbe
+- Kamera direkt in der Maschine (SDI-Ton, Soundcheck, Delay)
+- Skalieren in Sendequalität, 1080i bewegungsadaptiv aufgelöst, LUTs (.cube) je Eingang und Programm, 16 Bit Gleitkomma wählbar
+- Shader-Speicher auf der lokalen SSD (%LOCALAPPDATA%\Flitzi Local\Shader), Encoder wahlweise auf zweiter NVIDIA-Karte
+
+Events
+- Publikumspreis: Stimme ändern, solange die Abstimmung läuft; jede Stimme und Änderung im Stimmen-Protokoll; „✓ Stimme gezählt“
+- Regie: Verbindung getrennt/wieder da je eine Meldung, Grafiken behalten den letzten Stand; „Ergebnis vor der Auflösung prüfen“ als Schalter
+
+Exporte
+- ProRes in der App über ffmpeg der App (keine 2-GB-Grenze), im Browser vorab geprüft mit Hinweis
+- Show-Looks: lange Opener-Titel bei Neon/Bildbox brechen um, Gala Gold passt im Hochformat
 
 Flitzi Local 2.6.0 – 3D-Kulisse nativ auf der Grafikkarte
 

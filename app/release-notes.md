@@ -1,3 +1,17 @@
+Flitzi Local 2.7.0 – Maschine in Profi-Qualität
+
+- Kamera direkt in der Maschine: Ist die Videomaschine an, übernimmt sie SDI-Kameras aus der Regie automatisch (Soundcheck, Delay und SDI-Ton gehen dann)
+- Echtzeit-3D-Titel und -Kulissen liegen als Ebene über dem Programm (durchsichtiger Hintergrund)
+- 3D: Leuchten (Bloom) und Tiefenschärfe, im Kulissen-Fenster einstellbar
+- Skalieren in Sendequalität: vergrößern bicubisch, verkleinern mit Flächenfilter – keine Treppen, kein Flimmern bei 4K-Quellen
+- 1080i-Kameras im 50p-Projekt: Zeilensprung wird bewegungsadaptiv aufgelöst, 50 Halbbilder werden 50 Vollbilder
+- LUTs (.cube) je Eingang und fürs Programm, mit Stärke (Videomaschine → bei der Kachel bzw. bei Ausgänge)
+- Verarbeitung wahlweise in 16 Bit Gleitkomma (keine Stufen bei Verläufen und Überblendungen)
+- SDI-Bilder laufen über die Kopier-Einheit der Grafikkarte, parallel zum Mischen
+- Shader werden auf der Platte gemerkt – zweiter Start schneller, kein Ruckler beim ersten Einsatz
+- Stream und Aufnahme auf einer zweiten NVIDIA-Karte kodieren (Einstellungen → Hardware)
+- Kleinigkeiten: Show-Looks oben in der Liste, Suchfeld breiter, Mischpult-Kacheln bleiben im Raster, keine Fehlerflut ohne Event-Server
+
 Flitzi Local 2.6.0 – 3D-Kulisse nativ auf der Grafikkarte
 
 - 3D-Kulisse und 3D-Titel direkt in der Videomaschine: Schrift oder Logo (SVG, AI/PDF, PNG) als echtes 3D, gerechnet auf der Grafikkarte (Direct3D 12) – ohne Browser, im Look der App (Grafik & Look → „3D-Kulisse bauen …“)

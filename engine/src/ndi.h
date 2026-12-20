@@ -76,7 +76,7 @@ static void ndiTick() {
     { std::lock_guard<std::mutex> l(I->m); if (!I->fresh) continue; w = I->w; h = I->h; rg = I->rgba; pitch = I->pitch;
       size_t need = (size_t)pitch * h;
       if (I->upW != w || I->upH != h || I->upRgba != rg || I->upSize < need || I->upFmtMix != (int)gMixFmt) {
-        for (auto& u : I->up) relLater(u); relLater(I->yuv.r); relLater(I->rgb.r); if (I->srvY < 0) I->srvY = srvAlloc(); if (I->srvR < 0) I->srvR = srvAlloc(); if (I->srvY < 0 || I->srvR < 0) { I->fresh = false; continue; }
+        bool hadY = I->yuv.r != nullptr, hadR = I->rgb.r != nullptr; for (auto& u : I->up) relLater(u); relLater(I->yuv.r); relLater(I->rgb.r); if (hadY || I->srvY < 0) I->srvY = srvRenew(I->srvY); if (hadR || I->srvR < 0) I->srvR = srvRenew(I->srvR); if (I->srvY < 0 || I->srvR < 0) { I->fresh = false; continue; }
         if (!rg) { mkTex(I->yuv, w / 2, h, I->srvY, -1, D3D12_RESOURCE_STATE_COPY_DEST); mkTex(I->rgb, w, h, I->srvR, RTV_NDI0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); }
         else mkTex(I->rgb, w, h, I->srvR, -1, D3D12_RESOURCE_STATE_COPY_DEST);
         for (int s = 0; s < FRAMES; s++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_UPLOAD; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = need; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;

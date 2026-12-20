@@ -88,6 +88,7 @@ static void laterTick(bool all = false) { UINT64 done = fence ? fence->GetComple
   { std::lock_guard<std::mutex> l(gLaterM); for (size_t i = 0; i < gLater.size();) { if (all || gLater[i].fv <= done) { go.push_back(std::move(gLater[i])); gLater[i] = std::move(gLater.back()); gLater.pop_back(); } else i++; } }
   for (auto& x : go) { if (x.p) x.p->Release(); if (x.srv >= 0) srvFree(x.srv); if (x.fn) x.fn(); } }
 static bool mkTex(Tex& t, int w, int h, int srv, int rtvI, D3D12_RESOURCE_STATES st, DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM) {
+  if (t.r && srv >= 0 && srv == t.srv) waitFence(fenceVal);   // fester Platz: Deskriptor erst überschreiben, wenn kein abgeschicktes Bild ihn mehr liest (selten: Format-/Größenwechsel)
   relLater(t.r); D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = w; d.Height = h; d.DepthOrArraySize = 1; d.MipLevels = 1; d.Format = fmt; d.SampleDesc.Count = 1;
   d.Flags = rtvI >= 0 ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
   D3D12_CLEAR_VALUE cv = {}; cv.Format = fmt; cv.Color[3] = 1; if (rtvI >= 0 && rtvI < RTV_HEAP) gRtvFmt[rtvI] = fmt;
@@ -350,6 +351,8 @@ static std::atomic<int64_t> gDlyV{0}, gDlyR{0};   // belegte Bytes im Grafik- bz
 static int gSrvNext = 24; static std::vector<int> gSrvFree;
 static int srvAlloc() { if (!gSrvFree.empty()) { int s = gSrvFree.back(); gSrvFree.pop_back(); return s; } if (gSrvNext < 200) return gSrvNext++; return -1; }
 static void srvFree(int s) { if (s >= 0) gSrvFree.push_back(s); }
+// Neuer Platz statt Überschreiben: der alte Deskriptor kann noch von einem Bild in Arbeit gelesen werden
+static int srvRenew(int s) { if (s >= 0) srvFreeLater(s); return srvAlloc(); }
 struct Ring { int n = 0, w = 0, h = 0, mode = 0, gen = 0, bpp = 4; int64_t t = 0; ID3D12Resource* arr = nullptr; D3D12_RESOURCE_STATES ast = D3D12_RESOURCE_STATE_COMMON;
   std::vector<uint8_t> cpu; std::vector<int64_t> tag; ID3D12Resource* rb[FRAMES] = {}; int64_t rbT[FRAMES] = {}; UINT pitch = 0; };
 struct DOut { Tex t; ID3D12Resource* up[FRAMES] = {}; bool ok = false; };
@@ -381,7 +384,7 @@ static void ringRecord(Ring& R, Tex& src) {
   barrier(src.r, src.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); R.t++; }
 static bool ringFetch(Ring& R, int d, DOut& o) {   // Bild von vor d Takten nach o.t (gleich danach im selben Takt benutzbar)
   int64_t want = R.t - 1 - d; if (!R.n || want < 0 || d >= R.n) return false;
-  if (!o.t.r || o.t.w != R.w || o.t.h != R.h) { int sv = o.t.srv >= 0 ? o.t.srv : srvAlloc(); if (sv < 0) return false; mkTex(o.t, R.w, R.h, sv, -1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); for (auto& b : o.up) rel(b); }
+  if (!o.t.r || o.t.w != R.w || o.t.h != R.h) { int sv = o.t.r ? srvRenew(o.t.srv) : (o.t.srv >= 0 ? o.t.srv : srvAlloc()); if (sv < 0) return false; mkTex(o.t, R.w, R.h, sv, -1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); for (auto& b : o.up) rel(b); }
   D3D12_TEXTURE_COPY_LOCATION d0 = {}; d0.pResource = o.t.r; d0.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   if (R.mode == 1) { barrier(R.arr, R.ast, D3D12_RESOURCE_STATE_COPY_SOURCE); barrier(o.t.r, o.t.st, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION s0 = {}; s0.pResource = R.arr; s0.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; s0.SubresourceIndex = (UINT)(want % R.n); cl->CopyTextureRegion(&d0, 0, 0, 0, &s0, nullptr); }
@@ -826,13 +829,13 @@ static void uploadInputs() {
     D3D12_TEXTURE_COPY_LOCATION src = {}; src.pResource = srcBuf; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint.Offset = off; src.PlacedFootprint.Footprint = {v10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, tw, (UINT)h, 1, (UINT)row};
     D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; int ysrv = I->yuv.srv;
     if (cq) {   // je Takt-Platz eigene Textur im Zustand COMMON: Kopier-Warteschlange schreibt, Haupt-Warteschlange liest (implizit), kein Überschreiben eines Bildes in Arbeit
-      Tex& Y = I->yq[fi]; if (!Y.r || Y.w != (int)tw || Y.h != h || I->yqV10 != v10) { for (auto& t : I->yq) { relLater(t.r); int sv = t.srv >= 0 ? t.srv : srvAlloc(); t = Tex(); t.srv = sv; }
+      Tex& Y = I->yq[fi]; if (!Y.r || Y.w != (int)tw || Y.h != h || I->yqV10 != v10) { for (auto& t : I->yq) { bool had = t.r != nullptr; relLater(t.r); int sv = had ? srvRenew(t.srv) : (t.srv >= 0 ? t.srv : srvAlloc()); t = Tex(); t.srv = sv; }
         bool ok = true; for (auto& t : I->yq) ok = ok && t.srv >= 0 && mkTex(t, (int)tw, h, t.srv, -1, D3D12_RESOURCE_STATE_COMMON, v10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM);
         I->yqV10 = v10; if (!ok) { logf("Kopier-Warteschlange: Textur fehlt – zurück auf die Haupt-Warteschlange"); gCopyQ = cq = false; } }
     }
     if (cq) { Tex& Y = I->yq[fi]; if (!cqOpen) { calloc_[fi]->Reset(); ccl->Reset(calloc_[fi], nullptr); cqOpen = true; } dst.pResource = Y.r; ccl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); ysrv = Y.srv; }
     else { barrier(I->yuv.r, I->yuv.st, D3D12_RESOURCE_STATE_COPY_DEST); dst.pResource = I->yuv.r; cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); barrier(I->yuv.r, I->yuv.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
-    if (ilace && (!I->rgbW.r || I->rgbW.w != w || I->rgbW.h != h || I->rgbFmt != gMixFmt || gRtvFmt[RTV_INW0 + I->idx] != gMixFmt)) { int sv = I->rgbW.srv >= 0 ? I->rgbW.srv : srvAlloc(); if (sv < 0 || !mkTex(I->rgbW, w, h, sv, RTV_INW0 + I->idx, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt)) ilace = false; }
+    if (ilace && (!I->rgbW.r || I->rgbW.w != w || I->rgbW.h != h || I->rgbFmt != gMixFmt || gRtvFmt[RTV_INW0 + I->idx] != gMixFmt)) { int sv = I->rgbW.r ? srvRenew(I->rgbW.srv) : (I->rgbW.srv >= 0 ? I->rgbW.srv : srvAlloc()); if (sv < 0 || !mkTex(I->rgbW, w, h, sv, RTV_INW0 + I->idx, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt)) ilace = false; }
     Tex& T = ilace ? I->rgbW : I->rgb; barrier(T.r, T.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
     bool lu = I->idx < LUT_PGM && lutReady(I->idx) && (v10 ? psoV210InL : psoYuvL); ID3D12Resource* yres = cq ? I->yq[fi].r : I->yuv.r; int lsrv = lu ? lutPair(I->idx, yres) : ysrv; float la = lu ? gLut[I->idx].mix : 1;
     if (v10) { gPad = (float)tw; draw(rtv(T.rtv), w, h, lsrv, lu ? psoV210InL : psoV210In, 0, 0, 1, 1, la, -1, (float)w); } else draw(rtv(T.rtv), w, h, lsrv, lu ? psoYuvL : psoYuv, 0, 0, 1, 1, la, -1, (float)w);

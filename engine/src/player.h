@@ -235,8 +235,8 @@ static std::vector<AVFrame*> gHwRel[FRAMES];
 static void plDrawHw(Player* P, int k, PFrame* f) {
   AVD3D12VAFrame* hf = f->hw ? (AVD3D12VAFrame*)f->hw->data[0] : nullptr; if (!hf || !hf->texture || !psoNv12) return;
   DXGI_FORMAT rf = f->fmt == 9 && gBits >= 10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
-  if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upBits != gBits) { for (auto& u : P->up) relLater(u); relLater(P->yuv.r); relLater(P->rgb.r);
-    if (P->srvR < 0) P->srvR = srvAlloc(); if (P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); return; }
+  if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upBits != gBits) { bool hadR = P->rgb.r != nullptr; for (auto& u : P->up) relLater(u); relLater(P->yuv.r); relLater(P->rgb.r);
+    if (hadR || P->srvR < 0) P->srvR = srvRenew(P->srvR); if (P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); return; }
     mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, rf);
     P->upFmt = f->fmt; P->upW = f->w; P->upH = f->h; P->upPitch = 0; P->upBits = gBits;
     logf("Player %d: %dx%d %s direkt aus dem Videodekoder (D3D12, ohne Kopie) → %s", k + 1, f->w, f->h, f->fmt == 9 ? "P010 (10 Bit)" : "NV12", rf == DXGI_FORMAT_R10G10B10A2_UNORM ? "10 Bit RGB" : "8 Bit RGB"); }
@@ -284,8 +284,8 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
     // ---- Bild auf die GPU (nur wenn ein neues da ist) ----
     if (!pick) continue; PFrame* f = pick;
     if (f->fmt >= 8) { plDrawHw(P, k, f); continue; }
-    if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upPitch != f->pitch) { for (auto& u : P->up) relLater(u); relLater(P->yuv.r); relLater(P->rgb.r);
-      if (P->srvY < 0) P->srvY = srvAlloc(); if (P->srvR < 0) P->srvR = srvAlloc(); if (P->srvY < 0 || P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); continue; }
+    if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upPitch != f->pitch) { bool hadY = P->yuv.r != nullptr, hadR = P->rgb.r != nullptr; for (auto& u : P->up) relLater(u); relLater(P->yuv.r); relLater(P->rgb.r);
+      if (hadY || P->srvY < 0) P->srvY = srvRenew(P->srvY); if (hadR || P->srvR < 0) P->srvR = srvRenew(P->srvR); if (P->srvY < 0 || P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); continue; }
       if (f->fmt == 0) { mkTex(P->yuv, f->w / 2, f->h, P->srvY, -1, D3D12_RESOURCE_STATE_COPY_DEST); mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
       else if (f->fmt == 6) { mkTex(P->yuv, f->w, f->h, P->srvY, -1, D3D12_RESOURCE_STATE_COPY_DEST, DXGI_FORMAT_BC3_UNORM); mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }   // HAP Q: YCoCg → RGB im Shader
       else if (f->fmt >= 4) mkTex(P->rgb, f->w, f->h, P->srvR, -1, D3D12_RESOURCE_STATE_COPY_DEST, plDxgi(f->fmt));   // HAP: komprimierte Textur direkt

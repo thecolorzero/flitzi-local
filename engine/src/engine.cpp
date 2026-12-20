@@ -24,6 +24,7 @@
 #include <array>
 #include <string>
 #include <functional>
+#include <memory>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -42,7 +43,7 @@ static void logf(const char* fmt, ...) { std::lock_guard<std::mutex> l(gLogM); i
   if (++gLogN % 200 == 0 && !gLogPath.empty() && _ftelli64(gLog) > (20ll << 20)) { fclose(gLog); std::wstring old = gLogPath + L".1"; _wremove(old.c_str()); _wrename(gLogPath.c_str(), old.c_str()); gLog = _wfopen(gLogPath.c_str(), L"a"); } }
 
 static const int SRC_BLACK = -1, SRC_BARS = 1000;
-struct Tex; static Tex* ndiTex(int src); static void ndiMix(int N, float (*vis)(int)); static void ndiAudio(const float* M, int N); static Tex* plTex(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
+struct Tex; static Tex* ndiTex(int src); static void ndiMix(int N, float (*vis)(int)); static void ndiAudio(const float* M, int N); static Tex* plTex(int src); static Tex* k3Tex(int src); static bool isK3(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
 static void jinMix(int N); static void scTick(int N); static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N); static void asioPush(const float* M, const float* Mon, int N); static void asioAux(int a, const float* X, int N);
 static const int FRAMES = 2;  // Bilder gleichzeitig in Arbeit
 
@@ -58,7 +59,8 @@ static std::string gGpuName; static bool gWarp = false; static IDXGIAdapter3* gA
 static int gW = 1920, gH = 1080, gFpsN = 50, gFpsD = 1;
 
 enum { SRV_NULL = 0, SRV_PGM = 1, SRV_PVW = 2, SRV_IN0 = 8 };
-static const int SRV_HEAP = 320, SRV_PLP0 = 256;   // 256–319: Player-Ebenen aus dem Videodekoder (je Player und Bild-Platz ein Paar Y/UV)       // Eingang i: SRV_IN0+2i = UYVY, +1 = RGB
+static const int SRV_HEAP = 464, SRV_PLP0 = 256;   // 320–463: 3D-Kulissen (k3d.h)
+   // 256–319: Player-Ebenen aus dem Videodekoder (je Player und Bild-Platz ein Paar Y/UV)       // Eingang i: SRV_IN0+2i = UYVY, +1 = RGB
 enum { RTV_PGM = 0, RTV_PVW = 1, RTV_IN0 = 4, RTV_WIN0 = 64 };      // Fenster: RTV_WIN0 + 4*slot + buffer
 static D3D12_CPU_DESCRIPTOR_HANDLE srvCpu(int i) { auto h = srvHeap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * srvInc; return h; }
 static D3D12_GPU_DESCRIPTOR_HANDLE srvGpu(int i) { auto h = srvHeap->GetGPUDescriptorHandleForHeapStart(); h.ptr += (UINT64)i * srvInc; return h; }
@@ -170,7 +172,17 @@ static ID3D12PipelineState* mkPsoF(ID3DBlob* vs, ID3DBlob* ps, bool blend, bool 
   ID3D12PipelineState* p = nullptr; dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&p); return p;
 }
 static bool gAdWant = false; static LUID gAdLuid = {};   // fest gewählte Grafikkarte (--adapter hoch,tief) – dann kein Ausweichen auf eine andere
+/* Fehlersuche Grafik (nur mit Umgebungsvariable FZ_D3DDEBUG=1): D3D12-Prüfschicht + DRED (welcher Befehl die Grafikkarte zum Aufgeben brachte) */
+static ID3D12InfoQueue* gIQ = nullptr; static bool gDbg = false;
+static void dbgDrain() { if (!gIQ) return; UINT64 n = gIQ->GetNumStoredMessagesAllowedByRetrievalFilter(); for (UINT64 i = 0; i < n && i < 40; i++) { SIZE_T sz = 0; gIQ->GetMessage(i, nullptr, &sz); std::vector<char> b(sz); auto* m = (D3D12_MESSAGE*)b.data(); if (SUCCEEDED(gIQ->GetMessage(i, m, &sz)) && m->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) logf("D3D12 %s: %.*s", m->Severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "FEHLER" : "Warnung", (int)m->DescriptionByteLength, m->pDescription); } gIQ->ClearStoredMessages(); }
+static void dredLog() { if (!dev) return; logf("Grafikkarte entfernt: Grund 0x%08lx", (unsigned long)dev->GetDeviceRemovedReason()); dbgDrain();
+  ID3D12DeviceRemovedExtendedData* dr = nullptr; if (FAILED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData), (void**)&dr)) || !dr) return;
+  D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bo = {}; if (SUCCEEDED(dr->GetAutoBreadcrumbsOutput(&bo))) for (auto* n = bo.pHeadAutoBreadcrumbNode; n; n = n->pNext) { UINT done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0; logf("DRED Liste %ls: %u von %u Befehlen fertig", n->pCommandListDebugNameW ? n->pCommandListDebugNameW : L"?", done, n->BreadcrumbCount);
+      for (UINT i = (done > 3 ? done - 3 : 0); i < n->BreadcrumbCount && i < done + 3; i++) logf("  %s%u: Befehl %d", i == done ? "→ " : "  ", i, (int)n->pCommandHistory[i]); }
+  D3D12_DRED_PAGE_FAULT_OUTPUT pf = {}; if (SUCCEEDED(dr->GetPageFaultAllocationOutput(&pf)) && pf.PageFaultVA) logf("DRED Seitenfehler an 0x%llx", (unsigned long long)pf.PageFaultVA); dr->Release(); }
 static bool initGpu(std::string& err, bool forceWarp) {
+  { char v[8] = {}; if (GetEnvironmentVariableA("FZ_D3DDEBUG", v, 8) && v[0] == '1') { gDbg = true; ID3D12Debug* d = nullptr; if (SUCCEEDED(D3D12GetDebugInterface(__uuidof(ID3D12Debug), (void**)&d)) && d) { d->EnableDebugLayer(); { ID3D12Debug1* d1 = nullptr; char g[8] = {}; if (GetEnvironmentVariableA("FZ_D3DGBV", g, 8) && g[0] == '1' && SUCCEEDED(d->QueryInterface(__uuidof(ID3D12Debug1), (void**)&d1)) && d1) { d1->SetEnableGPUBasedValidation(TRUE); d1->Release(); logf("GPU-Prüfung an"); } } d->Release(); logf("D3D12-Prüfschicht an"); } else logf("D3D12-Prüfschicht fehlt (Grafik-Werkzeuge nicht installiert)");
+      ID3D12DeviceRemovedExtendedDataSettings* ds = nullptr; if (SUCCEEDED(D3D12GetDebugInterface(__uuidof(ID3D12DeviceRemovedExtendedDataSettings), (void**)&ds)) && ds) { ds->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON); ds->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON); ds->Release(); logf("DRED an"); } } }
   if (FAILED(CreateDXGIFactory2(0, __uuidof(IDXGIFactory6), (void**)&fac))) { err = "DXGI fehlt"; return false; }
   IDXGIAdapter1* ad = nullptr;
   if (gAdWant && !forceWarp) {
@@ -184,7 +196,7 @@ static bool initGpu(std::string& err, bool forceWarp) {
   DXGI_ADAPTER_DESC1 ad1; ad->GetDesc1(&ad1); gGpuName = narrow(ad1.Description); gLuid = ad1.AdapterLuid; gVramTotalMB = (double)(ad1.DedicatedVideoMemory >> 20); gGpuVen = ad1.VendorId; gGpuDev = ad1.DeviceId; ad->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&gAd3); rel(ad);
   D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT; qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
   if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&queue))) { qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL; dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&queue); }
-  queue->GetTimestampFrequency(&tsFreq);
+  queue->GetTimestampFrequency(&tsFreq); if (gDbg) { dev->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&gIQ); if (gIQ) { gIQ->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, FALSE); gIQ->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, FALSE); gIQ->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, FALSE); } }   // nicht anhalten, nur ins Protokoll
   for (int i = 0; i < FRAMES; i++) dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&alloc[i]);
   dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0], nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&cl); cl->Close();
   dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&fence); fenceEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -765,7 +777,8 @@ static void pipDraw(Tex& dst) {
 #define ENGS_W() (pgm.w)
 #define ENGS_H() (pgm.h)
 #include "gfx_gpu.h"
-static bool plIsSrc(int src) { return isPl(src) || isNdi(src); }   // Medien-Player und NDI-Eingänge: gleiche Wege überall
+#include "k3d.h"
+static bool plIsSrc(int src) { return isPl(src) || isNdi(src) || isK3(src); }   // + 3D-Kulissen   // Medien-Player und NDI-Eingänge: gleiche Wege überall
 static void takeTo(int to, int tr, double sec) {   // wie „take“: Preview → Program mit Übergang (läuft im Takt-Faden)
   int from = gPgm; gPvw = to; if (!tr || sec <= 0) { tOn = false; gPgm = to; } else { tFrom = from; tTo = to; tKind = tr; tDur = sec; tT0 = qnow(); tOn = true; } gPvw = from; }
 static void compose() {
@@ -790,7 +803,7 @@ static void outputs() {
 }
 static void readbackRecord() {
   if (!gRb.pending || gRb.fv) return; Tex& s = gRb.which == -2 ? pvw : pgm;
-  if (gRb.smallTex.w != gRb.w || gRb.smallTex.h != gRb.h) { mkTex(gRb.smallTex, gRb.w, gRb.h, 6, 3, D3D12_RESOURCE_STATE_RENDER_TARGET); rel(gRb.buf); gRb.pitch = ((UINT)gRb.w * 4 + 255) & ~255u;
+  if (gRb.smallTex.w != gRb.w || gRb.smallTex.h != gRb.h) { if (!mkTex(gRb.smallTex, gRb.w, gRb.h, 6, 3, D3D12_RESOURCE_STATE_RENDER_TARGET)) { static bool once = false; if (!once) { once = true; logf("Lese-Bild ließ sich nicht anlegen"); dredLog(); } gRb.smallTex.w = 0; gRb.pending = false; if (gRb.done) { auto d = gRb.done; gRb.done = nullptr; std::vector<uint8_t> z((size_t)gRb.w * gRb.h * 4); d(z.data(), gRb.w, gRb.h, (UINT)gRb.w * 4); } return; } rel(gRb.buf); gRb.pitch = ((UINT)gRb.w * 4 + 255) & ~255u;
     D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)gRb.pitch * gRb.h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&gRb.buf); }
   barrier(gRb.smallTex.r, gRb.smallTex.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -803,7 +816,8 @@ static void readbackRecord() {
 }
 static void readbackCheck() {
   if (!gRb.pending || !gRb.fv || gRb.fv == UINT64_MAX || fence->GetCompletedValue() < gRb.fv) return;
-  uint8_t* p = nullptr; D3D12_RANGE r = {0, (SIZE_T)gRb.pitch * gRb.h}; gRb.buf->Map(0, &r, (void**)&p); if (gRb.done) gRb.done(p, gRb.w, gRb.h, gRb.pitch); D3D12_RANGE none = {0, 0}; gRb.buf->Unmap(0, &none);
+  uint8_t* p = nullptr; D3D12_RANGE r = {0, (SIZE_T)gRb.pitch * gRb.h}; if (FAILED(gRb.buf->Map(0, &r, (void**)&p)) || !p) { static bool once = false; if (!once) { once = true; logf("Lesen vom Bild ging nicht"); dredLog(); } gRb.pending = false; gRb.fv = 0; if (gRb.done) { auto d = gRb.done; gRb.done = nullptr; std::vector<uint8_t> z((size_t)gRb.pitch * gRb.h); d(z.data(), gRb.w, gRb.h, gRb.pitch); } return; }
+  if (gRb.done) gRb.done(p, gRb.w, gRb.h, gRb.pitch); D3D12_RANGE none = {0, 0}; gRb.buf->Unmap(0, &none);
   gRb.pending = false; gRb.fv = 0; gRb.done = nullptr;
 }
 
@@ -845,11 +859,11 @@ static void renderLoop() {
     st(); waitFence(frameFence[fi]);   // Puffer dieses Platzes ist frei
     st();
     { UINT64* ts = nullptr; D3D12_RANGE rr = {(SIZE_T)fi * 16, (SIZE_T)fi * 16 + 16}; if (frameFence[fi] && SUCCEEDED(tsBuf->Map(0, &rr, (void**)&ts))) { double g = (double)(ts[fi * 2 + 1] - ts[fi * 2]) / tsFreq * 1000; if (g >= 0 && g < 1000) { sumG += g; if (g > mxG) mxG = g; gN++; } D3D12_RANGE none = {0, 0}; tsBuf->Unmap(0, &none); } }
-    readbackCheck(); dlSend(); encSend(); ndiSend(); st();
+    if (gDbg) dbgDrain(); readbackCheck(); dlSend(); encSend(); ndiSend(); st();
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
     // Ton zuerst: Block gTick-1 gehört zu diesem Bild
-    uploadInputs(); inHist(); st(); gfxUpload(); st(); plTick(); st(); ndiTick(); st(); amixTick(); st(); compose(); fillKey(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); readbackRecord(); st();
+    uploadInputs(); inHist(); st(); gfxUpload(); st(); plTick(); k3Tick(); if (gDbg) dbgDrain(); st(); ndiTick(); st(); amixTick(); st(); compose(); fillKey(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); readbackRecord(); if (gDbg) dbgDrain(); st();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);
@@ -948,6 +962,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "jload" || c == "jcfg" || c == "jplay" || c == "jstop" || c == "jfade" || c == "jvol" || c == "jstate") return jinHandle(c, o);
   if (c == "screc" || c == "scplay" || c == "scstate" || c == "scdel") return scHandle(c, o);
   if (c == "ndilist" || c == "ndiin" || c == "ndiout" || c == "ndistate") return ndiHandle(c, o);
+  if (c.rfind("k3", 0) == 0) return k3Handle(c, o, reply);   // 3D-Kulisse (k3d.h)
   if (c.rfind("pl", 0) == 0 && (c == "pllist" || c == "plload" || c == "plplay" || c == "plpause" || c == "plcue" || c == "plseek" || c == "plset" || c == "plclose")) return plHandle(c, o, reply);
   if (c == "ovl") {   // Overlay-Ebene 0/1: src (Player, Eingang; -1 = aus), on, sec (Blende)
     int L = (int)jnum(o, "layer", 0); if (L < 0 || L > 1) return JW().b("ok", false).t("error", "layer 0–1").done(); double sec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.3)));
@@ -1024,7 +1039,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
         else { std::vector<uint8_t> rgba((size_t)W * H * 4); for (int y = 0; y < H; y++) memcpy(&rgba[(size_t)y * W * 4], p + (size_t)y * pitch, (size_t)W * 4); std::string s; b64(rgba.data(), rgba.size(), s); q.t("rgba", s); }
         reply(q.done()); }; });
     return ""; }  // Antwort kommt später
-  if (c == "quit") { scStopAll(); gRun = false; std::thread([] { Sleep(4000); logf("Beenden dauert zu lange – harter Ausstieg"); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return r.done(); }
+  if (c == "quit") { scStopAll(); k3Shutdown(); gRun = false; std::thread([] { Sleep(4000); logf("Beenden dauert zu lange – harter Ausstieg"); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return r.done(); }
   if (c == "crash") { logf("Absturztest auf Wunsch"); std::thread([] { Sleep(200); TerminateProcess(GetCurrentProcess(), 99); }).detach(); return r.done(); }
   return JW().b("ok", false).t("error", "unbekannt: " + c).done();
 }
@@ -1094,7 +1109,23 @@ static int selfTest() {
   renderLoop(); t.join(); return res;
 }
 
+/* Absturz-Protokoll: Stelle und Aufrufkette mit Funktionsnamen (wenn die PDB daneben liegt), damit ein Fehler im Betrieb nachvollziehbar ist */
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+static LONG WINAPI crashLog(EXCEPTION_POINTERS* ep) {
+  HANDLE pr = GetCurrentProcess(); SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES); SymInitialize(pr, nullptr, TRUE);
+  auto one = [&](DWORD64 a, int i) { char buf[sizeof(SYMBOL_INFO) + 256] = {}; SYMBOL_INFO* si = (SYMBOL_INFO*)buf; si->SizeOfStruct = sizeof(SYMBOL_INFO); si->MaxNameLen = 255; DWORD64 d = 0;
+    IMAGEHLP_LINE64 ln = {}; ln.SizeOfStruct = sizeof ln; DWORD dl = 0; HMODULE m = nullptr; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)a, &m);
+    wchar_t mn[MAX_PATH] = L"?"; if (m) GetModuleFileNameW(m, mn, MAX_PATH); std::wstring ms = mn; ms = ms.substr(ms.find_last_of(L"\\/") + 1);
+    bool hasS = SymFromAddr(pr, a, &d, si) != 0, hasL = SymGetLineFromAddr64(pr, a, &dl, &ln) != 0;
+    logf("  #%d %ls+0x%llx %s%s%s:%lu", i, ms.c_str(), (unsigned long long)(a - (DWORD64)m), hasS ? si->Name : "?", hasL ? " " : "", hasL ? ln.FileName : "", hasL ? ln.LineNumber : 0); };
+  logf("ABSTURZ: Ausnahme 0x%08lx an 0x%llx (Faden %lu)", ep->ExceptionRecord->ExceptionCode, (unsigned long long)ep->ContextRecord->Rip, GetCurrentThreadId());
+  CONTEXT c = *ep->ContextRecord; STACKFRAME64 f = {}; f.AddrPC.Offset = c.Rip; f.AddrPC.Mode = AddrModeFlat; f.AddrFrame.Offset = c.Rbp; f.AddrFrame.Mode = AddrModeFlat; f.AddrStack.Offset = c.Rsp; f.AddrStack.Mode = AddrModeFlat;
+  for (int i = 0; i < 24; i++) { if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, pr, GetCurrentThread(), &f, &c, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr) || !f.AddrPC.Offset) break; one(f.AddrPC.Offset, i); }
+  return EXCEPTION_CONTINUE_SEARCH; }
 int wmain(int argc, wchar_t** argv) {
+  SetUnhandledExceptionFilter(crashLog);
+  AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* ep) -> LONG { if (gIQ && ep->ExceptionRecord->ExceptionCode == 0x87D) { logf("D3D12-Prüfschicht meldet:"); dbgDrain(); } return EXCEPTION_CONTINUE_SEARCH; });
   std::wstring pipe = L"\\\\.\\pipe\\flitzi-engine"; DWORD parent = 0; bool test = false, warp = false; std::wstring logPath;
   for (int i = 1; i < argc; i++) { std::wstring a = argv[i]; if (a == L"--pipe" && i + 1 < argc) pipe = L"\\\\.\\pipe\\" + std::wstring(argv[++i]); else if (a == L"--parent" && i + 1 < argc) { parent = _wtoi(argv[++i]); gParentPid = parent; }
     else if (a == L"--adapter" && i + 1 < argc) { long hi = 0; unsigned long lo = 0; if (swscanf(argv[++i], L"%ld,%lu", &hi, &lo) == 2) { gAdWant = true; gAdLuid.HighPart = hi; gAdLuid.LowPart = lo; } }

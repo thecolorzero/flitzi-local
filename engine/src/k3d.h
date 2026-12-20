@@ -39,7 +39,7 @@ float3 shAt(float3 n) { n = envDir(n); float x = n.x, y = n.y, z = n.z;
 float lodOf(float al) { return clamp(log2(max(al, 1e-4) * 244.0), 0, envP.z); }
 float D_GGX(float a, float NoH) { float a2 = a * a; float d = NoH * NoH * (a2 - 1) + 1; return a2 / (PI * d * d); }
 float V_Smith(float a, float NoV, float NoL) { float a2 = a * a; float gv = NoL * sqrt(NoV * NoV * (1 - a2) + a2), gl = NoV * sqrt(NoL * NoL * (1 - a2) + a2); return 0.5 / max(gv + gl, 1e-5); }
-float3 F_Sch(float3 f0, float VoH) { return f0 + (1 - f0) * pow(1 - VoH, 5); }
+float3 F_Sch(float3 f0, float VoH) { return f0 + (1 - f0) * pow(saturate(1 - VoH), 5); }
 float2 DFG(float NoV, float r) { const float4 c0 = float4(-1, -0.0275, -0.572, 0.022), c1 = float4(1, 0.0425, 1.04, -0.04); float4 q = r * c0 + c1; float a = min(q.x * q.x, exp2(-9.28 * NoV)) * q.x + q.y; return float2(-1.04, 1.04) * a + q.zw; }
 float3 perturb(float3 N, float3 p, float2 uv, float3 tn) { float3 dp1 = ddx(p), dp2 = ddy(p); float2 du1 = ddx(uv), du2 = ddy(uv); float3 a = cross(dp2, N), b = cross(N, dp1);
   float3 T = a * du1.x + b * du2.x, B = a * du1.y + b * du2.y; float s = rsqrt(max(1e-12, max(dot(T, T), dot(B, B)))); return normalize(T * s * tn.x + B * s * tn.y + N * tn.z); }
@@ -56,20 +56,20 @@ float4 ps_k3(VO i, bool ff : SV_IsFrontFace) : SV_Target {
   float rough = mA.w, metal = mB.x; if (mE.z >= 0) rough *= TX[(int)mE.z].Sample(S0, uv).g; if (mE.w >= 0) metal *= TX[(int)mE.w].Sample(S0, uv).b;
   if (mE.y >= 0) { float3 nt = TX[(int)mE.y].Sample(S0, uv).xyz * 2 - 1; nt.xy *= mF.x; N = perturb(N, i.wp, uv, normalize(nt)); }
   rough = clamp(rough, 0.03, 1); float al = rough * rough;
-  float3 V = normalize(camPos.xyz - i.wp); float NoV = max(dot(N, V), 1e-4);
+  float3 V = normalize(camPos.xyz - i.wp); float NoV = clamp(dot(N, V), 1e-4, 1);
   float3 dif = base * (1 - metal), f0 = lerp(float3(0.04, 0.04, 0.04), base, metal);
-  float cc = mB.z, ca = max(mB.w, 0.03); ca *= ca; float Fcv = 0.04 + 0.96 * pow(1 - NoV, 5);
+  float cc = mB.z, ca = max(mB.w, 0.03); ca *= ca; float Fcv = 0.04 + 0.96 * pow(saturate(1 - NoV), 5);
   float3 col = 0; float sh = shadowAt(i.wp); int nl = (int)shP.w;
   for (int k = 0; k < nl; k++) { float4 a = LI[k * 4], b = LI[k * 4 + 1], c = LI[k * 4 + 2], e = LI[k * 4 + 3]; int ty = (int)a.x; if (ty <= 0) continue;
     float3 L; float3 rad = c.rgb; float d = 1;
     if (ty == 3) { L = -b.xyz; } else { float3 Lv = a.yzw - i.wp; d = length(Lv); L = Lv / max(d, 1e-4); rad /= max(d * d, 1e-4);
-      if (ty == 1) rad *= smoothstep(b.w, c.w, dot(-L, b.xyz)); else if (ty == 2) rad *= saturate(dot(-L, b.xyz)); else if (ty == 4) { float q = saturate(1 - pow(d / max(e.z, 1e-3), 4)); rad *= q * q; } }
+      if (ty == 1) rad *= smoothstep(b.w, c.w, dot(-L, b.xyz)); else if (ty == 2) rad *= saturate(dot(-L, b.xyz)); else if (ty == 4) { float q = saturate(1 - pow(saturate(d / max(e.z, 1e-3)), 4)); rad *= q * q; } }
     if (e.y > 0.5) rad *= sh;
     float NoL = saturate(dot(N, L)); if (NoL <= 0) continue; float3 H = normalize(L + V); float NoH = saturate(dot(N, H)), VoH = saturate(dot(V, H));
     float aL = saturate(al + e.x / (2 * max(d, 1e-3))), nrm = (al * al) / max(aL * aL, 1e-6);   // Flächenlicht: Glanzpunkt so groß wie die Softbox
     float3 spec = D_GGX(aL, NoH) * nrm * V_Smith(aL, NoV, NoL) * F_Sch(f0, VoH);
     float3 lc = (dif / PI + spec) * rad * NoL;
-    if (cc > 0) { float aC = saturate(ca + e.x / (2 * max(d, 1e-3))), nC = (ca * ca) / max(aC * aC, 1e-6); float Fc = 0.04 + 0.96 * pow(1 - VoH, 5);
+    if (cc > 0) { float aC = saturate(ca + e.x / (2 * max(d, 1e-3))), nC = (ca * ca) / max(aC * aC, 1e-6); float Fc = 0.04 + 0.96 * pow(saturate(1 - VoH), 5);
       lc = lc * (1 - cc * Fc) + cc * D_GGX(aC, NoH) * nC * V_Smith(aC, NoV, NoL) * Fc * rad * NoL; }
     col += lc; }
   float3 R = reflect(-V, N); float2 dfg = DFG(NoV, rough); float ei = envP.x * mB.y;

@@ -160,7 +160,7 @@ static void k3Later(std::function<void()> f) { std::lock_guard<std::mutex> l(gK3
 
 static bool k3Init() {   // Pipeline einmal bauen (beim ersten Laden)
   if (k3Ok >= 0) return k3Ok == 1; k3Ok = 0;
-  auto cmp = [&](const char* e, const char* p, ID3DBlob** o) { ID3DBlob* er = nullptr; HRESULT hr = D3DCompile(K3HLSL, strlen(K3HLSL), "k3", nullptr, nullptr, e, p, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, o, &er);
+  auto cmp = [&](const char* e, const char* p, ID3DBlob** o) { ID3DBlob* er = nullptr; HRESULT hr = compileCached(K3HLSL, strlen(K3HLSL), "k3", e, p, o, &er);
     if (FAILED(hr)) { k3Err = std::string("3D-Shader: ") + (er ? (const char*)er->GetBufferPointer() : "?"); logf("%s", k3Err.c_str()); rel(er); return false; } rel(er); return true; };
   D3D12_DESCRIPTOR_RANGE rg = {}; rg.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rg.NumDescriptors = 15;
   D3D12_DESCRIPTOR_RANGE rg2 = {}; rg2.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rg2.NumDescriptors = 2; rg2.BaseShaderRegister = 15;

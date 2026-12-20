@@ -154,8 +154,18 @@ float4 ps_bars(V i) : SV_Target {
 struct CB { float rect[4]; float uvr[4]; float alpha, wipe, srcW, pad; };
 static float gPad = 0;
 
+/* Shader-Ablage: übersetzte Shader auf der Platte (wie vMix/Aximmetry) – zweiter Start ohne Übersetzen, keine Ruckler beim ersten Einsatz */
+static std::wstring shDir() { static std::wstring d; if (d.empty()) { const wchar_t* la = _wgetenv(L"LOCALAPPDATA"); d = la ? std::wstring(la) + L"\\Flitzi" : L"."; CreateDirectoryW(d.c_str(), nullptr); d += L"\\Shader"; CreateDirectoryW(d.c_str(), nullptr); } return d; }
+static HRESULT compileCached(const char* src, size_t n, const char* name, const char* entry, const char* prof, ID3DBlob** out, ID3DBlob** err) {
+  uint64_t h = 1469598103934665603ull; auto mix = [&](const char* p, size_t k) { for (size_t i = 0; i < k; i++) { h ^= (uint8_t)p[i]; h *= 1099511628211ull; } }; mix(src, n); mix(entry, strlen(entry)); mix(prof, strlen(prof)); mix(FZ_VERSION, strlen(FZ_VERSION));
+  wchar_t fn[64]; swprintf(fn, 64, L"\\%016llx.cso", (unsigned long long)h); std::wstring path = shDir() + fn;
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (f != INVALID_HANDLE_VALUE) { LARGE_INTEGER sz; GetFileSizeEx(f, &sz); bool ok = false; if (sz.QuadPart > 16 && sz.QuadPart < (16 << 20) && SUCCEEDED(D3DCreateBlob((SIZE_T)sz.QuadPart, out))) { DWORD rd = 0; ok = ReadFile(f, (*out)->GetBufferPointer(), (DWORD)sz.QuadPart, &rd, nullptr) && rd == sz.QuadPart; if (!ok) rel(*out); } CloseHandle(f); if (ok) return S_OK; }
+  HRESULT hr = D3DCompile(src, n, name, nullptr, nullptr, entry, prof, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, err);
+  if (SUCCEEDED(hr) && *out) { std::wstring tmp = path + L".tmp"; HANDLE w = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr); if (w != INVALID_HANDLE_VALUE) { DWORD wr = 0; BOOL k = WriteFile(w, (*out)->GetBufferPointer(), (DWORD)(*out)->GetBufferSize(), &wr, nullptr); CloseHandle(w); if (k) MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING); else DeleteFileW(tmp.c_str()); } }
+  return hr; }
 static bool compile(const char* entry, const char* prof, ID3DBlob** out, std::string& err) {
-  ID3DBlob* e = nullptr; HRESULT hr = D3DCompile(HLSL, strlen(HLSL), "fz", nullptr, nullptr, entry, prof, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &e);
+  ID3DBlob* e = nullptr; HRESULT hr = compileCached(HLSL, strlen(HLSL), "fz", entry, prof, out, &e);
   if (FAILED(hr)) { err = std::string("Shader: ") + (e ? (const char*)e->GetBufferPointer() : "?"); rel(e); return false; } rel(e); return true;
 }
 struct PsoSrc { ID3DBlob* vs; ID3DBlob* ps; bool blend, pre; }; static std::map<ID3D12PipelineState*, PsoSrc> gPsoSrc; static std::map<std::pair<ID3D12PipelineState*, int>, ID3D12PipelineState*> gPsoVar;

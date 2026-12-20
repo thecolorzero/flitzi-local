@@ -361,6 +361,7 @@ function ffGet() { if (ffExe()) return Promise.resolve(ffExe()); if (FF.busy) re
     log('lade ffmpeg (LGPL) …'); get('https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip', 0); }).finally(() => { FF.busy = null; });
   return FF.busy; }
 const strMask = u => String(u || '').replace(/(\/\/[^/]+\/[^?]*\/)[^/?]+$/, '$1••••').replace(/(streamid|passphrase|key)=[^&]+/gi, '$1=••••');
+const nvGpu = () => (Number.isInteger(HWS.encGpu) ? ['-gpu', String(HWS.encGpu)] : []);   // Encoder auf einer zweiten NVIDIA-Karte (Einstellung Hardware)
 function strArgs(S, e, enc) {
   const C = S.cfg, fps = e.fps || 50, g = String(Math.round(fps * 2)), vb = Math.max(500, Math.min(80000, +C.vb || (C.kind === 'file' ? 40000 : 6000))), ab = String(Math.max(64, Math.min(320, +C.ab || 160))) + 'k';
   const inF = e.v210 ? ['-f', 'v210'] : ['-f', 'rawvideo', '-pix_fmt', 'uyvy422'];   // 10-Bit-Aufnahme: v210 aus der Maschine
@@ -370,8 +371,8 @@ function strArgs(S, e, enc) {
   a.push('-f', 'f32le', '-ar', '48000', '-ac', '2', '-use_wallclock_as_timestamps', '1', '-i', `tcp://127.0.0.1:${AB.port}`, '-map', '0:v', '-map', '1:a', '-af', 'aresample=async=1000', '-ac', '2', '-fps_mode', 'cfr', '-r', String(fps));
   const cod = C.kind === 'file' ? (C.codec || 'h264') : 'h264';
   if (cod === 'prores') a.push('-c:v', 'prores_ks', '-profile:v', '3', '-vendor', 'apl0', '-pix_fmt', e.v210 ? 'yuv422p10le' : 'yuv422p10le');   // ProRes 422 HQ, immer 10 Bit (Profi-Schnitt)
-  else if (cod === 'hevc10' && enc === 'nvenc') a.push('-c:v', 'hevc_nvenc', '-preset', 'p5', '-tune', 'hq', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-profile:v', 'main10', '-pix_fmt', 'p010le');
-  else if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', '-preset', C.kind === 'file' ? 'p5' : 'p4', '-tune', C.kind === 'file' ? 'hq' : 'll', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-bf', '2', '-profile:v', 'high', '-pix_fmt', 'yuv420p');
+  else if (cod === 'hevc10' && enc === 'nvenc') a.push('-c:v', 'hevc_nvenc', ...nvGpu(), '-preset', 'p5', '-tune', 'hq', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-profile:v', 'main10', '-pix_fmt', 'p010le');
+  else if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', ...nvGpu(), '-preset', C.kind === 'file' ? 'p5' : 'p4', '-tune', C.kind === 'file' ? 'hq' : 'll', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-bf', '2', '-profile:v', 'high', '-pix_fmt', 'yuv420p');
   else a.push('-c:v', 'h264_mf', '-rate_control', 'cbr', '-b:v', vb + 'k', '-g', g, '-pix_fmt', 'nv12');
   a.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv');   // Kennzeichnung: so liefert die Maschine (BT.709, begrenzter Bereich)
   if (cod === 'prores') a.push('-c:a', 'pcm_s24le', '-ar', '48000'); else a.push('-c:a', 'aac', '-b:a', ab, '-ar', '48000');
@@ -498,7 +499,7 @@ async function k3Render(cmd) {
     J.total = e.frames; J.state = 'rechnet';
     const a = ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-video_size', `${e.w}x${e.h}`, '-framerate', String(e.fps), '-i', e.pipe, '-map', '0:v'];
     if (alpha) a.push('-c:v', 'prores_ks', '-profile:v', '4', '-vendor', 'apl0', '-pix_fmt', 'yuva444p10le', '-f', 'mov', file);
-    else if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', '-preset', 'p6', '-tune', 'hq', '-rc', 'vbr', '-cq', '16', '-b:v', '40M', '-maxrate', '60M', '-bufsize', '80M', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', file);
+    else if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', ...nvGpu(), '-preset', 'p6', '-tune', 'hq', '-rc', 'vbr', '-cq', '16', '-b:v', '40M', '-maxrate', '60M', '-bufsize', '80M', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', file);
     else a.push('-c:v', 'h264_mf', '-rate_control', 'cbr', '-b:v', '40M', '-pix_fmt', 'nv12', '-movflags', '+faststart', file);
     a.push('-map', '0:v', '-vf', 'scale=640:-2,format=nv12', '-c:v', 'h264_mf', '-b:v', '2M', '-movflags', '+faststart', proxy);
     const p = spawn(ff, a, { windowsHide: true }); J.proc = p; let errTxt = ''; p.stderr.on('data', d => { errTxt = (errTxt + d).slice(-2000); });
@@ -555,7 +556,7 @@ async function engCall(cmd) {
   if (cmd.c === 'hw') { const A = ENG.sock ? await engRaw({ c: 'adapters' }, 3000) : null, H = ENG.sock ? await engRaw({ c: 'hello' }, 2000) : null;
     const same = H && H.ok && GPU.ven ? (GPU.ven === H.vendor && GPU.dev === H.device) : null;
     return { ok: true, cfg: HWS, adapters: (A && A.list) || [], engine: H && H.ok ? { name: H.gpu, luid: H.luid, vramMB: H.vramMB, warp: H.warp } : null, chrome: { name: GPU.name, ven: GPU.ven, dev: GPU.dev }, same, fatal: ENG.fatal || '', gfx: { mode: GFX.mode, err: GFX.err || '' } }; }
-  if (cmd.c === 'hwset') { if (cmd.adapter != null) { HWS.adapter = String(cmd.adapter || ''); HWS.adapterName = String(cmd.name || ''); } if (cmd.gfxPath === 'gpu' || cmd.gfxPath === 'cpu') HWS.gfxPath = cmd.gfxPath; hwsSave(); log('Hardware-Einstellung:', JSON.stringify(HWS)); return { ok: true, cfg: HWS, restart: true }; }
+  if (cmd.c === 'hwset') { if (cmd.adapter != null) { HWS.adapter = String(cmd.adapter || ''); HWS.adapterName = String(cmd.name || ''); } if (cmd.gfxPath === 'gpu' || cmd.gfxPath === 'cpu') HWS.gfxPath = cmd.gfxPath; if (cmd.encGpu != null) HWS.encGpu = /^\d$/.test(String(cmd.encGpu)) ? +cmd.encGpu : null; hwsSave(); log('Hardware-Einstellung:', JSON.stringify(HWS)); return { ok: true, cfg: HWS, restart: true }; }
   if (cmd.c === 'relaunch') { if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, error: 'Im Live- oder Show-Modus wird nicht neu gestartet – erst auf „Vorbereiten“ stellen.' }; log('Neustart auf Wunsch (Hardware-Einstellung)'); quitting = true; ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} setTimeout(() => { app.relaunch(); app.exit(0); }, 700); return { ok: true }; }
   // Windows-Show-Profil (Energie, Bildschirmschoner, Benachrichtigungen, Windows Update, Priorität) – an/aus/Status
   if (cmd.c === 'winprof') { const P = showProf(); if (cmd.on === true) return P.on({ updates: !!cmd.updates }); if (cmd.on === false) return P.off(); return P.status(); }

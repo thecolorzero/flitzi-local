@@ -328,7 +328,7 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
   struct CBd { M4 VP, M, NM, SVP; float camPos[4], envP[4], shP[4], bgC[4], SH[9][4], LI[32][4], wallP[4], bg2C[4], vpS[4]; } cb = {};
   float asp = (float)R.w / std::max(1, R.h); M4 P = m4PerspRevInf(std::max(0.01f, f.fov), asp, 0.01f), V = m4RigidInv(f.cam); cb.VP = m4Mul(P, V); cb.M = f.model; cb.NM = m4Normal(f.model);
   cb.camPos[0] = f.cam.m[12]; cb.camPos[1] = f.cam.m[13]; cb.camPos[2] = f.cam.m[14]; cb.camPos[3] = f.expo;
-  bool sh = f.shd[0] > 0.5f && f.shd[0] < 2.5f;
+  const int dbg = gK3Dbg.load(); bool sh = f.shd[0] > 0.5f && f.shd[0] < 2.5f && !(dbg & 4);
   if (sh) { M4 SV = m4LookAt(&f.shd[1], &f.shd[4]); M4 SP = f.shd[0] > 1.5f ? m4Ortho(std::max(0.1f, f.shd[7]), std::max(0.01f, f.shd[8]), std::max(f.shd[8] + 0.1f, f.shd[9])) : m4Persp(std::max(0.05f, std::min(3.0f, f.shd[7])), 1, std::max(0.01f, f.shd[8]), std::max(f.shd[8] + 0.1f, f.shd[9])); cb.SVP = m4Mul(SP, SV); }
   cb.envP[0] = D.env ? f.envI : 0; cb.envP[1] = D.envRot; cb.envP[2] = (float)std::max(0, D.envMips - 1); cb.envP[3] = sh ? 1.f : 0.f;
   cb.shP[0] = 1.0f / K3_SHD; cb.shP[1] = std::max(1.0f, f.shd[10]); cb.shP[2] = f.shd[11] > 0 ? f.shd[11] : 0.0005f; cb.shP[3] = (float)D.nLight;
@@ -336,7 +336,7 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
   for (int i = 0; i < 9; i++) for (int k = 0; k < 4; k++) cb.SH[i][k] = D.sh[i][k];
   for (int l = 0; l < D.nLight; l++) { const float* q = &f.L[l * 16];   // Typ, Ort, Richtung, Farbe·Stärke, Kegel, Weichheit, Schatten, Reichweite
     float v[16] = {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[10], q[7], q[8], q[9], q[11], q[12], q[13], q[14], q[15]}; memcpy(cb.LI[l * 4], v, sizeof v); }
-  for (int k = 0; k < 4; k++) { cb.wallP[k] = f.wall[k]; cb.bg2C[k] = D.bg2[k]; } cb.vpS[0] = (float)R.w; cb.vpS[1] = (float)R.h; cb.vpS[2] = (float)gK3Dbg.load();
+  for (int k = 0; k < 4; k++) { cb.wallP[k] = f.wall[k]; cb.bg2C[k] = D.bg2[k]; } cb.vpS[0] = (float)R.w; cb.vpS[1] = (float)R.h; cb.vpS[2] = (float)(gK3Dbg.load() & 3);
   static_assert(sizeof(CBd) <= K3_CB, "Konstanten zu groß");
   if (gK3Diag > 0 && !D.parts.empty()) { gK3Diag--; const float* p = D.parts[0].p0; float w4[4], cl4[4]; for (int r = 0; r < 4; r++) { w4[r] = cb.M.m[r] * p[0] + cb.M.m[4 + r] * p[1] + cb.M.m[8 + r] * p[2] + cb.M.m[12 + r]; }
     for (int r = 0; r < 4; r++) cl4[r] = cb.VP.m[r] * w4[0] + cb.VP.m[4 + r] * w4[1] + cb.VP.m[8 + r] * w4[2] + cb.VP.m[12 + r] * w4[3];
@@ -353,10 +353,10 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
   k3Bar(c, R.hdr, R.hdrSt, D3D12_RESOURCE_STATE_RENDER_TARGET);
   { auto rh = k3RtvH(R.slot * 2); auto dh = k3DsvH(R.slot * 2); const float z[4] = {0, 0, 0, 0}; c->ClearRenderTargetView(rh, z, 0, nullptr); c->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
     D3D12_VIEWPORT vp = {0, 0, (float)R.w, (float)R.h, 0, 1}; D3D12_RECT sc = {0, 0, R.w, R.h}; c->RSSetViewports(1, &vp); c->RSSetScissorRects(1, &sc); c->OMSetRenderTargets(1, &rh, FALSE, &dh);
-    c->SetPipelineState(k3Pso); parts(true);
+    c->SetPipelineState(k3Pso); if (!(dbg & 8)) parts(true);
     if (f.wall[3] > 0.001f && sh) { c->SetPipelineState(k3PsoWall); c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); c->DrawInstanced(4, 1, 0, 0); } }
   k3Bar(c, R.hdr, R.hdrSt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-  if (tonemapOut) { k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); auto oh = k3RtvH(R.slot * 2 + 1); c->OMSetRenderTargets(1, &oh, FALSE, nullptr);
+  if (tonemapOut && !(dbg & 16)) { k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); auto oh = k3RtvH(R.slot * 2 + 1); c->OMSetRenderTargets(1, &oh, FALSE, nullptr);
     D3D12_VIEWPORT vp = {0, 0, (float)R.w, (float)R.h, 0, 1}; D3D12_RECT sc = {0, 0, R.w, R.h}; c->RSSetViewports(1, &vp); c->RSSetScissorRects(1, &sc);
     c->SetPipelineState(k3PsoTm); c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->DrawInstanced(3, 1, 0, 0); k3Bar(c, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
 }

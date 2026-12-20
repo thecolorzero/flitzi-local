@@ -1125,6 +1125,7 @@ static LONG WINAPI crashLog(EXCEPTION_POINTERS* ep) {
   return EXCEPTION_CONTINUE_SEARCH; }
 int wmain(int argc, wchar_t** argv) {
   SetUnhandledExceptionFilter(crashLog);
+  AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* ep) -> LONG { if (gIQ && ep->ExceptionRecord->ExceptionCode == 0x87D) { logf("D3D12-Prüfschicht meldet:"); dbgDrain(); } return EXCEPTION_CONTINUE_SEARCH; });
   std::wstring pipe = L"\\\\.\\pipe\\flitzi-engine"; DWORD parent = 0; bool test = false, warp = false; std::wstring logPath;
   for (int i = 1; i < argc; i++) { std::wstring a = argv[i]; if (a == L"--pipe" && i + 1 < argc) pipe = L"\\\\.\\pipe\\" + std::wstring(argv[++i]); else if (a == L"--parent" && i + 1 < argc) { parent = _wtoi(argv[++i]); gParentPid = parent; }
     else if (a == L"--adapter" && i + 1 < argc) { long hi = 0; unsigned long lo = 0; if (swscanf(argv[++i], L"%ld,%lu", &hi, &lo) == 2) { gAdWant = true; gAdLuid.HighPart = hi; gAdLuid.LowPart = lo; } }

@@ -52,9 +52,17 @@ jobs:
           if errorlevel 1 exit /b 1
           copy /Y %FFS%\bin\*.dll . >nul
           copy /Y %FFS%\bin\ffmpeg.exe . >nul
+      - name: D3D12-Prüfschicht (Grafik-Werkzeuge) für die Fehlersuche
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Add-WindowsCapability -Online -Name Tools.Graphics.DirectX~~~~0.0.1.0 | Out-String | Write-Host
+          Test-Path C:\Windows\System32\d3d12SDKLayers.dll
       - name: 3D-Kulisse in der Maschine
         working-directory: engine
         shell: pwsh
+        env:
+          FZ_D3DDEBUG: '1'
         run: node test/k3d-test.js "$env:RUNNER_TEMP\ffs\bin\ffmpeg.exe"
       - uses: actions/upload-artifact@v4
         if: always()

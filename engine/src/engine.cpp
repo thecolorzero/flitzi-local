@@ -196,7 +196,7 @@ static bool initGpu(std::string& err, bool forceWarp) {
   DXGI_ADAPTER_DESC1 ad1; ad->GetDesc1(&ad1); gGpuName = narrow(ad1.Description); gLuid = ad1.AdapterLuid; gVramTotalMB = (double)(ad1.DedicatedVideoMemory >> 20); gGpuVen = ad1.VendorId; gGpuDev = ad1.DeviceId; ad->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&gAd3); rel(ad);
   D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT; qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
   if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&queue))) { qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL; dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&queue); }
-  queue->GetTimestampFrequency(&tsFreq); if (gDbg) { dev->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&gIQ); }
+  queue->GetTimestampFrequency(&tsFreq); if (gDbg) { dev->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&gIQ); if (gIQ) { gIQ->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, FALSE); gIQ->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, FALSE); gIQ->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, FALSE); } }   // nicht anhalten, nur ins Protokoll
   for (int i = 0; i < FRAMES; i++) dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&alloc[i]);
   dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0], nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&cl); cl->Close();
   dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&fence); fenceEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -863,7 +863,7 @@ static void renderLoop() {
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
     // Ton zuerst: Block gTick-1 gehört zu diesem Bild
-    uploadInputs(); inHist(); st(); gfxUpload(); st(); plTick(); k3Tick(); st(); ndiTick(); st(); amixTick(); st(); compose(); fillKey(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); readbackRecord(); st();
+    uploadInputs(); inHist(); st(); gfxUpload(); st(); plTick(); k3Tick(); if (gDbg) dbgDrain(); st(); ndiTick(); st(); amixTick(); st(); compose(); fillKey(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); readbackRecord(); if (gDbg) dbgDrain(); st();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);

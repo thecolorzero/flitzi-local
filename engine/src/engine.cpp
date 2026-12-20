@@ -55,6 +55,7 @@ static ID3D12CommandAllocator* alloc[FRAMES] = {}; static ID3D12GraphicsCommandL
 static UINT64 fenceVal = 0, frameFence[FRAMES] = {}; static int fi = 0;
 static ID3D12PipelineState *psoGfx = nullptr, *psoGfxFill = nullptr, *psoGfxKey = nullptr, *psoSwz = nullptr;
 static ID3D12PipelineState *psoDeint = nullptr, *psoLut = nullptr, *psoYuvL = nullptr, *psoV210InL = nullptr;
+static ID3D12PipelineState* psoPip = nullptr;   // Bild-im-Bild mit runden Ecken/Rahmen (fehlt er, geht es eckig über psoTex)
 static ID3D12RootSignature* rootSig = nullptr; static ID3D12PipelineState *psoTex = nullptr, *psoYuv = nullptr, *psoBars = nullptr, *psoTexNoBlend = nullptr, *psoToUyvy = nullptr, *psoToV210 = nullptr, *psoV210In = nullptr, *psoNv12 = nullptr, *psoYcocg = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr; static UINT srvInc = 0, rtvInc = 0;
 static ID3D12QueryHeap* tsHeap = nullptr; static ID3D12Resource* tsBuf = nullptr; static UINT64 tsFreq = 1;
@@ -102,7 +103,7 @@ static void waitFence(UINT64 v) { if (fence->GetCompletedValue() < v) { fence->S
 static void flushGpu() { queue->Signal(fence, ++fenceVal); waitFence(fenceVal); laterTick(); }
 
 static const char* HLSL = R"(
-struct C { float4 rect; float4 uvr; float alpha; float wipe; float srcW; float pad; };
+struct C { float4 rect; float4 uvr; float alpha; float wipe; float srcW; float pad; float4 bx; float4 br; float4 bc; };
 ConstantBuffer<C> c : register(b0);
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 V vs_main(uint id : SV_VertexID) { float2 q = float2(id & 1, id >> 1); V o; o.uv = c.uvr.xy + q * c.uvr.zw; float2 p = c.rect.xy + q * c.rect.zw; o.pos = float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1); return o; }
@@ -136,6 +137,10 @@ float4 ps_deint(V i) : SV_Target {
 Texture3D lt : register(t1);
 float3 lutA(float3 k) { float3 d; lt.GetDimensions(d.x, d.y, d.z); return lt.SampleLevel(sl, saturate(k) * ((d.x - 1) / d.x) + 0.5 / d.x, 0).rgb; }
 float4 ps_lut(V i) : SV_Target { float4 k = tx.Load(int3(i.pos.xy, 0)); return float4(lerp(k.rgb, lutA(k.rgb), c.alpha), k.a); }
+// Bild-im-Bild-Fenster: runde Ecken (Abstandsfeld, weiche Kante 1 px) und Rahmen innen. bx = Fenster in Zielpixeln (x, y, b, h), br.x = Eckenradius px, br.y = Rahmen px, bc = Rahmenfarbe
+float4 ps_pip(V i) : SV_Target { float4 k = hq(i.uv); float2 hs = c.bx.zw * 0.5; float2 q = i.pos.xy - c.bx.xy - hs; float r = min(c.br.x, min(hs.x, hs.y));
+  float2 d = abs(q) - (hs - r); float sd = length(max(d, 0)) + min(max(d.x, d.y), 0) - r; float ins = saturate(0.5 - sd);
+  float bm = c.br.y > 0 ? saturate(0.5 + sd + c.br.y) : 0; float3 col = lerp(k.rgb, c.bc.rgb, bm); return float4(col, ins * c.alpha); }
 float4 ps_texlo(V i) : SV_Target { if (c.wipe >= 0 && i.uv.x > c.wipe) discard; float4 k = tx.Sample(sl, i.uv); return float4(k.rgb, k.a * c.alpha); }
 float4 ps_gfx(V i) : SV_Target { float4 k = tx.Sample(sp, i.uv); return float4(k.b, k.g, k.r, k.a) * c.alpha; }   // Flitzi-Grafik: BGRA, vormultipliziertes Alpha
 float4 ps_swz(V i) : SV_Target { float4 k = tx.Sample(sp, i.uv); return float4(k.b, k.g, k.r, k.a); }   // GPU-Grafik-Ebene → gleiche Kanalfolge wie der CPU-Weg
@@ -197,7 +202,7 @@ float4 ps_bars(V i) : SV_Target {
   return float4(q, 1);
 }
 )";
-struct CB { float rect[4]; float uvr[4]; float alpha, wipe, srcW, pad; };
+struct CB { float rect[4]; float uvr[4]; float alpha, wipe, srcW, pad; float ex[12]; };
 static float gPad = 0;
 
 /* Shader-Ablage: übersetzte Shader auf der Platte (wie vMix/Aximmetry) – zweiter Start ohne Übersetzen, keine Ruckler beim ersten Einsatz */
@@ -272,7 +277,7 @@ static bool initGpu(std::string& err, bool forceWarp) {
   { D3D12_SHADER_RESOURCE_VIEW_DESC sd = {}; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1; for (int i = 0; i < SRV_HEAP; i++) dev->CreateShaderResourceView(nullptr, &sd, srvCpu(i)); }
   // Wurzel-Signatur: 12 Konstanten + 2 Texturen (t0, t1: zweite nur für NV12/P010 – Helligkeit und Farbe getrennt) + 2 feste Sampler
   D3D12_DESCRIPTOR_RANGE rg = {}; rg.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rg.NumDescriptors = 2;
-  D3D12_ROOT_PARAMETER rp[2] = {}; rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[0].Constants.Num32BitValues = 12; rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  D3D12_ROOT_PARAMETER rp[2] = {}; rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[0].Constants.Num32BitValues = 24; rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rp[1].DescriptorTable.NumDescriptorRanges = 1; rp[1].DescriptorTable.pDescriptorRanges = &rg; rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
   D3D12_STATIC_SAMPLER_DESC ss[2] = {}; for (int i = 0; i < 2; i++) { ss[i].Filter = i ? D3D12_FILTER_MIN_MAG_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_LINEAR; ss[i].AddressU = ss[i].AddressV = ss[i].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; ss[i].MaxLOD = D3D12_FLOAT32_MAX; ss[i].ShaderRegister = i; ss[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL; }
   D3D12_ROOT_SIGNATURE_DESC rs = {}; rs.NumParameters = 2; rs.pParameters = rp; rs.NumStaticSamplers = 2; rs.pStaticSamplers = ss;
@@ -282,6 +287,7 @@ static bool initGpu(std::string& err, bool forceWarp) {
   { char v8[8] = {}; gFastScale = GetEnvironmentVariableA("FZ_FASTSCALE", v8, 8) && v8[0] == '1'; if (!gFastScale) logf("Skalieren: Sendequalität (bicubisch / Flächenfilter)"); }
   if (!compile("vs_main", "vs_5_1", &v, err) || !compile(gFastScale ? "ps_texlo" : "ps_tex", "ps_5_1", &p1, err) || !compile("ps_yuv", "ps_5_1", &p2, err) || !compile("ps_bars", "ps_5_1", &p3, err) || !compile("ps_uyvy", "ps_5_1", &p4, err) || !compile("ps_gfx", "ps_5_1", &p5, err) || !compile("ps_gkey", "ps_5_1", &p6, err)) return false;
   psoTex = mkPso(v, p1, true); psoTexNoBlend = mkPso(v, p1, false); psoYuv = mkPso(v, p2, false); psoBars = mkPso(v, p3, false); psoToUyvy = mkPso(v, p4, false); psoGfx = mkPso(v, p5, true, true); psoGfxFill = mkPso(v, p5, false); psoGfxKey = mkPso(v, p6, false); rel(p5); rel(p6); rel(v); rel(p1); rel(p2); rel(p3); rel(p4);
+  { ID3DBlob *vv = nullptr, *ps = nullptr; std::string e2; if (compile("vs_main", "vs_5_1", &vv, e2) && compile("ps_pip", "ps_5_1", &ps, e2)) psoPip = mkPso(vv, ps, true); else logf("Bild-im-Bild-Shader: %s", e2.c_str()); rel(vv); rel(ps); }
   { ID3DBlob *vv = nullptr, *ps = nullptr; std::string e2; if (compile("vs_main", "vs_5_1", &vv, e2) && compile("ps_swz", "ps_5_1", &ps, e2)) psoSwz = mkPso(vv, ps, false); rel(vv); rel(ps); }
   { ID3DBlob *vv = nullptr, *ps = nullptr, *pi = nullptr; std::string e2; ID3DBlob* py = nullptr; if (compile("vs_main", "vs_5_1", &vv, e2) && compile("ps_v210", "ps_5_1", &ps, e2) && compile("ps_v210in", "ps_5_1", &pi, e2) && compile("ps_ycocg", "ps_5_1", &py, e2)) { psoToV210 = mkPso(vv, ps, false); { ID3DBlob* pn = nullptr; if (compile("ps_nv12", "ps_5_1", &pn, e2)) psoNv12 = mkPso(vv, pn, false); else logf("NV12-Shader: %s", e2.c_str()); rel(pn); } psoV210In = mkPso(vv, pi, false); { ID3DBlob* pd = nullptr; if (compile("ps_deint", "ps_5_1", &pd, e2)) { psoDeint = mkPso(vv, pd, false); rel(pd); } }
     { const char* N[] = {"ps_lut", "ps_yuvL", "ps_v210inL"}; ID3D12PipelineState** P[] = {&psoLut, &psoYuvL, &psoV210InL}; for (int q = 0; q < 3; q++) { ID3DBlob* pb = nullptr; std::string e3; if (compile(N[q], "ps_5_1", &pb, e3)) { *P[q] = mkPso(vv, pb, false); rel(pb); } else logf("LUT-Shader %s: %s", N[q], e3.c_str()); } } psoYcocg = mkPso(vv, py, false); } else logf("Zusatz-Shader: %s", e2.c_str()); rel(py); rel(vv); rel(ps); rel(pi); }
@@ -291,11 +297,12 @@ static bool initGpu(std::string& err, bool forceWarp) {
     dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&tsBuf); }
   return true;
 }
+static float gEx[12] = {};   // Zusatzwerte für den nächsten draw (Bild-im-Bild-Fenster: Pixel-Rechteck, Ecken, Rahmen, Farbe)
 static float gUvr[4] = {0, 0, 1, 1};   // Ausschnitt der Quelle für den nächsten draw (Bild-im-Bild füllt sein Fenster)
 static void draw(D3D12_CPU_DESCRIPTOR_HANDLE target, int tw, int th, int srv, ID3D12PipelineState* pso, float x, float y, float w, float h, float alpha, float wipe, float srcW) {
   D3D12_VIEWPORT vp = {0, 0, (float)tw, (float)th, 0, 1}; D3D12_RECT sc = {0, 0, tw, th}; cl->RSSetViewports(1, &vp); cl->RSSetScissorRects(1, &sc); cl->OMSetRenderTargets(1, &target, FALSE, nullptr);
   { SIZE_T base = rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr; int ri = target.ptr >= base ? (int)((target.ptr - base) / rtvInc) : -1; if (ri >= 0 && ri < RTV_HEAP) pso = psoFor(pso, gRtvFmt[ri]); }
-  cl->SetPipelineState(pso); CB c = {{x, y, w, h}, {gUvr[0], gUvr[1], gUvr[2], gUvr[3]}, alpha, wipe, srcW, gPad}; gPad = 0; gUvr[0] = 0; gUvr[1] = 0; gUvr[2] = 1; gUvr[3] = 1; cl->SetGraphicsRoot32BitConstants(0, 12, &c, 0); cl->SetGraphicsRootDescriptorTable(1, srvGpu(srv < 0 ? SRV_NULL : srv));
+  cl->SetPipelineState(pso); CB c = {{x, y, w, h}, {gUvr[0], gUvr[1], gUvr[2], gUvr[3]}, alpha, wipe, srcW, gPad, {}}; memcpy(c.ex, gEx, sizeof gEx); memset(gEx, 0, sizeof gEx); gPad = 0; gUvr[0] = 0; gUvr[1] = 0; gUvr[2] = 1; gUvr[3] = 1; cl->SetGraphicsRoot32BitConstants(0, 24, &c, 0); cl->SetGraphicsRootDescriptorTable(1, srvGpu(srv < 0 ? SRV_NULL : srv));
   cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); cl->DrawInstanced(4, 1, 0, 0);
 }
 /* Feed-Mapping: jeder Ausgang zeigt einen Ausschnitt der Leinwand (Program/Quelle), wie bei disguise/Watchout/Resolume.
@@ -919,17 +926,30 @@ static void inHist() {   // nach uploadInputs: Eingangsbild in den Ring, verzög
     ringHarvest(I->ring, fi); ringRecord(I->ring, I->rgb); I->dout.ok = ringFetch(I->ring, d, I->dout); }
 }
 /* Bild-im-Bild: bis zu 4 Fenster mit Live-Eingängen, liegen über Program und unter der Flitzi-Grafik (die Grafik kann sie also rahmen) */
-struct Pip { int src = -1; float x = 0, y = 0, w = 0, h = 0, a = 0, want = 0; };
-static Pip gPip[4]; static std::mutex gPipM;
+/* Bild-im-Bild (PiP-Layouts wie Supersource, nur einfacher): bis zu 8 Fenster, Reihenfolge z (klein = hinten).
+   Je Fenster: Lage (x/y/w/h, 0–1), Ausschnitt der Quelle (cx/cy Mitte, cz Zoom ≥ 1 – Bild wird nie verzerrt, nur beschnitten),
+   Ecken (r) und Rahmen (bw, Farbe) in Anteilen der Bildhöhe, Morph: neue Lage wird in md Sekunden angefahren (fx… = Startlage zum Reinfliegen). */
+struct Pip { int src = -1; float x = 0, y = 0, w = 0, h = 0, a = 0, want = 0; float cx = 0.5f, cy = 0.5f, cz = 1, r = 0, bw = 0, bc[3] = {1, 1, 1}; int z = 0;
+  float f[4] = {}, t[4] = {}, m = 1, md = 0; };
+static const int PIPN = 8;
+static Pip gPip[PIPN]; static std::mutex gPipM;
+static bool plIsSrc(int src);
 static void pipDraw(Tex& dst) {
   static double last = 0; double now = qnow(), dt = last > 0 ? std::min(0.1, now - last) : 0; last = now;
-  std::lock_guard<std::mutex> l(gPipM);
-  for (Pip& P : gPip) { float st = (float)(dt / 0.25); P.a = P.want > P.a ? std::min(P.want, P.a + st) : std::max(P.want, P.a - st); if (P.a <= 0.001f || P.src < 0 || P.w <= 0 || P.h <= 0) continue;
+  std::lock_guard<std::mutex> l(gPipM); int ord[PIPN]; for (int k = 0; k < PIPN; k++) ord[k] = k; std::stable_sort(ord, ord + PIPN, [](int p, int q) { return gPip[p].z < gPip[q].z; });
+  for (int oi = 0; oi < PIPN; oi++) { Pip& P = gPip[ord[oi]]; float st = (float)(dt / 0.25); P.a = P.want > P.a ? std::min(P.want, P.a + st) : std::max(P.want, P.a - st);
+    if (P.m < 1) { P.m = P.md > 0 ? std::min(1.0f, P.m + (float)(dt / P.md)) : 1; float e = P.m < 0.5f ? 4 * P.m * P.m * P.m : 1 - std::pow(-2 * P.m + 2, 3.0f) / 2;   // weich an- und ausfahren
+      P.x = P.f[0] + (P.t[0] - P.f[0]) * e; P.y = P.f[1] + (P.t[1] - P.f[1]) * e; P.w = P.f[2] + (P.t[2] - P.f[2]) * e; P.h = P.f[3] + (P.t[3] - P.f[3]) * e; }
+    if (P.a <= 0.001f || P.src < 0 || P.w <= 0 || P.h <= 0) continue;
     if (P.src == SRC_BARS) { draw(rtv(dst.rtv), dst.w, dst.h, -1, psoBars, P.x, P.y, P.w, P.h, P.a, -1, 0); continue; }
-    Tex* T = nullptr; if (P.src < (int)gIn.size()) { In* I = gIn[P.src]; if (!I->hasImg) continue; T = &I->rgb; if (I->delay > 0) { if (!I->dout.ok) continue; T = &I->dout.t; } } if (!T || T->w <= 0) continue;
-    double ra = (double)P.w * dst.w / (P.h * dst.h), sa = (double)T->w / T->h;   // Quelle füllt das Fenster (Ränder werden abgeschnitten)
-    if (sa > ra) { float u = (float)(ra / sa); gUvr[0] = (1 - u) / 2; gUvr[1] = 0; gUvr[2] = u; gUvr[3] = 1; } else { float v = (float)(sa / ra); gUvr[0] = 0; gUvr[1] = (1 - v) / 2; gUvr[2] = 1; gUvr[3] = v; }
-    draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, P.x, P.y, P.w, P.h, P.a, -1, 0); } }
+    Tex* T = nullptr; if (plIsSrc(P.src)) T = plTex(P.src);   // Medien-Player, NDI (Zuschaltungen), 3D-Kulisse
+    else if (P.src >= 0 && P.src < (int)gIn.size()) { In* I = gIn[P.src]; if (!I->hasImg) continue; T = &I->rgb; if (I->delay > 0) { if (!I->dout.ok) continue; T = &I->dout.t; } } if (!T || T->w <= 0) continue;
+    double ra = (double)P.w * dst.w / (P.h * dst.h), sa = (double)T->w / T->h;   // Quelle füllt das Fenster (Ränder werden abgeschnitten, nie verzerrt)
+    float uw = 1, vh = 1; if (sa > ra) uw = (float)(ra / sa); else vh = (float)(sa / ra); float z = std::max(1.0f, P.cz); uw /= z; vh /= z;
+    float u0 = std::max(0.0f, std::min(1 - uw, P.cx - uw / 2)), v0 = std::max(0.0f, std::min(1 - vh, P.cy - vh / 2)); gUvr[0] = u0; gUvr[1] = v0; gUvr[2] = uw; gUvr[3] = vh;
+    bool round = psoPip && (P.r > 0 || P.bw > 0);
+    if (round) { gEx[0] = P.x * dst.w; gEx[1] = P.y * dst.h; gEx[2] = P.w * dst.w; gEx[3] = P.h * dst.h; gEx[4] = P.r * dst.h; gEx[5] = P.bw * dst.h; gEx[8] = P.bc[0]; gEx[9] = P.bc[1]; gEx[10] = P.bc[2]; gEx[11] = 1; }
+    draw(rtv(dst.rtv), dst.w, dst.h, T->srv, round ? psoPip : psoTex, P.x, P.y, P.w, P.h, P.a, -1, 0); } }
 #include "sysmon.h"
 #include "player.h"
 #include "audio_dev.h"
@@ -1090,12 +1110,23 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       for (size_t k = 0; k < ins.size(); k++) { if (k) res += ","; JW w; w.n("i", ins[k]); if (std::isnan(off[k])) w.b("ok", false); else w.b("ok", true).n("lateMs", std::lround(off[k] - mn)).n("needMs", std::lround(mx - off[k])); res += w.done(); }
       reply(JW().b("ok", true).k("result").raw(res + "]").k("inputs").raw(rows).done()); }).detach();
     return ""; }
-  if (c == "pip") {   // Bild-im-Bild: slot 0–3, src (Eingang, -1 = aus), x/y/w/h (0–1 vom Bild); off = ausblenden
-    int k = (int)jnum(o, "slot", 0); if (k < 0 || k > 3) return JW().b("ok", false).t("error", "slot 0–3").done();
+  if (c == "pip") {   // Bild-im-Bild: slot 0–7, src (Eingang, -1 = aus), x/y/w/h (0–1 vom Bild); off = ausblenden; cut = sofort da
+                      // cx/cy/cz Ausschnitt, r/bw Ecken/Rahmen (Anteil der Bildhöhe), bc = Rahmenfarbe "#rrggbb", z = Reihenfolge,
+                      // md = Morph-Sekunden (neue Lage wird angefahren), fx/fy/fw/fh = Startlage (zum Reinfliegen eines neuen Fensters)
+    int k = (int)jnum(o, "slot", 0); if (k < 0 || k >= PIPN) return JW().b("ok", false).t("error", "slot 0–7").done();
     { std::lock_guard<std::mutex> l(gPipM); Pip& P = gPip[k]; if (jnum(o, "off", 0) || jnum(o, "src", -1) < 0) P.want = 0;
-      else { P.src = (int)jnum(o, "src", -1); P.x = (float)std::max(0.0, std::min(1.0, jnum(o, "x", 0.6))); P.y = (float)std::max(0.0, std::min(1.0, jnum(o, "y", 0.05))); P.w = (float)std::max(0.02, std::min(1.0, jnum(o, "w", 0.35))); P.h = (float)std::max(0.02, std::min(1.0, jnum(o, "h", 0.35))); P.want = 1; if (jnum(o, "cut", 0)) P.a = 1; } }
-    std::string a = "["; { std::lock_guard<std::mutex> l(gPipM); for (int q = 0; q < 4; q++) { if (q) a += ","; a += JW().n("slot", q).n("src", gPip[q].src).b("on", gPip[q].want > 0).n("a", std::lround(gPip[q].a * 100) / 100.0).done(); } }
-    return r.k("list").raw(a + "]").done(); }
+      else { auto cl01 = [](double v) { return (float)std::max(0.0, std::min(1.0, v)); };
+        float nx = cl01(jnum(o, "x", 0.6)), ny = cl01(jnum(o, "y", 0.05)), nw = (float)std::max(0.02, std::min(1.0, jnum(o, "w", 0.35))), nh = (float)std::max(0.02, std::min(1.0, jnum(o, "h", 0.35)));
+        float md = (float)std::max(0.0, std::min(5.0, jnum(o, "md", 0))); bool vis = P.a > 0.01f && P.want > 0 && P.src == (int)jnum(o, "src", -1);
+        P.src = (int)jnum(o, "src", -1); P.want = 1; if (jnum(o, "cut", 0)) P.a = 1;
+        if (md > 0 && (vis || o.count("fx"))) { if (!vis && o.count("fx")) { P.x = cl01(jnum(o, "fx", nx)); P.y = (float)std::max(-1.0, std::min(2.0, jnum(o, "fy", ny))); P.w = (float)std::max(0.02, jnum(o, "fw", nw)); P.h = (float)std::max(0.02, jnum(o, "fh", nh)); if (o.count("fx")) P.x = (float)std::max(-1.0, std::min(2.0, jnum(o, "fx", nx))); P.a = 1; }
+          P.f[0] = P.x; P.f[1] = P.y; P.f[2] = P.w; P.f[3] = P.h; P.t[0] = nx; P.t[1] = ny; P.t[2] = nw; P.t[3] = nh; P.md = md; P.m = 0; }
+        else { P.x = nx; P.y = ny; P.w = nw; P.h = nh; P.m = 1; }
+        P.cx = cl01(jnum(o, "cx", 0.5)); P.cy = cl01(jnum(o, "cy", 0.5)); P.cz = (float)std::max(1.0, std::min(8.0, jnum(o, "cz", 1)));
+        P.r = (float)std::max(0.0, std::min(0.5, jnum(o, "r", 0))); P.bw = (float)std::max(0.0, std::min(0.05, jnum(o, "bw", 0))); P.z = (int)jnum(o, "z", k);
+        std::string bc = jstr(o, "bc"); if (bc.size() == 7 && bc[0] == '#') { unsigned v = (unsigned)strtoul(bc.c_str() + 1, nullptr, 16); P.bc[0] = ((v >> 16) & 255) / 255.0f; P.bc[1] = ((v >> 8) & 255) / 255.0f; P.bc[2] = (v & 255) / 255.0f; } } }
+    std::string a = "["; { std::lock_guard<std::mutex> l(gPipM); for (int q = 0; q < PIPN; q++) { if (q) a += ","; a += JW().n("slot", q).n("src", gPip[q].src).b("on", gPip[q].want > 0).n("a", std::lround(gPip[q].a * 100) / 100.0).done(); } }
+    return r.k("list").raw(a + "]").b("round", psoPip != nullptr).n("slots", PIPN).done(); }
   if (c == "hang") { gHangMs = std::max(0, std::min(20000, (int)jnum(o, "ms", 1000))); return r.done(); }   // Test: Takt-Schleife absichtlich anhalten
   if (c == "notbild") {   // Notbetrieb einstellen: mode 0 Standbild, 1 Notbild (Datei mit UYVY in Projektgröße), 2 Schwarz
     if (o.count("mode")) gNotMode = std::max(0, std::min(2, (int)jnum(o, "mode", 0)));

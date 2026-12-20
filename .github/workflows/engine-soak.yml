@@ -65,6 +65,10 @@ jobs:
         working-directory: engine
         shell: pwsh
         run: node test/player-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
+      - name: Bild-im-Bild (runde Ecken, Rahmen, Ausschnitt, Morph, Reinfliegen, 8 Plätze)
+        working-directory: engine
+        shell: pwsh
+        run: node test/pip-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
       - name: NDI-Laufzeit (nur für den Test; die App lädt die installierte Laufzeit wie von NDI empfohlen)
         continue-on-error: true
         shell: pwsh

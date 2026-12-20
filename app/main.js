@@ -579,6 +579,10 @@ ipcMain.handle('fz-media-save', async (e, a) => { try { const crypto = require('
 ipcMain.handle('fz-media-read', (e, f) => { try { const dir = path.join(app.getPath('userData'), 'medien'), p = path.resolve(String(f || ''));
   if (!p.toLowerCase().startsWith(dir.toLowerCase() + path.sep)) return { ok: false, error: 'Nur Dateien aus dem Medien-Ordner' }; const st = fs.statSync(p); if (st.size > 300e6) return { ok: false, error: 'Datei zu groß' };
   return { ok: true, data: fs.readFileSync(p) }; } catch (x) { return { ok: false, error: x.message }; } });
+/* nur alte 3D-Kulissen-Szenen (.fzk3) im Medien-Ordner – sonst nichts */
+ipcMain.handle('fz-media-del', (e, f) => { try { const dir = path.join(app.getPath('userData'), 'medien'), p = path.resolve(String(f || ''));
+  if (!p.toLowerCase().startsWith(dir.toLowerCase() + path.sep) || path.dirname(p).toLowerCase() !== dir.toLowerCase() || !/\.fzk3$/i.test(p)) return { ok: false, error: 'Nur Szene-Dateien aus dem Medien-Ordner' };
+  if (fs.existsSync(p) && fs.statSync(p).isFile()) fs.unlinkSync(p); return { ok: true }; } catch (x) { return { ok: false, error: x.message }; } });
 ipcMain.handle('fz-media-exists', (e, f) => { try { return fs.existsSync(String(f)); } catch (x) { return false; } });
 ipcMain.handle('fz-eng-up', () => !!ENG.sock);
 app.on('before-quit', () => { ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });

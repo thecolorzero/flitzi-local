@@ -64,11 +64,11 @@ static std::string ndiInOpen(int k, const std::string& src, const std::string& n
   I->r = gNdi->recv_create_v3(&rc); if (!I->r) { delete I; return "NDI-Empfänger ließ sich nicht anlegen"; }
   I->st = 1; I->run = true; I->th = std::thread(ndiRecvRun, I);
   NdiIn* old; { std::lock_guard<std::mutex> l(gNdiM); old = gNdiIn[k]; gNdiIn[k] = I; }
-  if (old) { old->run = false; if (old->th.joinable()) old->th.join(); gNdi->recv_destroy(old->r); old->r = nullptr; post([old] { flushGpu(); rel(old->yuv.r); rel(old->rgb.r); for (auto& u : old->up) rel(u); srvFree(old->srvY); srvFree(old->srvR); delete old; }); }
+  if (old) { old->run = false; if (old->th.joinable()) old->th.join(); gNdi->recv_destroy(old->r); old->r = nullptr; post([old] { runLater([old] { rel(old->yuv.r); rel(old->rgb.r); for (auto& u : old->up) rel(u); srvFree(old->srvY); srvFree(old->srvR); delete old; }); }); }
   logf("NDI-Eingang %d: %s", k + 1, src.c_str()); return ""; }
 static void ndiInClose(int k) { if (k < 0 || k >= NDI_N) return; NdiIn* I; { std::lock_guard<std::mutex> l(gNdiM); I = gNdiIn[k]; gNdiIn[k] = nullptr; } if (!I) return;
   I->run = false; if (I->th.joinable()) I->th.join(); if (gNdi && I->r) gNdi->recv_destroy(I->r); I->r = nullptr;
-  post([I] { flushGpu(); rel(I->yuv.r); rel(I->rgb.r); for (auto& u : I->up) rel(u); srvFree(I->srvY); srvFree(I->srvR); delete I; }); logf("NDI-Eingang %d: geschlossen", k + 1); }
+  post([I] { runLater([I] { rel(I->yuv.r); rel(I->rgb.r); for (auto& u : I->up) rel(u); srvFree(I->srvY); srvFree(I->srvR); delete I; }); }); logf("NDI-Eingang %d: geschlossen", k + 1); }
 
 /* im Takt: neues Bild hochladen (ein Kopiervorgang in den Upload-Puffer, Farbwandlung auf der GPU) */
 static void ndiTick() {
@@ -76,7 +76,7 @@ static void ndiTick() {
     { std::lock_guard<std::mutex> l(I->m); if (!I->fresh) continue; w = I->w; h = I->h; rg = I->rgba; pitch = I->pitch;
       size_t need = (size_t)pitch * h;
       if (I->upW != w || I->upH != h || I->upRgba != rg || I->upSize < need || I->upFmtMix != (int)gMixFmt) {
-        flushGpu(); for (auto& u : I->up) rel(u); rel(I->yuv.r); rel(I->rgb.r); if (I->srvY < 0) I->srvY = srvAlloc(); if (I->srvR < 0) I->srvR = srvAlloc(); if (I->srvY < 0 || I->srvR < 0) { I->fresh = false; continue; }
+        bool hadY = I->yuv.r != nullptr, hadR = I->rgb.r != nullptr; for (auto& u : I->up) relLater(u); relLater(I->yuv.r); relLater(I->rgb.r); if (hadY || I->srvY < 0) I->srvY = srvRenew(I->srvY); if (hadR || I->srvR < 0) I->srvR = srvRenew(I->srvR); if (I->srvY < 0 || I->srvR < 0) { I->fresh = false; continue; }
         if (!rg) { mkTex(I->yuv, w / 2, h, I->srvY, -1, D3D12_RESOURCE_STATE_COPY_DEST); mkTex(I->rgb, w, h, I->srvR, RTV_NDI0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); }
         else mkTex(I->rgb, w, h, I->srvR, -1, D3D12_RESOURCE_STATE_COPY_DEST);
         for (int s = 0; s < FRAMES; s++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_UPLOAD; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = need; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -125,13 +125,13 @@ static std::string ndiOutOpen(int id, const std::string& name, int src, int abus
   for (int i = 0; i < 4; i++) O->pool.push_back(new std::vector<uint8_t>());
   O->th = std::thread(ndiSendRun, O); { std::lock_guard<std::mutex> l(gNdiOutM); gNdiOut[id] = O; } logf("NDI-Sender %d: „%s“ (Quelle %d, Ton %s)", id, O->name.c_str(), src, O->abus < 0 ? "Summe" : ("Aux " + std::to_string(O->abus + 1)).c_str()); return ""; }
 static void ndiOutClose(int id) { NdiOut* O = nullptr; { std::lock_guard<std::mutex> l(gNdiOutM); auto it = gNdiOut.find(id); if (it == gNdiOut.end()) return; O = it->second; gNdiOut.erase(it); }
-  post([O] { flushGpu(); rel(O->uyvy.r); for (auto& r : O->rb) rel(r);   // GPU-Teil im Takt, Faden und NDI-Sender daneben abbauen (Takt wartet nicht)
+  post([O] { relLater(O->uyvy.r); for (auto& r : O->rb) relLater(r);   // GPU-Teil im Takt, Faden und NDI-Sender daneben abbauen (Takt wartet nicht)
     std::thread([O] { O->run = false; O->cv.notify_all(); if (O->th.joinable()) O->th.join(); gNdi->send_destroy(O->s); for (auto* b : O->q) delete b; for (auto* b : O->pool) delete b; delete O; }).detach(); });
   logf("NDI-Sender %d: geschlossen", id); }
 static void ndiRecord() {   // nach compose: Quelle als UYVY packen und in den Lese-Puffer dieses Platzes kopieren
   std::lock_guard<std::mutex> lk(gNdiOutM); for (auto& kv : gNdiOut) { NdiOut* O = kv.second; if (O->dead || O->conns <= 0) continue; Tex* S = srcTex(O->src, 0, O->dly); if (!S) continue;
     Crop cf = O->crop; cf.mode = 1; int w = std::max(2, (int)std::lround(S->w * std::min(1.f, cf.w))) & ~1, h = std::max(2, (int)std::lround(S->h * std::min(1.f, cf.h))) & ~1;   // Sender hat genau die Größe seines Ausschnitts (1:1)
-    if (O->w != w || O->h != h || !O->uyvy.r) { flushGpu(); rel(O->uyvy.r); for (auto& r : O->rb) rel(r); mkTex(O->uyvy, w / 2, h, -1, RTV_NDI0 + NDI_N + (O->id % 8), D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (O->w != w || O->h != h || !O->uyvy.r) { relLater(O->uyvy.r); for (auto& r : O->rb) relLater(r); mkTex(O->uyvy, w / 2, h, -1, RTV_NDI0 + NDI_N + (O->id % 8), D3D12_RESOURCE_STATE_RENDER_TARGET);
       O->pitch = ((UINT)w * 2 + 255) & ~255u; for (int s = 0; s < FRAMES; s++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)O->pitch * h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&O->rb[s]); O->rbFull[s] = false; }
       O->w = w; O->h = h; }

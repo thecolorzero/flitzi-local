@@ -22,10 +22,21 @@ async function regGet(key, val) { const r = await run('reg', ['query', key, '/v'
 async function toastOn() { const v = await regGet(TOAST, 'ToastEnabled'); return v == null ? true : parseInt(v) !== 0; }
 async function updPausedUntil() { const v = await regGet(UPD, 'PauseUpdatesExpiryTime'); return v || ''; }
 
-async function elevated(lines, dir) {   // ein Skript mit Adminrechten (Windows fragt per UAC) – nur für Windows Update
-  const f = path.join(dir, 'flitzi-showprofil.ps1'); fs.writeFileSync(f, lines.join('\r\n'), 'utf8');
-  const r = await ps(`$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${f.replace(/'/g, "''")}'; exit $p.ExitCode`, 120000);
-  try { fs.unlinkSync(f); } catch (e) {} return r.ok; }
+// Windows Update braucht Administratorrechte. Die App startet sich dafür selbst einmal erhöht (Windows zeigt „Flitzi Local“ in der Abfrage,
+// nicht PowerShell), schreibt nur die Pausen-Werte und beendet sich sofort wieder. Ergebnis wird danach aus der Registry zurückgelesen.
+async function elevated(mode) {
+  const exe = process.execPath.replace(/'/g, "''"), args = process.defaultApp ? `'${path.resolve(process.argv[1] || '.').replace(/'/g, "''")}','--fz-elev','${mode}'` : `'--fz-elev','${mode}'`;
+  const r = await ps(`try { $p = Start-Process -FilePath '${exe}' -ArgumentList ${args} -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { exit 1223 }`, 120000);
+  return { ok: r.ok, declined: !r.ok };
+}
+// Läuft im erhöhten Zweitprozess (main.js ruft das vor allem anderen auf)
+async function elevMain(mode) {
+  const now = new Date(), end = new Date(now.getTime() + 7 * 86400000), iso = d => d.toISOString().replace(/\.\d+Z$/, 'Z'); let ok = true;
+  for (const v of UPD_VALS) {
+    const r = mode === 'on' ? await run('reg', ['add', UPD, '/v', v, '/t', 'REG_SZ', '/d', /Start/.test(v) ? iso(now) : iso(end), '/f']) : await run('reg', ['delete', UPD, '/v', v, '/f']);
+    if (!r.ok && mode === 'on') ok = false; }
+  return ok ? 0 : 2;
+}
 
 function create({ userData, enginePid, blocker }) {
   const SF = path.join(userData, 'showprofil.json'); let S = { on: false }; try { S = JSON.parse(fs.readFileSync(SF, 'utf8')); } catch (e) {}
@@ -39,10 +50,10 @@ function create({ userData, enginePid, blocker }) {
       items: [
         { k: 'power', name: 'Energie: Höchstleistung', ok: !!fast, now: sc ? sc.name : '?', was: S.scheme ? S.schemeName : null },
         { k: 'ss', name: 'Bildschirmschoner aus', ok: ss === false, now: ss == null ? '?' : ss ? 'an' : 'aus' },
-        { k: 'sleep', name: 'Kein Standby, Bildschirm bleibt an', ok: !!block || !!pid, now: pid ? 'gesperrt, solange die Maschine läuft' : 'Maschine läuft nicht' },
+        { k: 'sleep', name: 'Kein Standby, Bildschirm bleibt an', ok: !!block || !!pid, now: block ? 'gesperrt, solange das Show-Profil an ist' : pid ? 'gesperrt, solange die Videomaschine läuft' : 'aus' },
         { k: 'toast', name: 'Benachrichtigungen von Apps aus', ok: to === false, now: to ? 'an' : 'aus' },
         { k: 'upd', name: 'Windows Update pausiert', ok: !!up, now: up ? 'bis ' + up.replace('T', ' ').replace('Z', ' UTC') : 'nicht pausiert', admin: true },
-        { k: 'prio', name: 'Maschine mit hoher Priorität', ok: prio != null && prio <= os.constants.priority.PRIORITY_HIGH, now: prio == null ? 'Maschine läuft nicht' : prio <= os.constants.priority.PRIORITY_HIGH ? 'hoch' : 'normal' }] }; }
+        { k: 'prio', name: 'Maschine mit hoher Priorität', ok: prio != null && prio <= os.constants.priority.PRIORITY_HIGH, now: prio == null ? (S.on ? 'wird gesetzt, sobald die Videomaschine startet' : 'aus') : prio <= os.constants.priority.PRIORITY_HIGH ? 'hoch' : 'normal', wait: prio == null && !!S.on }] }; }
   async function on(opt) {
     if (process.platform !== 'win32') return { ok: false, error: 'Nur unter Windows' };
     const log = [];
@@ -55,10 +66,9 @@ function create({ userData, enginePid, blocker }) {
     if (!block && blocker) block = blocker.start();
     await run('reg', ['add', TOAST, '/v', 'ToastEnabled', '/t', 'REG_DWORD', '/d', '0', '/f']);
     { const pid = enginePid(); if (pid) { try { os.setPriority(pid, os.constants.priority.PRIORITY_HIGH); S.prio = true; } catch (e) {} } }
-    if (opt && opt.updates) { const now = new Date(), end = new Date(now.getTime() + 7 * 86400000), iso = d => d.toISOString().replace(/\.\d+Z$/, 'Z');
-      const lines = UPD_VALS.map(v => `New-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' -Name '${v}' -Value '${/Start/.test(v) ? iso(now) : iso(end)}' -PropertyType String -Force | Out-Null`);
-      if (await elevated(['New-Item -Path \'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings\' -Force | Out-Null', ...lines], userData)) { S.upd = true; } }
-    save(); return Object.assign(await status(), { done: log }); }
+    let updErr = ''; if (opt && opt.updates) {
+      const e = await elevated('on'); if (await updPausedUntil()) S.upd = true; else updErr = e.declined ? 'Administratorrechte nicht bestätigt (Windows-Abfrage abgelehnt oder geschlossen)' : 'Windows hat die Pause nicht übernommen'; }
+    save(); return Object.assign(await status(), { done: log, updErr }); }
   async function off() {
     if (process.platform !== 'win32') return { ok: false, error: 'Nur unter Windows' };
     if (S.scheme) await run('powercfg', ['/setactive', S.scheme]);
@@ -67,10 +77,10 @@ function create({ userData, enginePid, blocker }) {
     if (S.toast !== false) await run('reg', ['add', TOAST, '/v', 'ToastEnabled', '/t', 'REG_DWORD', '/d', '1', '/f']);
     if (block != null && blocker) { blocker.stop(block); block = null; }
     { const pid = enginePid(); if (pid) { try { os.setPriority(pid, os.constants.priority.PRIORITY_NORMAL); } catch (e) {} } }
-    if (S.upd) await elevated(UPD_VALS.map(v => `Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' -Name '${v}' -ErrorAction SilentlyContinue`), userData);
+    if (S.upd) await elevated('off');
     S = { on: false }; save(); return status(); }
   // Maschine neu gestartet: Priorität wieder setzen, solange das Profil an ist
   function engineStarted() { if (S.on) { const pid = enginePid(); if (pid) { try { os.setPriority(pid, os.constants.priority.PRIORITY_HIGH); } catch (e) {} } } }
   return { status, on, off, engineStarted, active: () => !!S.on };
 }
-module.exports = { create };
+module.exports = { create, elevMain };

@@ -95,17 +95,31 @@ function norm(v) { const l = Math.hypot(...v); return v.map(x => x / l); }
     const ch = (t, d) => { const l = Buffer.alloc(4); l.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]); const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([l, td, c]); };
     const ih = Buffer.alloc(13); ih.writeUInt32BE(w, 0); ih.writeUInt32BE(h, 4); ih[8] = 8; ih[9] = 6; fs.writeFileSync(file, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), ch('IHDR', ih), ch('IDAT', zlib.deflateSync(raw)), ch('IEND', Buffer.alloc(0))])); };
   await call({ c: 'format', w: 1280, h: 720, fps: 25, den: 1 }); await sleep(800);
-  for (const [nm, ts] of [['messe', [0, 10, 19.9, 20.0, 45]], ['gold', [0, 6, 30, 55]]]) {
-    const f = path.join(TMP, 'kul-' + nm + '.fzk3'); fs.writeFileSync(f, zlib.gunzipSync(fs.readFileSync(path.join(__dirname, 'assets', 'kulisse-' + nm + '.fzk3.gz'))));
+  const toV2 = (b, bloom, dof) => { const h = Buffer.from(b.subarray(0, 84)); h.writeUInt32LE(2, 4); const x = Buffer.alloc(16); x.writeFloatLE(bloom, 0); x.writeFloatLE(0.8, 4); x.writeFloatLE(dof, 8); x.writeFloatLE(1, 12); return Buffer.concat([h, x, b.subarray(84)]); };   // Leuchten + Tiefenschärfe
+  for (const [nm, ts] of [['messe', [0, 10, 19.9, 20.0, 45]], ['gold', [0, 6, 30, 55]], ['messe-v2', [0, 20]], ['gold-v2', [0, 30]]]) {
+    const f = path.join(TMP, 'kul-' + nm + '.fzk3'); const raw = zlib.gunzipSync(fs.readFileSync(path.join(__dirname, 'assets', 'kulisse-' + nm.replace('-v2', '') + '.fzk3.gz'))); fs.writeFileSync(f, /-v2$/.test(nm) ? toV2(raw, 0.9, 0.6) : raw);
     const t0 = Date.now(); const Lr = await call({ c: 'k3load', k: 2, file: f }, 60000); ok(Lr.ok && Lr.dur === 60, 'Echte Szene „' + nm + '“ laden (' + (Lr.ok ? Lr.tris + ' Dreiecke, ' + Math.round(Lr.ms) + ' ms' : Lr.error) + ')');
     if (!Lr.ok) continue; await sleep(400);
     for (const t of ts) { await call({ c: 'k3ctl', k: 2, play: 0, seek: t }); await sleep(500); const T = await call({ c: 'thumb', which: 6002, w: 1280, h: 720 });
-      if ([0, 20, 6, 30].includes(t)) { const Tq = await call({ c: 'thumb', which: 6002, w: 480, h: 270 }); if (Tq.ok && Tq.rgba) { const f2 = path.join(SH, 'klein.png'); png(f2, Tq.w, Tq.h, Buffer.from(Tq.rgba, 'base64')); console.log('BILD ' + nm + '-' + t + ' ' + fs.readFileSync(f2).toString('base64')); } }
+      if ([0, 20, 6, 30].includes(t) && (/v2/.test(nm) || t !== 6)) { const Tq = await call({ c: 'thumb', which: 6002, w: 480, h: 270 }); if (Tq.ok && Tq.rgba) { const f2 = path.join(SH, 'klein.png'); png(f2, Tq.w, Tq.h, Buffer.from(Tq.rgba, 'base64')); console.log('BILD ' + nm + '-' + t + ' ' + fs.readFileSync(f2).toString('base64')); } }
       if (T.ok && T.rgba) { const buf = Buffer.from(T.rgba, 'base64'); png(path.join(SH, nm + '-' + String(t).replace('.', '_') + 's.png'), T.w, T.h, buf); let lit = 0; for (let i = 0; i < buf.length; i += 4 * 97) if (buf[i] + buf[i + 1] + buf[i + 2] > 60) lit++; ok(lit > 20, '„' + nm + '“ bei ' + t + ' s: Bild hat Inhalt (' + lit + ' helle Stichproben)'); } }
     await call({ c: 'cut', src: 6002 }); await call({ c: 'k3ctl', k: 2, play: 1 }); await sleep(3000); const Sx = await call({ c: 'stats' });
     console.log('  Takt mit „' + nm + '“ auf Sendung (WARP, 1280×720): GPU ' + (Sx.gpuMs || 0).toFixed(1) + ' ms (max ' + (Sx.gpuMsMax || 0).toFixed(1) + '), CPU ' + (Sx.cpuMs || 0).toFixed(1) + ' ms, verspätet ' + Sx.late);
     await call({ c: 'cut', src: -1 }); }
   await call({ c: 'k3close', k: 2 });
+  // Maschine: LUT aufs Programm (umkehren), Stärke, aus; 16 Bit Gleitkomma
+  { const cube = path.join(TMP, 'umkehr.cube'); let t = 'TITLE "umkehr"\nLUT_3D_SIZE 2\n'; for (let b = 0; b < 2; b++) for (let g = 0; g < 2; g++) for (let r = 0; r < 2; r++) t += (1 - r) + ' ' + (1 - g) + ' ' + (1 - b) + '\n'; fs.writeFileSync(cube, t);
+    await call({ c: 'cut', src: 6000 }); await sleep(500); const A = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0];
+    const Lu = await call({ c: 'lut', i: -1, file: cube, mix: 1 }); ok(Lu.ok && Lu.size === 2, 'LUT laden (' + (Lu.error || Lu.size + '³') + ')'); await sleep(500);
+    const B = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0]; ok(Math.abs(B[0] - (255 - A[0])) < 14 && Math.abs(B[2] - (255 - A[2])) < 14, 'LUT kehrt das Programm um (' + JSON.stringify(A) + ' → ' + JSON.stringify(B) + ')');
+    await call({ c: 'lut', i: -1, file: cube, mix: 0.5 }); await sleep(400); const Cm = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0]; ok(Math.abs(Cm[0] - 128) < 16, 'LUT halb stark (' + JSON.stringify(Cm) + ')');
+    const Ls = await call({ c: 'luts' }); ok(Ls.ok && Ls.list && Ls.list.length === 1 && Ls.list[0].i === -1, 'LUT-Liste');
+    const Lb = await call({ c: 'lut', i: 0, file: path.join(TMP, 'gibtsnicht.cube') }); ok(!Lb.ok && /nicht gefunden/.test(Lb.error || ''), 'Fehlende LUT meldet Fehler');
+    await call({ c: 'lut', i: -1, file: '' }); await sleep(400); const D = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0]; ok(Math.abs(D[0] - A[0]) < 8, 'LUT aus: wie vorher');
+    const F = await call({ c: 'format', w: 1280, h: 720, fps: 25, den: 1, bits: 16 }); await sleep(800); const E = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0];
+    ok(F.ok && Math.abs(E[0] - A[0]) < 12 && Math.abs(E[1] - A[1]) < 12, '16 Bit Gleitkomma: gleiches Bild (' + JSON.stringify(E) + ')');
+    await call({ c: 'lut', i: -1, file: cube, mix: 1 }); await sleep(500); const G = (await px(-1, [[0.5, 0.5]]))[0] || [0, 0, 0]; ok(Math.abs(G[0] - (255 - A[0])) < 14, 'LUT auch in 16 Bit');
+    await call({ c: 'lut', i: -1, file: '' }); await call({ c: 'format', w: 1280, h: 720, fps: 25, den: 1, bits: 8 }); await sleep(500); await call({ c: 'cut', src: -1 }); }
   // Live-Bild blieb im Takt, während gerechnet wurde
   ok((await call({ c: 'hello' })).ok, 'Maschine läuft');
   await call({ c: 'k3close', k: 0 }); await call({ c: 'k3close', k: 1 }); await sleep(300); P = await px(6000, [[0.5, 0.5]]); ok(!P.length || P[0][0] + P[0][1] + P[0][2] < 10, 'Schließen: Quelle leer');

@@ -159,7 +159,7 @@ static void plDecode(Player* P) {
       bool limited = src->color_range != AVCOL_RANGE_JPEG && !(d && (d->flags & AV_PIX_FMT_FLAG_RGB)) && src->format != AV_PIX_FMT_YUVJ420P && src->format != AV_PIX_FMT_YUVJ422P && src->format != AV_PIX_FMT_YUVJ444P;
       int fmt = (!hasAl && is709 && limited && !(d && (d->flags & AV_PIX_FMT_FLAG_RGB)) && (src->width % 2) == 0) ? 0 : 1;   // schneller Weg: UYVY → gleiche GPU-Wandlung wie SDI
       // 10-Bit-Verarbeitung und Quelle mit mehr als 8 Bit (ProRes 422/4444, HEVC Main10, DNxHR HQX …): Tiefe behalten
-      if (gBits == 10 && d && d->comp[0].depth > 8) { static int x2 = -1; if (x2 < 0) x2 = sws_isSupportedOutput(AV_PIX_FMT_X2BGR10LE) ? 1 : 0; fmt = hasAl || !x2 ? 3 : 2; }
+      if (gBits >= 10 && d && d->comp[0].depth > 8) { static int x2 = -1; if (x2 < 0) x2 = sws_isSupportedOutput(AV_PIX_FMT_X2BGR10LE) ? 1 : 0; fmt = hasAl || !x2 ? 3 : 2; }
       AVPixelFormat dst = fmt == 0 ? AV_PIX_FMT_UYVY422 : fmt == 2 ? AV_PIX_FMT_X2BGR10LE : fmt == 3 ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA;
       sws = sws_getCachedContext(sws, src->width, src->height, (AVPixelFormat)src->format, src->width, src->height, dst, SWS_BILINEAR, nullptr, nullptr, nullptr);
       if (!sws) return false;
@@ -208,8 +208,8 @@ static void plReap(Player* P) {
   std::thread([P] { double t0 = qnow(); bool warned = false; { std::lock_guard<std::mutex> l(P->m); P->stop = true; } P->cv.notify_all();
     while (!P->decDone.load()) { Sleep(10); if (!warned && qnow() - t0 > 2) { warned = true; logf("Player %d: Dekoder beendet sich nicht (Schritt: %s) – Maschine läuft weiter", P->k + 1, plWhere(P->where.load())); } }
     if (P->th.joinable()) P->th.join(); if (warned) logf("Player %d: Dekoder nach %.1f s beendet", P->k + 1, qnow() - t0);
-    post([P] { flushGpu(); rel(P->yuv.r); rel(P->rgb.r); for (auto& u : P->up) rel(u); srvFree(P->srvY); srvFree(P->srvR);
-      for (PFrame* f : P->q) delete f; for (PFrame* f : P->pool) delete f; delete P->show; { std::lock_guard<std::mutex> l(gPlAliveM); gPlAlive.erase(P); } delete P; }); }).detach(); }
+    post([P] { runLater([P] { rel(P->yuv.r); rel(P->rgb.r); for (auto& u : P->up) rel(u); srvFree(P->srvY); srvFree(P->srvR);   // erst wenn kein Bild in Arbeit ihn mehr braucht
+      for (PFrame* f : P->q) delete f; for (PFrame* f : P->pool) delete f; delete P->show; { std::lock_guard<std::mutex> l(gPlAliveM); gPlAlive.erase(P); } delete P; }); }); }).detach(); }
 static void plClose(int k) {   // Faden beenden, Speicher freigeben (GPU-Teil im Takt-Faden)
   // Sofort aus der Liste nehmen (unter gPlM): ein gleich danach folgendes Laden in denselben Platz sieht den alten Player nicht mehr
   // und gibt ihn nicht ein zweites Mal frei (Dauertest 19.12.: Schließen + Neuladen → doppeltes Freigeben → Absturz).
@@ -234,9 +234,9 @@ static std::atomic<uint64_t> gPlEv{0};   // zählt Ereignisse (Ende, NEXT), dami
 static std::vector<AVFrame*> gHwRel[FRAMES];
 static void plDrawHw(Player* P, int k, PFrame* f) {
   AVD3D12VAFrame* hf = f->hw ? (AVD3D12VAFrame*)f->hw->data[0] : nullptr; if (!hf || !hf->texture || !psoNv12) return;
-  DXGI_FORMAT rf = f->fmt == 9 && gBits == 10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
-  if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upBits != gBits) { flushGpu(); for (auto& u : P->up) rel(u); rel(P->yuv.r); rel(P->rgb.r);
-    if (P->srvR < 0) P->srvR = srvAlloc(); if (P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); return; }
+  DXGI_FORMAT rf = f->fmt == 9 && gBits >= 10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+  if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upBits != gBits) { bool hadR = P->rgb.r != nullptr; for (auto& u : P->up) relLater(u); relLater(P->yuv.r); relLater(P->rgb.r);
+    if (hadR || P->srvR < 0) P->srvR = srvRenew(P->srvR); if (P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); return; }
     mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, rf);
     P->upFmt = f->fmt; P->upW = f->w; P->upH = f->h; P->upPitch = 0; P->upBits = gBits;
     logf("Player %d: %dx%d %s direkt aus dem Videodekoder (D3D12, ohne Kopie) → %s", k + 1, f->w, f->h, f->fmt == 9 ? "P010 (10 Bit)" : "NV12", rf == DXGI_FORMAT_R10G10B10A2_UNORM ? "10 Bit RGB" : "8 Bit RGB"); }
@@ -284,8 +284,8 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
     // ---- Bild auf die GPU (nur wenn ein neues da ist) ----
     if (!pick) continue; PFrame* f = pick;
     if (f->fmt >= 8) { plDrawHw(P, k, f); continue; }
-    if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upPitch != f->pitch) { flushGpu(); for (auto& u : P->up) rel(u); rel(P->yuv.r); rel(P->rgb.r);
-      if (P->srvY < 0) P->srvY = srvAlloc(); if (P->srvR < 0) P->srvR = srvAlloc(); if (P->srvY < 0 || P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); continue; }
+    if (P->upFmt != f->fmt || P->upW != f->w || P->upH != f->h || P->upPitch != f->pitch) { bool hadY = P->yuv.r != nullptr, hadR = P->rgb.r != nullptr; for (auto& u : P->up) relLater(u); relLater(P->yuv.r); relLater(P->rgb.r);
+      if (hadY || P->srvY < 0) P->srvY = srvRenew(P->srvY); if (hadR || P->srvR < 0) P->srvR = srvRenew(P->srvR); if (P->srvY < 0 || P->srvR < 0) { logf("Player %d: keine Grafik-Plätze frei", k + 1); continue; }
       if (f->fmt == 0) { mkTex(P->yuv, f->w / 2, f->h, P->srvY, -1, D3D12_RESOURCE_STATE_COPY_DEST); mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
       else if (f->fmt == 6) { mkTex(P->yuv, f->w, f->h, P->srvY, -1, D3D12_RESOURCE_STATE_COPY_DEST, DXGI_FORMAT_BC3_UNORM); mkTex(P->rgb, f->w, f->h, P->srvR, RTV_PL0 + k, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }   // HAP Q: YCoCg → RGB im Shader
       else if (f->fmt >= 4) mkTex(P->rgb, f->w, f->h, P->srvR, -1, D3D12_RESOURCE_STATE_COPY_DEST, plDxgi(f->fmt));   // HAP: komprimierte Textur direkt

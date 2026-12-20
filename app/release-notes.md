@@ -1,3 +1,40 @@
+Flitzi Local 2.7.0 – Maschine auf Broadcast-Niveau
+
+Neue Regie (Live · Interaktiv · Ton · Bearbeiten)
+- Neue Oberfläche: Arbeitsbereiche unten (F1–F4), Kopf mit Suchen (Strg+K), Show-Check, Redezeit, Moderation, Fragen und ON-AIR-Anzeige
+- Live: „Bild“ (Kameras, Folien, PiPs) und „Einblendungen“ mit TAKE/OUT, Interaktiv in 4 Schritten (Frage, Abstimmen, Ergebnis, Raus)
+- PiP-Layouts in der Maschine: bis zu 8 Fenster mit runden Ecken, Rahmen, Ausschnitt ohne Verzerren und Morph-Übergang
+- Weitere Stage-Ausgänge mit eigener Ansicht (Programm + Redezeit, Folien + Redezeit …)
+- 3D-Vorlage „Liegende Riesen-Typo“: Schrift liegt auf dem Boden, Kamera gleitet vorbei
+
+Sendung zuerst
+- Die Sendung hat bei der Grafikkarte die höchste Priorität (Echtzeit, wenn Windows es erlaubt). Laden, Aufräumen und Rendern warten nie mehr im Bildtakt
+- SDI-Ausgänge ohne zweite Kopie: Die DeckLink-Karte holt das fertige Bild direkt ab, fertige Bilder gehen bis zu ein Bild früher raus
+- In-to-Out-Latenz der SDI-Ausgänge einstellbar (wie Aximmetry), mit „Latenz automatisch ermitteln“. Wird sie nicht gehalten, kommt eine Meldung mit Lösung (⚙ Einstellungen → Hardware)
+- Renderzeit wie bei vMix unten in der Statusleiste („Render 6,2 / 20 ms“)
+- Show-Check beim Wechsel auf Live/Show: fehlende Dateien, Renderzeit, SDI-Latenz
+- Lief die Maschine beim Beenden, startet sie beim nächsten App-Start wieder (Format, Eingänge, Monitor- und SDI-Ausgänge, LUTs, Programm)
+
+3D-Szene (vorher „3D-Kulisse“)
+- Neue Namen: 3D-Szene mit „Hintergrund“ und „Logo-Animation“, „Rendern“, „Live einsetzen“
+- Rendern nur in der Vorbereitung. Der Eintrag steht sofort mit Standbild und Fortschritt im Ablauf, mehrere Aufträge kommen in eine Warteschlange. Beim Schalten auf Live: Rückfrage, Abbrechen löscht alles sauber
+- Rendern mit drei Puffern im Wechsel auf eigener Warteschlange
+- Leuchten (Bloom) und Tiefenschärfe; alte Szene-Dateien werden aufgeräumt; Abspielkopf springt nicht mehr; Textur-Größe „grob“ macht Muster größer
+- Live-Einsätze liegen als Ebene über dem Programm (durchsichtiger Hintergrund)
+
+Bild und Farbe
+- Kamera direkt in der Maschine (SDI-Ton, Soundcheck, Delay)
+- Skalieren in Sendequalität, 1080i bewegungsadaptiv aufgelöst, LUTs (.cube) je Eingang und Programm, 16 Bit Gleitkomma wählbar
+- Shader-Speicher auf der lokalen SSD (%LOCALAPPDATA%\Flitzi Local\Shader), Encoder wahlweise auf zweiter NVIDIA-Karte
+
+Events
+- Publikumspreis: Stimme ändern, solange die Abstimmung läuft; jede Stimme und Änderung im Stimmen-Protokoll; „✓ Stimme gezählt“
+- Regie: Verbindung getrennt/wieder da je eine Meldung, Grafiken behalten den letzten Stand; „Ergebnis vor der Auflösung prüfen“ als Schalter
+
+Exporte
+- ProRes in der App über ffmpeg der App (keine 2-GB-Grenze), im Browser vorab geprüft mit Hinweis
+- Show-Looks: lange Opener-Titel bei Neon/Bildbox brechen um, Gala Gold passt im Hochformat
+
 Flitzi Local 2.6.0 – 3D-Kulisse nativ auf der Grafikkarte
 
 - 3D-Kulisse und 3D-Titel direkt in der Videomaschine: Schrift oder Logo (SVG, AI/PDF, PNG) als echtes 3D, gerechnet auf der Grafikkarte (Direct3D 12) – ohne Browser, im Look der App (Grafik & Look → „3D-Kulisse bauen …“)

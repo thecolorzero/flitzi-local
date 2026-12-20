@@ -384,7 +384,7 @@ struct In {
   uint64_t lf = 0, ld = 0; double rate = 0, dropRate = 0;
   // nur Render-Faden
   BMDPixelFormat pf = bmdFormat8BitYUV; bool yuv10 = false; DXGI_FORMAT rgbFmt = DXGI_FORMAT_UNKNOWN;   // 10 Bit: Karte liefert v210
-  Tex yuv, rgb, rgbW, yq[FRAMES]; bool yqV10 = false; int deNext = -1;   // rgbW: Vollbild mit beiden Halbbildern, deNext: zweites Halbbild im nächsten Takt bool hasImg = false; std::vector<uint8_t> fallback; ID3D12Resource* fbBuf = nullptr; uint8_t* fbMap = nullptr; size_t fbSize = 0;
+  Tex yuv, rgb, rgbW, yq[FRAMES]; bool yqV10 = false; int deNext = -1; /* rgbW: Vollbild mit beiden Halbbildern, deNext: zweites Halbbild im nächsten Takt */ bool hasImg = false; std::vector<uint8_t> fallback; ID3D12Resource* fbBuf = nullptr; uint8_t* fbMap = nullptr; size_t fbSize = 0;
   IDeckLinkVideoInputFrame* inFlight[FRAMES] = {};
   Ring ring; DOut dout; std::atomic<int> delay{0};
   // Ton: 48 kHz, 32 bit, 16 Kanäle von der Karte; genutzt wird ein Stereo-Paar (automatisch das erste mit Signal oder fest gewählt)
@@ -710,7 +710,7 @@ static const int LUT_N = 13, LUT_PGM = 12, SRV_LUT0 = 200, SRV_PGML = 252, RTV_P
 struct Lut { ID3D12Resource* tex = nullptr; ID3D12Resource* up = nullptr; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {}; bool copy = false, on = false; int n = 0; float mix = 1; std::string file, name, err; };
 static Lut gLut[LUT_N]; static Tex pgmL;
 static std::string lutParse(const std::string& file, int& n, std::vector<float>& v) {
-  FILE* fp = _wfopen(wideOf(file).c_str(), L"rb"); if (!fp) return "Datei nicht gefunden"; std::string t; char b[65536]; size_t k; while ((k = fread(b, 1, sizeof b, fp)) > 0 && t.size() < (64u << 20)) t.append(b, k); fclose(fp);
+  std::wstring wf(MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, nullptr, 0), L'\0'); MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, &wf[0], (int)wf.size()); FILE* fp = _wfopen(wf.c_str(), L"rb"); if (!fp) return "Datei nicht gefunden"; std::string t; char b[65536]; size_t k; while ((k = fread(b, 1, sizeof b, fp)) > 0 && t.size() < (64u << 20)) t.append(b, k); fclose(fp);
   n = 0; v.clear(); float dmin[3] = {0, 0, 0}, dmax[3] = {1, 1, 1}; size_t p = 0;
   while (p < t.size()) { size_t e = t.find('\n', p); if (e == std::string::npos) e = t.size(); std::string l = t.substr(p, e - p); p = e + 1; while (!l.empty() && (l.back() == '\r' || l.back() == ' ' || l.back() == '\t')) l.pop_back(); size_t s0 = l.find_first_not_of(" \t"); if (s0 == std::string::npos) continue; l = l.substr(s0);
     if (l[0] == '#') continue; if (l.rfind("TITLE", 0) == 0) continue; if (l.rfind("LUT_1D_SIZE", 0) == 0) return "1D-LUT wird nicht unterstützt (nur 3D-.cube)";

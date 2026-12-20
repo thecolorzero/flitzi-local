@@ -1,5 +1,12 @@
 Flitzi Local 2.7.0 – Maschine auf Broadcast-Niveau
 
+Neue Regie (Live · Interaktiv · Ton · Bearbeiten)
+- Neue Oberfläche: Arbeitsbereiche unten (F1–F4), Kopf mit Suchen (Strg+K), Show-Check, Redezeit, Moderation, Fragen und ON-AIR-Anzeige
+- Live: „Bild“ (Kameras, Folien, PiPs) und „Einblendungen“ mit TAKE/OUT, Interaktiv in 4 Schritten (Frage, Abstimmen, Ergebnis, Raus)
+- PiP-Layouts in der Maschine: bis zu 8 Fenster mit runden Ecken, Rahmen, Ausschnitt ohne Verzerren und Morph-Übergang
+- Weitere Stage-Ausgänge mit eigener Ansicht (Programm + Redezeit, Folien + Redezeit …)
+- 3D-Vorlage „Liegende Riesen-Typo“: Schrift liegt auf dem Boden, Kamera gleitet vorbei
+
 Sendung zuerst
 - Die Sendung hat bei der Grafikkarte die höchste Priorität (Echtzeit, wenn Windows es erlaubt). Laden, Aufräumen und Rendern warten nie mehr im Bildtakt
 - SDI-Ausgänge ohne zweite Kopie: Die DeckLink-Karte holt das fertige Bild direkt ab, fertige Bilder gehen bis zu ein Bild früher raus

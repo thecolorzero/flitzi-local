@@ -322,7 +322,7 @@ static void k3At(const K3Data& D, double t, K3F& f, int loopOv) {
   f.fov = L(17); f.expo = L(18); f.envI = L(19); for (int k = 0; k < 4; k++) f.wall[k] = L(36 + k); for (int k = 0; k < 12; k++) f.shd[k] = L(40 + k); f.shd[0] = A[40];
   for (int l = 0; l < D.nLight; l++) for (int k = 0; k < 16; k++) f.L[l * 16 + k] = k == 0 ? A[52 + l * 16] : L(52 + l * 16 + k);
 }
-static int gK3Diag = 3; static std::atomic<int> gK3Dbg{0};
+static int gK3Diag = 3; static std::atomic<int> gK3Dbg{0}; static std::atomic<int> gK3Peek{0}; static ID3D12Resource* gK3PeekB = nullptr; static int64_t gK3PeekT = 0;
 static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, double t, int cbI, int blk, bool tonemapOut, int loopOv) {
   K3F f; k3At(D, t, f, loopOv);
   struct CBd { M4 VP, M, NM, SVP; float camPos[4], envP[4], shP[4], bgC[4], SH[9][4], LI[32][4], wallP[4], bg2C[4], vpS[4]; } cb = {};
@@ -382,7 +382,14 @@ static void k3Tick() {
     any = true;
     if (S.drawn < 2) logf("3D-Kulisse %d: zeichne (Bild %d, %dx%d, Block %d)", k, (int)S.drawn, S.rt.w, S.rt.h, S.rt.blk[S.rt.cur]);
     k3Record(cl, *S.D, S.rt, S.ph, fi % S.rt.cbN, S.rt.blk[S.rt.cur], true, S.loop); S.drawn++; S.dirty = false; if (S.drawn <= 2) logf("3D-Kulisse %d: aufgezeichnet", k); }
-  if (any) { cl->SetGraphicsRootSignature(rootSig); }   // die übrige Maschine zeichnet mit ihrer eigenen Wurzel-Signatur weiter
+  if (any) { cl->SetGraphicsRootSignature(rootSig); }
+  // Fehlersuche: Mitte des Ausgangsbilds von Kulisse 0 direkt lesen (ohne Umweg über die Mischung)
+  if (gK3PeekB && gK3PeekT && gK3Tick - gK3PeekT > FRAMES + 1) { uint8_t* m = nullptr; D3D12_RANGE rr = {0, 256}; if (SUCCEEDED(gK3PeekB->Map(0, &rr, (void**)&m)) && m) { logf("3D-Prüfung: Ausgang Mitte RGBA %d %d %d %d", m[0], m[1], m[2], m[3]); D3D12_RANGE nr = {0, 0}; gK3PeekB->Unmap(0, &nr); } else logf("3D-Prüfung: Lesen ging nicht"); gK3PeekT = 0; }
+  if (gK3Peek.exchange(0) && gK3[0].rt.out.r) { K3Rt& R = gK3[0].rt; if (!gK3PeekB) gK3PeekB = k3Res(k3Buf(256), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, nullptr);
+    if (gK3PeekB) { k3Bar(cl, R.out.r, R.out.st, D3D12_RESOURCE_STATE_COPY_SOURCE); D3D12_TEXTURE_COPY_LOCATION s0 = {}, d0 = {}; s0.pResource = R.out.r; s0.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; d0.pResource = gK3PeekB; d0.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      d0.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d0.PlacedFootprint.Footprint.Width = 1; d0.PlacedFootprint.Footprint.Height = 1; d0.PlacedFootprint.Footprint.Depth = 1; d0.PlacedFootprint.Footprint.RowPitch = 256;
+      D3D12_BOX bx = {(UINT)R.w / 2, (UINT)R.h / 2, 0, (UINT)R.w / 2 + 1, (UINT)R.h / 2 + 1, 1}; cl->CopyTextureRegion(&d0, 0, 0, 0, &s0, &bx); k3Bar(cl, R.out.r, R.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); gK3PeekT = gK3Tick;
+      logf("3D-Prüfung: Kulisse 0 gezeichnet %d mal, Ausgang %dx%d, SRV %d", (int)gK3[0].drawn, R.out.w, R.out.h, R.out.srv); } }   // die übrige Maschine zeichnet mit ihrer eigenen Wurzel-Signatur weiter
 }
 
 // ---------- „Als Video rechnen“: eigener Faden, so schnell die Grafikkarte kann, Bilder (RGBA) in eine Pipe für ffmpeg ----------
@@ -441,6 +448,7 @@ static std::string k3Handle(const std::string& c, const JObj& o, std::function<v
     return ""; }
   if (c == "k3ctl") {   // { id, play, seek, loop, auto }
     if (o.count("dbg")) { gK3Dbg = (int)jnum(o, "dbg", 0); post([k] { gK3[k].dirty = true; }); }
+    if (o.count("peek")) gK3Peek = 1;
     bool hasP = o.count("play") > 0, play = jnum(o, "play", 0) > 0; double seek = jnum(o, "seek", -1);
     int loop = o.count("loop") ? (int)jnum(o, "loop", -1) : -2; int au = o.count("auto") ? (jnum(o, "auto", 1) > 0 ? 1 : 0) : -1;
     post([k, hasP, play, seek, loop, au] { K3Scene& S = gK3[k]; if (seek >= 0) { S.ph = seek; S.dirty = true; } if (hasP && S.D) S.state = play ? 2 : 1; if (loop != -2) S.loop = loop; if (au >= 0) S.autoPlay = au != 0; });

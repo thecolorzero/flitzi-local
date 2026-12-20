@@ -47,7 +47,7 @@ function norm(v) { const l = Math.hypot(...v); return v.map(x => x / l); }
   fs.writeFileSync(f1, scene({ wall: 1, loop: 1 })); fs.writeFileSync(f2, scene({ front: [0.05, 0.1, 0.9], bg: [0.0, 0.0, 0.0, 0] })); fs.writeFileSync(fbad, scene({}).subarray(0, 300));
   const eng = spawn(path.resolve('flitzi-engine.exe'), ['--pipe', PIPE, '--warp', '--log', path.join(TMP, 'eng-k3.log')], { stdio: 'ignore' }); await sleep(2000);
   eng.on('exit', (c, sig) => { console.log('!!! Maschine beendet: Code ' + c + ' ' + (sig || '')); });
-  const ctl = net.connect('\\\\.\\pipe\\' + PIPE); await new Promise((r, x) => { ctl.once('connect', r); ctl.once('error', x); });
+  let ctl; for (let i = 0; i < 30; i++) { try { ctl = net.connect('\\\\.\\pipe\\' + PIPE); await new Promise((r, x) => { ctl.once('connect', r); ctl.once('error', x); }); break; } catch (e) { ctl = null; await sleep(500); } } if (!ctl) throw new Error('Maschine startet nicht');
   let buf = '', id = 0; const W = new Map(); ctl.setEncoding('utf8'); ctl.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const o = JSON.parse(l); if (W.has(o.id)) { W.get(o.id)(o); W.delete(o.id); } } catch (e) {} } });
   const call = (o, ms) => new Promise(r => { const i = ++id; W.set(i, r); const b = Object.assign({}, o); b.id = i; ctl.write(JSON.stringify(b) + '\n'); setTimeout(() => { if (W.has(i)) { W.delete(i); r({ ok: false, error: 'Zeit' }); } }, ms || 20000); });
   const aud = net.connect('\\\\.\\pipe\\' + PIPE + '-aud'); aud.on('error', () => {}); aud.on('data', () => {});

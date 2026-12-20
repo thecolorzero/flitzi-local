@@ -1,3 +1,11 @@
+Flitzi Local 2.5.0 – Show-Looks 2.0, 3D-Kulisse
+
+- 7 neue Show-Looks im Broadcast-Stil: Klinge, Panel, Karten, Neon, Bildbox, Kreis, Gala Gold – ruhiges Messe-Tempo, Bewegung im Hintergrund, eigener Übergang je Look
+- Neue Grafiken in jedem Look: Programmtafel (blättert automatisch), Tagesüberblick auf Milchglas, Jetzt/Danach, Präsentiert von, Sponsor im Vollbild, Umfrage-Tafel mit QR, Übergang
+- Passt sich an: 16:9, 32:9 (breite LED-Wand) und Hochkant-Stelen; lange Namen werden automatisch kleiner; Zeilenabstand einstellbar
+- 3D-Kulisse: riesiges 3D-Wort oder Logo als Hintergrund, 60 Sekunden Kamerafahrt (oder 3 Kameras mit Schnitt), einmal gerechnet – live läuft nur das Video (Grafik & Look → „3D-Kulisse bauen …“)
+- Alle bisherigen Vorlagen bleiben erhalten
+
 Flitzi Local 2.4.0 – Mischpult 2, Jingles, Soundcheck
 
 - Neues Mischpult (Taste M): feste Kanalnummern mit eigenem Namen, Farbe und Symbol, Subgruppen als Kanalzüge, 6-Band-EQ mit Spektrum, Solo (PFL/AFL) auf den Kopfhörer, Mute-Gruppen, VCA, Automix, „Nur Pegel“-Ansicht, eigene Ebenen

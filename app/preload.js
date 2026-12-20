@@ -4,18 +4,23 @@ const DL = require('./decklink');
 const PTZ = require('./ptz');
 const OSC = require('./osc');
 /* Videomaschine (C++/Direct3D): DeckLink direkt auf die Grafikkarte, Mischer, Ausgabe-Fenster – nur Windows, optional */
-let ENG = null; try { if (process.platform === 'win32') ENG = require('./native/fzengine.node'); } catch (e) { ENG = null; }
+/* Kind-Fenster (Ausgaben, 3D-Kulisse, Moderator …) laufen im selben Prozess wie das Hauptfenster. Lädt so ein Fenster
+   die nativen Module (fzengine.node, macadam.node) und wird geschlossen, räumt Node die Module mit ab – das reißt den ganzen
+   Prozess mit (Test 3090, 20.12.: Kulisse schließen → Haupt- und Ausgabefenster abgestürzt, Code 134).
+   Darum: native Module nur im Hauptfenster. Kind-Fenster bekommen sie nicht (sie brauchen sie nicht – das Hauptfenster füttert sie). */
+const IS_CHILD = (() => { try { return !!window.opener; } catch (e) { return false; } })();
+let ENG = null; if (!IS_CHILD) { try { if (process.platform === 'win32') ENG = require('./native/fzengine.node'); } catch (e) { ENG = null; } }
 
 contextBridge.exposeInMainWorld('fzApp', {
   app: true,
   decklink: {
-    list: () => DL.list().map(d => ({ i: d.i, name: d.name })),
-    open: i => DL.open(i),
+    list: () => IS_CHILD ? [] : DL.list().map(d => ({ i: d.i, name: d.name })),
+    open: i => IS_CHILD ? null : DL.open(i),
     close: i => DL.close(i),
     status: i => DL.status(i),
     onAudio: (i, cb) => { const off = DL.onAudio(i, (L, R, sr) => cb(L, R, sr)); return () => off(); },
-    version: () => DL.version(),
-    probe: i => DL.probe(i),
+    version: () => IS_CHILD ? '' : DL.version(),
+    probe: i => IS_CHILD ? null : DL.probe(i),
     error: () => DL.error()
   },
   /* PTZ-Kameras: UDP im eigenen Netz, VISCA baut die Seite */
@@ -49,7 +54,15 @@ contextBridge.exposeInMainWorld('fzApp', {
   upd: { call: c => ipcRenderer.invoke('fz-upd', Object.assign({}, c)), on: cb => { const f = (e, x) => cb(x); ipcRenderer.on('fz-upd', f); return () => ipcRenderer.removeListener('fz-upd', f); } },
   placeOut: (name, pos) => ipcRenderer.send('fz-place', { name: String(name), pos: Object.assign({}, pos) })
 });
-window.addEventListener('beforeunload', () => { try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {} try { ENG && ENG.stop(); } catch (e) {} try { ENG && ENG.resetAllDisplayModes(); } catch (e) {} });
+/* Aufräumen beim Schließen. Kind-Fenster (3D-Kulisse, Ausgaben, Moderator …) laufen im selben Prozess wie das Hauptfenster
+   und teilen sich die native Maschine (fzengine.node). Sie dürfen sie beim Schließen NICHT stoppen und keine Monitor-Modi
+   zurücksetzen – sonst stürzt der ganze Prozess ab (Test 3090, 20.12.: Kulisse schließen → alle Fenster weg, Code 134).
+   Eigene DeckLink-/PTZ-Verbindungen räumt jedes Fenster selbst auf. */
+window.addEventListener('beforeunload', () => {
+  try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {}
+  if (IS_CHILD) return;
+  try { ENG && ENG.stop(); } catch (e) {} try { ENG && ENG.resetAllDisplayModes(); } catch (e) {}
+});
 
 /* In der Seite: enumerateDevices/getUserMedia um die DeckLink-Eingänge erweitern */
 const MAIN = `(() => {

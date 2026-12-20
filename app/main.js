@@ -100,9 +100,20 @@ function setupSession(ses) {
 /* ---------- Fenster ---------- */
 const PRELOAD = path.join(__dirname, 'preload.js');
 function winOpts(extra) { return Object.assign({ backgroundColor: '#0a0a0c', autoHideMenuBar: true, icon: path.join(__dirname, 'icon.png'), webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: false, backgroundThrottling: false } }, extra || {}); }
+const SEPW = new Map();   // eigenständige Fenster (eigener Prozess), Schlüssel = Fenstername
 function wire(wc) {
-  wc.setWindowOpenHandler(({ url }) => {
+  wc.setWindowOpenHandler(({ url, frameName }) => {
     if (url && !url.startsWith('about:') && !isLocal(url) && !isOwnLan(url)) { shell.openExternal(url); return { action: 'deny' }; }   // eigene Seiten über die LAN-Adresse (z. B. Moderator-Ansicht) bleiben in der App
+    /* Eigene Seiten mit Adresse (3D-Kulisse ?kul=1, Moderator …) als eigenständiges Fenster mit eigenem Prozess öffnen.
+       Per window.open liefen sie im Prozess des Hauptfensters – beim Schließen stürzte dann der ganze Prozess ab
+       (Haupt- und Ausgabefenster, Code 134; Test 3090, 20.12.). Leere Fenster (about:blank) beschreibt das Hauptfenster selbst
+       (Ausgaben, Dock) – die bleiben wie bisher im selben Prozess. */
+    if (url && /^https?:/.test(url) && frameName !== '_self') {
+      const key = frameName || url; const old = SEPW.get(key);
+      if (old && !old.isDestroyed()) { try { if (old.webContents.getURL() !== url) old.loadURL(url); old.show(); old.focus(); } catch (e) {} return { action: 'deny' }; }
+      const w = new BrowserWindow(winOpts({ width: 1400, height: 900, title: 'Flitzi' })); SEPW.set(key, w); w.on('closed', () => { if (SEPW.get(key) === w) SEPW.delete(key); });
+      wire(w.webContents); w.loadURL(url).catch(e => log('Fenster laden fehlgeschlagen', url, e && e.message)); return { action: 'deny' };
+    }
     return { action: 'allow', overrideBrowserWindowOptions: winOpts({ backgroundColor: '#000000', title: 'Flitzi Ausgabe' }) };
   });
   wc.on('did-create-window', (w, det) => {

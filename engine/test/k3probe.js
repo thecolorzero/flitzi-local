@@ -2,7 +2,7 @@
 const { spawn } = require('child_process'); const net = require('net'); const path = require('path'); const fs = require('fs'); const zlib = require('zlib');
 const TMP = process.env.RUNNER_TEMP || '.'; const sleep = ms => new Promise(r => setTimeout(r, ms));
 const f = path.join(TMP, 'kul-probe.fzk3'); fs.writeFileSync(f, zlib.gunzipSync(fs.readFileSync(path.join(__dirname, 'assets', 'kulisse-gold.fzk3.gz'))));
-const MODES = [[8 | 4 | 1, 'Tonwert rot'], [0, 'alles']];
+const MODES = [[8 | 4 | 4096, 'rot, eigener Shader ohne Textur'], [8 | 4 | 8192, 'rot, mit Eingabe-Layout'], [8 | 4 | 16384, 'Tonwert mit Eingabe-Layout'], [16384, 'alles, Tonwert mit Eingabe-Layout'], [8 | 4 | 1, 'Tonwert rot']];
 (async () => {
   for (const [m, name] of MODES) {
     const PIPE = 'fzk3p' + m, LOG = path.join(TMP, 'eng-k3p-' + m + '.log');

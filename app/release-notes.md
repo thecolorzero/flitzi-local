@@ -1,3 +1,13 @@
+Flitzi Local 2.6.0 – 3D-Kulisse nativ auf der Grafikkarte
+
+- 3D-Kulisse und 3D-Titel direkt in der Videomaschine: Schrift oder Logo (SVG, AI/PDF, PNG) als echtes 3D, gerechnet auf der Grafikkarte (Direct3D 12) – ohne Browser, im Look der App (Grafik & Look → „3D-Kulisse bauen …“)
+- Materialien wie im 3D-Werkzeug (Matt, Lack, Metall, Chrom, Gold, Gebürstet, Perlmutt, Gummi, Leuchten), Texturen mit Relief, Studio-Licht, weiche Schatten, 4-fache Kantenglättung
+- Kamera: eine ruhige Fahrt oder 3 Kameras mit Schnitt; 3D-Titel mit Rein, Stehen, Raus
+- „Als Video rechnen“ (empfohlen): so schnell die Grafikkarte kann, im Format der Show (50 fps), landet im Ablauf und im Medien-Ordner – durchsichtig als ProRes 4444
+- „Echtzeit in den Ablauf“: die Kulisse als Quelle der Maschine, Änderungen sofort drin
+- Behoben: Absturz beim Schließen des Kulissen-Fensters, Show-Tafeln fehlten in Regie → Hinzufügen, DeckLink-Kacheln waren winzig, Grafik-Zähler zeigte 0, Windows-Show-Profil fehlte
+- Show-Looks: lange Namen und Titel bleiben im Bild, 9:16-Programmtafel einspaltig, Zeilenabstand wirkt überall, ProRes-Export großer Tafeln bricht nicht mehr ab
+
 Flitzi Local 2.5.0 – Show-Looks 2.0, 3D-Kulisse
 
 - 7 neue Show-Looks im Broadcast-Stil: Klinge, Panel, Karten, Neon, Bildbox, Kreis, Gala Gold – ruhiges Messe-Tempo, Bewegung im Hintergrund, eigener Übergang je Look

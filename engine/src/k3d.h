@@ -119,7 +119,7 @@ static uint16_t k3Half(float f) { uint32_t x; memcpy(&x, &f, 4); uint32_t s = (x
   if (e <= 0) return (uint16_t)s; if (e >= 31) return (uint16_t)(s | 0x7c00); return (uint16_t)(s | (e << 10) | ((m + 0x1000) >> 13)); }
 
 // ---------- Szene (unveränderlich nach dem Laden) ----------
-struct K3Part { ID3D12Resource *vb = nullptr, *ib = nullptr; UINT nV = 0, nI = 0; struct G { UINT start, count, mat; }; std::vector<G> groups; };
+struct K3Part { ID3D12Resource *vb = nullptr, *ib = nullptr; UINT nV = 0, nI = 0; float p0[3] = {0, 0, 0}; struct G { UINT start, count, mat; }; std::vector<G> groups; };
 struct K3Img { ID3D12Resource* r = nullptr; bool srgb = false; int mips = 1; };
 struct K3Data {
   int nLight = 0, nSamp = 0, sf = 0; float fps = 50, dur = 0; int loop = 1; float bg[4] = {0, 0, 0, 0}; float envRot = 0; float bg2[4] = {0, 0, 0, 0};
@@ -280,6 +280,7 @@ static std::string k3Load(const std::string& file, std::shared_ptr<K3Data>& out)
     for (uint32_t g = 0; g < nG; g++) { K3Part::G G; G.start = R.get<uint32_t>(); G.count = R.get<uint32_t>(); G.mat = R.get<uint32_t>(); if (G.mat >= nMat || (uint64_t)G.start + G.count > P.nI) return "Kulisse ist beschädigt (Gruppe)"; P.groups.push_back(G); }
     const uint8_t* vv = R.take((size_t)P.nV * 44); const uint8_t* ii = R.take((size_t)P.nI * 4); if (!vv || !ii) return "Kulisse ist beschädigt (Daten)";
     for (uint32_t k = 0; k < P.nI; k++) { uint32_t x; memcpy(&x, ii + (size_t)k * 4, 4); if (x >= P.nV) return "Kulisse ist beschädigt (Index)"; }
+    if (P.nV) memcpy(P.p0, vv, 12);
     if (P.nV && P.nI) { P.vb = U.buffer(vv, (size_t)P.nV * 44, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER); P.ib = U.buffer(ii, (size_t)P.nI * 4, D3D12_RESOURCE_STATE_INDEX_BUFFER); if (!P.vb || !P.ib) return "Grafikkarte: Form zu groß"; }
     D->parts.push_back(std::move(P)); U.run(); }
   if (envW && envH) {
@@ -318,6 +319,7 @@ static void k3At(const K3Data& D, double t, K3F& f, int loopOv) {
   f.fov = L(17); f.expo = L(18); f.envI = L(19); for (int k = 0; k < 4; k++) f.wall[k] = L(36 + k); for (int k = 0; k < 12; k++) f.shd[k] = L(40 + k); f.shd[0] = A[40];
   for (int l = 0; l < D.nLight; l++) for (int k = 0; k < 16; k++) f.L[l * 16 + k] = k == 0 ? A[52 + l * 16] : L(52 + l * 16 + k);
 }
+static int gK3Diag = 3;
 static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, double t, int cbI, int blk, bool tonemapOut, int loopOv) {
   K3F f; k3At(D, t, f, loopOv);
   struct CBd { M4 VP, M, NM, SVP; float camPos[4], envP[4], shP[4], bgC[4], SH[9][4], LI[32][4], wallP[4], bg2C[4], vpS[4]; } cb = {};
@@ -333,6 +335,9 @@ static void k3Record(ID3D12GraphicsCommandList* c, const K3Data& D, K3Rt& R, dou
     float v[16] = {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[10], q[7], q[8], q[9], q[11], q[12], q[13], q[14], q[15]}; memcpy(cb.LI[l * 4], v, sizeof v); }
   for (int k = 0; k < 4; k++) { cb.wallP[k] = f.wall[k]; cb.bg2C[k] = D.bg2[k]; } cb.vpS[0] = (float)R.w; cb.vpS[1] = (float)R.h;
   static_assert(sizeof(CBd) <= K3_CB, "Konstanten zu groß");
+  if (gK3Diag > 0 && !D.parts.empty()) { gK3Diag--; const float* p = D.parts[0].p0; float w4[4], cl4[4]; for (int r = 0; r < 4; r++) { w4[r] = cb.M.m[r] * p[0] + cb.M.m[4 + r] * p[1] + cb.M.m[8 + r] * p[2] + cb.M.m[12 + r]; }
+    for (int r = 0; r < 4; r++) cl4[r] = cb.VP.m[r] * w4[0] + cb.VP.m[4 + r] * w4[1] + cb.VP.m[8 + r] * w4[2] + cb.VP.m[12 + r] * w4[3];
+    logf("3D-Diagnose: t=%.2f Kamera (%.2f %.2f %.2f) fov %.3f Belichtung %.2f, Punkt0 Welt (%.2f %.2f %.2f) → NDC (%.3f %.3f %.4f) w %.3f, Teile %zu, Licht %d, Schatten %d", t, cb.camPos[0], cb.camPos[1], cb.camPos[2], f.fov, f.expo, w4[0], w4[1], w4[2], cl4[0] / cl4[3], cl4[1] / cl4[3], cl4[2] / cl4[3], cl4[3], D.parts.size(), D.nLight, sh ? 1 : 0); }
   memcpy(R.cbp + (size_t)cbI * K3_CB, &cb, std::min(sizeof cb, (size_t)K3_CB)); D3D12_GPU_VIRTUAL_ADDRESS cba = R.cb->GetGPUVirtualAddress() + (UINT64)cbI * K3_CB;
   c->SetGraphicsRootSignature(k3Root); c->SetGraphicsRootConstantBufferView(0, cba); c->SetGraphicsRootDescriptorTable(2, srvGpu(blk));
   c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

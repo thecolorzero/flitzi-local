@@ -108,19 +108,20 @@ V vs_main(uint id : SV_VertexID) { float2 q = float2(id & 1, id >> 1); V o; o.uv
 Texture2D tx : register(t0); SamplerState sl : register(s0); SamplerState sp : register(s1);
 // Skalieren in Sendequalität (wie vMix „High Quality“): vergrößern bicubisch (Catmull-Rom, 9 Abfragen), verkleinern mit Flächenfilter
 // über alle getroffenen Quellpunkte (keine Treppen, kein Flimmern). 1:1 bleibt bitgenau (Catmull-Rom trifft die Punkte exakt).
-float4 hq(float2 uv) {
-  float2 d; tx.GetDimensions(d.x, d.y); float2 sc = max(abs(ddx(uv)), abs(ddy(uv))) * d; float s = max(sc.x, sc.y);
+float4 hq(float2 uv) {   // eine Rückgabe am Ende, keine frühen Returns (WARP verträgt die nicht)
+  float2 d; tx.GetDimensions(d.x, d.y); float2 sc = max(abs(ddx(uv)), abs(ddy(uv))) * d; float s = max(sc.x, sc.y); float4 o;
   [branch] if (s > 1.05) { float4 a = 0; float2 st = sc / d * 0.25;   // verkleinern: Flächenfilter über alle getroffenen Quellpunkte
     [unroll] for (int y = 0; y < 4; y++) [unroll] for (int x = 0; x < 4; x++) a += tx.SampleLevel(sl, uv + (float2(x, y) - 1.5) * st, 0);
-    return a * (1.0 / 16.0); }
-  [branch] if (s > 0.99) return tx.SampleLevel(sl, uv, 0);   // 1:1 – nichts zu tun (die meisten Bilder: Programm, Ausgänge)
-  float2 sp_ = uv * d; float2 tp = floor(sp_ - 0.5) + 0.5; float2 f = sp_ - tp;   // vergrößern: Catmull-Rom (9 Abfragen)
-  float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
-  float2 w12 = w1 + w2; float2 t0 = (tp - 1) / d, t3 = (tp + 2) / d, t12 = (tp + w2 / w12) / d;
-  float4 b = tx.SampleLevel(sl, float2(t0.x, t0.y), 0) * w0.x * w0.y + tx.SampleLevel(sl, float2(t12.x, t0.y), 0) * w12.x * w0.y + tx.SampleLevel(sl, float2(t3.x, t0.y), 0) * w3.x * w0.y
-           + tx.SampleLevel(sl, float2(t0.x, t12.y), 0) * w0.x * w12.y + tx.SampleLevel(sl, float2(t12.x, t12.y), 0) * w12.x * w12.y + tx.SampleLevel(sl, float2(t3.x, t12.y), 0) * w3.x * w12.y
-           + tx.SampleLevel(sl, float2(t0.x, t3.y), 0) * w0.x * w3.y + tx.SampleLevel(sl, float2(t12.x, t3.y), 0) * w12.x * w3.y + tx.SampleLevel(sl, float2(t3.x, t3.y), 0) * w3.x * w3.y;
-  return saturate(b); }
+    o = a * (1.0 / 16.0); }
+  else [branch] if (s > 0.99) { o = tx.SampleLevel(sl, uv, 0); }   // 1:1 – nichts zu tun (die meisten Bilder: Programm, Ausgänge)
+  else { float2 sp_ = uv * d; float2 tp = floor(sp_ - 0.5) + 0.5; float2 f = sp_ - tp;   // vergrößern: Catmull-Rom (9 Abfragen)
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2; float2 t0 = (tp - 1) / d, t3 = (tp + 2) / d, t12 = (tp + w2 / w12) / d;
+    float4 b = tx.SampleLevel(sl, float2(t0.x, t0.y), 0) * w0.x * w0.y + tx.SampleLevel(sl, float2(t12.x, t0.y), 0) * w12.x * w0.y + tx.SampleLevel(sl, float2(t3.x, t0.y), 0) * w3.x * w0.y
+             + tx.SampleLevel(sl, float2(t0.x, t12.y), 0) * w0.x * w12.y + tx.SampleLevel(sl, float2(t12.x, t12.y), 0) * w12.x * w12.y + tx.SampleLevel(sl, float2(t3.x, t12.y), 0) * w3.x * w12.y
+             + tx.SampleLevel(sl, float2(t0.x, t3.y), 0) * w0.x * w3.y + tx.SampleLevel(sl, float2(t12.x, t3.y), 0) * w12.x * w3.y + tx.SampleLevel(sl, float2(t3.x, t3.y), 0) * w3.x * w3.y;
+    o = saturate(b); }
+  return o; }
 float4 ps_tex(V i) : SV_Target { float4 k = hq(i.uv); if (c.wipe >= 0 && i.uv.x > c.wipe) discard; return float4(k.rgb, k.a * c.alpha); }
 // Zeilensprung auflösen (bewegungsadaptiv, wie vMix/Broadcast-Wandler): Zeilen des gezeigten Halbbilds bleiben, die anderen bleiben
 // stehen, wo nichts kämmt (volle Auflösung bei Standbild), und werden dort aus den Nachbarzeilen gebildet, wo Bewegung kämmt.

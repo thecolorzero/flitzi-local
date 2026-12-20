@@ -433,11 +433,11 @@ static void k3Tick() {
     if (!S.D) continue;
     if (S.rt.w != gW || S.rt.h != gH || !S.rt.hdr) { logf("3D-Kulisse %d: Zeichenziele %dx%d", k, gW, gH); if (S.rt.hdr) k3RtFree(S.rt, false); if (!k3RtMake(S.rt, gW, gH, true)) { S.err = "Grafikkarte: zu wenig Speicher für die Kulisse"; S.D.reset(); continue; }
       k3RtSrvs(S.rt, S.rt.blk[S.rt.cur], S.D.get()); S.dirty = true; S.drawn = 0; }
-    int src = SRC_K30 + k; bool on = plVis(src) > 0;
+    int src = SRC_K30 + k; bool on = plVis(src) > 0; bool shown = on; for (auto& kv : gWins) if (kv.second->which == src) shown = true; for (auto& kv : gDl) if (kv.second->src == src) shown = true; for (auto& kv : gEnc) if (kv.second->src == src) shown = true;
     if (on && !S.wasOn && S.autoPlay) { S.ph = 0; S.state = 2; }   // auf Sendung → läuft von vorne (wie Auto-Start bei Clips)
     S.wasOn = on;
     if (S.state == 2) { S.ph += per; bool lp = S.loop >= 0 ? S.loop != 0 : S.D->loop != 0; if (!lp && S.ph >= S.D->dur) { S.ph = S.D->dur; S.state = 1; } }
-    bool need = on || gPvw.load() == src || (gRb.pending && gRb.which == src) || S.dirty || !S.drawn || (gK3Tick % 10) == 0 || S.state == 2;
+    bool need = shown || gPvw.load() == src || (gRb.pending && gRb.which == src) || S.dirty || !S.drawn || (gK3Tick % 25) == 0;   // nur zeichnen, wenn sichtbar (Programm, Vorschau, Ebene, Vorschaubild) – läuft trotzdem weiter (Zeit zählt), kostet aber nichts
     if (!need) continue;
     any = true;
     if (S.drawn < 2) logf("3D-Kulisse %d: zeichne (Bild %d, %dx%d, Block %d)", k, (int)S.drawn, S.rt.w, S.rt.h, S.rt.blk[S.rt.cur]);

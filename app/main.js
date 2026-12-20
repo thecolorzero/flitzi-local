@@ -7,6 +7,8 @@ const fs = require('fs');
 const http = require('http');
 const { spawn } = require('child_process');
 
+// Erhöhter Zweitprozess nur für die Windows-Update-Pause (Show-Profil): erledigt das und beendet sich, startet sonst nichts
+if (process.argv.includes('--fz-elev')) { const m = process.argv[process.argv.indexOf('--fz-elev') + 1] === 'off' ? 'off' : 'on'; require('./showprof').elevMain(m).then(c => app.exit(c), () => app.exit(3)); return; }
 const PORT = +process.env.FLITZI_PORT || 8080;
 const ORIGIN = `http://localhost:${PORT}`;
 const TEST = !!process.env.FLITZI_TEST;
@@ -641,6 +643,13 @@ ipcMain.handle('fz-prores', async (e, a) => { try {
   if (a.op === 'close') { J.p.stdin.end(); const c = await J.done; PRR.delete(a.id); if (c !== 0 || !fs.existsSync(J.file)) { try { fs.unlinkSync(J.file); } catch (x) {} return { ok: false, error: J.err.trim().split('\n').pop() || 'ffmpeg brach ab' }; } return { ok: true, file: J.file, size: fs.statSync(J.file).size }; }
   if (a.op === 'cancel') { try { J.p.kill(); } catch (x) {} await J.done; PRR.delete(a.id); try { fs.unlinkSync(J.file); } catch (x) {} return { ok: true }; }
   return { ok: false, error: 'unbekannt' }; } catch (x) { return { ok: false, error: x.message }; } });
+ipcMain.handle('fz-ident', (e, L) => { const W = [];
+  for (const m of (Array.isArray(L) ? L : []).slice(0, 16)) { try { const r = screen.screenToDipRect(null, { x: m.x | 0, y: m.y | 0, width: Math.max(200, m.w | 0), height: Math.max(200, m.h | 0) });
+    const w = new BrowserWindow({ x: r.x, y: r.y, width: r.width, height: r.height, frame: false, transparent: true, alwaysOnTop: true, skipTaskbar: true, focusable: false, show: false, webPreferences: { sandbox: true, javascript: false } });
+    w.setAlwaysOnTop(true, 'screen-saver'); w.setIgnoreMouseEvents(true); const n = String(m.n || '').replace(/[^0-9A-Za-zÄÖÜäöü ()·.-]/g, '').slice(0, 40), sub = String(m.sub || '').replace(/[<>&"]/g, '').slice(0, 80);
+    w.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(`<body style="margin:0;height:100vh;display:grid;place-items:center;background:rgba(0,0,0,.6);color:#fff;font-family:Segoe UI,sans-serif;text-align:center;border:12px solid #e8483b;box-sizing:border-box"><div><div style="font-size:42vh;font-weight:700;line-height:1">${n}</div><div style="font-size:4.5vh;opacity:.9">${sub}</div></div></body>`));
+    w.once('ready-to-show', () => w.showInactive()); W.push(w); } catch (x) {} }
+  setTimeout(() => W.forEach(w => { try { w.destroy(); } catch (x) {} }), 3500); return { ok: true, n: W.length }; });
 ipcMain.handle('fz-show-file', (e, f) => { try { const dir = path.join(app.getPath('userData'), 'medien'), p = path.resolve(String(f || '')); if (p.toLowerCase().startsWith(dir.toLowerCase() + path.sep)) shell.showItemInFolder(p); } catch (x) {} return true; });
 ipcMain.handle('fz-media-exists', (e, f) => { try { return fs.existsSync(String(f)); } catch (x) { return false; } });
 ipcMain.handle('fz-eng-up', () => !!ENG.sock);

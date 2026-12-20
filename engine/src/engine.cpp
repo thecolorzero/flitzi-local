@@ -1098,7 +1098,22 @@ static int selfTest() {
   renderLoop(); t.join(); return res;
 }
 
+/* Absturz-Protokoll: Stelle und Aufrufkette mit Funktionsnamen (wenn die PDB daneben liegt), damit ein Fehler im Betrieb nachvollziehbar ist */
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+static LONG WINAPI crashLog(EXCEPTION_POINTERS* ep) {
+  HANDLE pr = GetCurrentProcess(); SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES); SymInitialize(pr, nullptr, TRUE);
+  auto one = [&](DWORD64 a, int i) { char buf[sizeof(SYMBOL_INFO) + 256] = {}; SYMBOL_INFO* si = (SYMBOL_INFO*)buf; si->SizeOfStruct = sizeof(SYMBOL_INFO); si->MaxNameLen = 255; DWORD64 d = 0;
+    IMAGEHLP_LINE64 ln = {}; ln.SizeOfStruct = sizeof ln; DWORD dl = 0; HMODULE m = nullptr; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)a, &m);
+    wchar_t mn[MAX_PATH] = L"?"; if (m) GetModuleFileNameW(m, mn, MAX_PATH); std::wstring ms = mn; ms = ms.substr(ms.find_last_of(L"\\/") + 1);
+    bool hasS = SymFromAddr(pr, a, &d, si) != 0, hasL = SymGetLineFromAddr64(pr, a, &dl, &ln) != 0;
+    logf("  #%d %ls+0x%llx %s%s%s:%lu", i, ms.c_str(), (unsigned long long)(a - (DWORD64)m), hasS ? si->Name : "?", hasL ? " " : "", hasL ? ln.FileName : "", hasL ? ln.LineNumber : 0); };
+  logf("ABSTURZ: Ausnahme 0x%08lx an 0x%llx (Faden %lu)", ep->ExceptionRecord->ExceptionCode, (unsigned long long)ep->ContextRecord->Rip, GetCurrentThreadId());
+  CONTEXT c = *ep->ContextRecord; STACKFRAME64 f = {}; f.AddrPC.Offset = c.Rip; f.AddrPC.Mode = AddrModeFlat; f.AddrFrame.Offset = c.Rbp; f.AddrFrame.Mode = AddrModeFlat; f.AddrStack.Offset = c.Rsp; f.AddrStack.Mode = AddrModeFlat;
+  for (int i = 0; i < 24; i++) { if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, pr, GetCurrentThread(), &f, &c, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr) || !f.AddrPC.Offset) break; one(f.AddrPC.Offset, i); }
+  return EXCEPTION_CONTINUE_SEARCH; }
 int wmain(int argc, wchar_t** argv) {
+  SetUnhandledExceptionFilter(crashLog);
   std::wstring pipe = L"\\\\.\\pipe\\flitzi-engine"; DWORD parent = 0; bool test = false, warp = false; std::wstring logPath;
   for (int i = 1; i < argc; i++) { std::wstring a = argv[i]; if (a == L"--pipe" && i + 1 < argc) pipe = L"\\\\.\\pipe\\" + std::wstring(argv[++i]); else if (a == L"--parent" && i + 1 < argc) { parent = _wtoi(argv[++i]); gParentPid = parent; }
     else if (a == L"--adapter" && i + 1 < argc) { long hi = 0; unsigned long lo = 0; if (swscanf(argv[++i], L"%ld,%lu", &hi, &lo) == 2) { gAdWant = true; gAdLuid.HighPart = hi; gAdLuid.LowPart = lo; } }

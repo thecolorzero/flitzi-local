@@ -363,7 +363,7 @@ static void k3Tick() {
   for (int k = 0; k < K3_N; k++) { K3Scene& S = gK3[k];
     if (S.pend && gK3Tick - S.swapT > FRAMES + 1) { S.swapT = gK3Tick; std::shared_ptr<K3Data> old = S.D; S.D = S.pend; S.pend.reset(); if (old) k3Later([old] {}); S.rt.cur ^= 1; if (S.rt.hdr) k3RtSrvs(S.rt, S.rt.blk[S.rt.cur], S.D.get()); S.ph = 0; S.dirty = true; S.drawn = 0; if (S.state == 0) S.state = 1; }
     if (!S.D) continue;
-    if (S.rt.w != gW || S.rt.h != gH || !S.rt.hdr) { if (S.rt.hdr) k3RtFree(S.rt, false); if (!k3RtMake(S.rt, gW, gH, true)) { S.err = "Grafikkarte: zu wenig Speicher für die Kulisse"; S.D.reset(); continue; }
+    if (S.rt.w != gW || S.rt.h != gH || !S.rt.hdr) { logf("3D-Kulisse %d: Zeichenziele %dx%d", k, gW, gH); if (S.rt.hdr) k3RtFree(S.rt, false); if (!k3RtMake(S.rt, gW, gH, true)) { S.err = "Grafikkarte: zu wenig Speicher für die Kulisse"; S.D.reset(); continue; }
       k3RtSrvs(S.rt, S.rt.blk[S.rt.cur], S.D.get()); S.dirty = true; S.drawn = 0; }
     int src = SRC_K30 + k; bool on = plVis(src) > 0;
     if (on && !S.wasOn && S.autoPlay) { S.ph = 0; S.state = 2; }   // auf Sendung → läuft von vorne (wie Auto-Start bei Clips)
@@ -372,7 +372,8 @@ static void k3Tick() {
     bool need = on || gPvw.load() == src || (gRb.pending && gRb.which == src) || S.dirty || !S.drawn || (gK3Tick % 10) == 0 || S.state == 2;
     if (!need) continue;
     any = true;
-    k3Record(cl, *S.D, S.rt, S.ph, fi % S.rt.cbN, S.rt.blk[S.rt.cur], true, S.loop); S.drawn++; S.dirty = false; }
+    if (S.drawn < 2) logf("3D-Kulisse %d: zeichne (Bild %d, %dx%d, Block %d)", k, (int)S.drawn, S.rt.w, S.rt.h, S.rt.blk[S.rt.cur]);
+    k3Record(cl, *S.D, S.rt, S.ph, fi % S.rt.cbN, S.rt.blk[S.rt.cur], true, S.loop); S.drawn++; S.dirty = false; if (S.drawn <= 2) logf("3D-Kulisse %d: aufgezeichnet", k); }
   if (any) { cl->SetGraphicsRootSignature(rootSig); }   // die übrige Maschine zeichnet mit ihrer eigenen Wurzel-Signatur weiter
 }
 

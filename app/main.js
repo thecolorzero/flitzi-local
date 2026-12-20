@@ -222,7 +222,7 @@ async function latApply() { if (ENG.sock && HWS.outLat) await engRaw({ c: 'outla
 setInterval(async () => { if (!ENG.sock || LAT.busy) return; const r = await engRaw({ c: 'outs' }, 2500); if (!r || !r.ok) return; const now = Date.now();
   for (const o of r.list || []) { if (o.kind !== 'sdi') continue; const bad = (o.latMiss || 0) + (o.late || 0) + (o.dropped || 0), p = LAT.prev.get(o.win); LAT.prev.set(o.win, bad);
     if (p == null || bad <= p) continue; if (now - (LAT.lastMsg.get(o.win) || 0) < 15000) continue; LAT.lastMsg.set(o.win, now);
-    const msg = `SDI-Ausgang ${o.name || o.win}: In-to-Out-Latenz von ${o.lat} Bildern wird nicht gehalten (${bad - p} Bilder zu spät).`, hint = `Lösung: Einstellungen → Ausgänge → In-to-Out-Latenz auf ${Math.min(8, (o.lat || 3) + 1)} stellen oder „Latenz automatisch ermitteln“.`;
+    const msg = `SDI-Ausgang ${o.name || o.win}: In-to-Out-Latenz von ${o.lat} Bildern wird nicht gehalten (${bad - p} Bilder zu spät).`, hint = `Lösung: ⚙ Einstellungen → Hardware → In-to-Out-Latenz auf ${Math.min(8, (o.lat || 3) + 1)} stellen oder „Latenz automatisch ermitteln“.`;
     log(msg + ' ' + hint); engEvent({ t: 'latency', win: o.win, lat: o.lat, msg, hint }); } }, 2000);
 async function latAuto() {   // kleinsten Wert suchen, der sauber läuft (je Stufe 4 s messen)
   if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, error: 'Nur in der Vorbereitung – beim Messen kann ein Bild hängen.' };

@@ -24,6 +24,7 @@
 #include <array>
 #include <string>
 #include <functional>
+#include <memory>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -42,7 +43,7 @@ static void logf(const char* fmt, ...) { std::lock_guard<std::mutex> l(gLogM); i
   if (++gLogN % 200 == 0 && !gLogPath.empty() && _ftelli64(gLog) > (20ll << 20)) { fclose(gLog); std::wstring old = gLogPath + L".1"; _wremove(old.c_str()); _wrename(gLogPath.c_str(), old.c_str()); gLog = _wfopen(gLogPath.c_str(), L"a"); } }
 
 static const int SRC_BLACK = -1, SRC_BARS = 1000;
-struct Tex; static Tex* ndiTex(int src); static void ndiMix(int N, float (*vis)(int)); static void ndiAudio(const float* M, int N); static Tex* plTex(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
+struct Tex; static Tex* ndiTex(int src); static void ndiMix(int N, float (*vis)(int)); static void ndiAudio(const float* M, int N); static Tex* plTex(int src); static Tex* k3Tex(int src); static bool isK3(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
 static void jinMix(int N); static void scTick(int N); static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N); static void asioPush(const float* M, const float* Mon, int N); static void asioAux(int a, const float* X, int N);
 static const int FRAMES = 2;  // Bilder gleichzeitig in Arbeit
 
@@ -58,7 +59,8 @@ static std::string gGpuName; static bool gWarp = false; static IDXGIAdapter3* gA
 static int gW = 1920, gH = 1080, gFpsN = 50, gFpsD = 1;
 
 enum { SRV_NULL = 0, SRV_PGM = 1, SRV_PVW = 2, SRV_IN0 = 8 };
-static const int SRV_HEAP = 320, SRV_PLP0 = 256;   // 256–319: Player-Ebenen aus dem Videodekoder (je Player und Bild-Platz ein Paar Y/UV)       // Eingang i: SRV_IN0+2i = UYVY, +1 = RGB
+static const int SRV_HEAP = 464, SRV_PLP0 = 256;   // 320–463: 3D-Kulissen (k3d.h)
+   // 256–319: Player-Ebenen aus dem Videodekoder (je Player und Bild-Platz ein Paar Y/UV)       // Eingang i: SRV_IN0+2i = UYVY, +1 = RGB
 enum { RTV_PGM = 0, RTV_PVW = 1, RTV_IN0 = 4, RTV_WIN0 = 64 };      // Fenster: RTV_WIN0 + 4*slot + buffer
 static D3D12_CPU_DESCRIPTOR_HANDLE srvCpu(int i) { auto h = srvHeap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * srvInc; return h; }
 static D3D12_GPU_DESCRIPTOR_HANDLE srvGpu(int i) { auto h = srvHeap->GetGPUDescriptorHandleForHeapStart(); h.ptr += (UINT64)i * srvInc; return h; }
@@ -765,7 +767,8 @@ static void pipDraw(Tex& dst) {
 #define ENGS_W() (pgm.w)
 #define ENGS_H() (pgm.h)
 #include "gfx_gpu.h"
-static bool plIsSrc(int src) { return isPl(src) || isNdi(src); }   // Medien-Player und NDI-Eingänge: gleiche Wege überall
+#include "k3d.h"
+static bool plIsSrc(int src) { return isPl(src) || isNdi(src) || isK3(src); }   // + 3D-Kulissen   // Medien-Player und NDI-Eingänge: gleiche Wege überall
 static void takeTo(int to, int tr, double sec) {   // wie „take“: Preview → Program mit Übergang (läuft im Takt-Faden)
   int from = gPgm; gPvw = to; if (!tr || sec <= 0) { tOn = false; gPgm = to; } else { tFrom = from; tTo = to; tKind = tr; tDur = sec; tT0 = qnow(); tOn = true; } gPvw = from; }
 static void compose() {
@@ -849,7 +852,7 @@ static void renderLoop() {
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
     // Ton zuerst: Block gTick-1 gehört zu diesem Bild
-    uploadInputs(); inHist(); st(); gfxUpload(); st(); plTick(); st(); ndiTick(); st(); amixTick(); st(); compose(); fillKey(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); readbackRecord(); st();
+    uploadInputs(); inHist(); st(); gfxUpload(); st(); plTick(); k3Tick(); st(); ndiTick(); st(); amixTick(); st(); compose(); fillKey(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); readbackRecord(); st();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);
@@ -948,6 +951,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "jload" || c == "jcfg" || c == "jplay" || c == "jstop" || c == "jfade" || c == "jvol" || c == "jstate") return jinHandle(c, o);
   if (c == "screc" || c == "scplay" || c == "scstate" || c == "scdel") return scHandle(c, o);
   if (c == "ndilist" || c == "ndiin" || c == "ndiout" || c == "ndistate") return ndiHandle(c, o);
+  if (c.rfind("k3", 0) == 0) return k3Handle(c, o, reply);   // 3D-Kulisse (k3d.h)
   if (c.rfind("pl", 0) == 0 && (c == "pllist" || c == "plload" || c == "plplay" || c == "plpause" || c == "plcue" || c == "plseek" || c == "plset" || c == "plclose")) return plHandle(c, o, reply);
   if (c == "ovl") {   // Overlay-Ebene 0/1: src (Player, Eingang; -1 = aus), on, sec (Blende)
     int L = (int)jnum(o, "layer", 0); if (L < 0 || L > 1) return JW().b("ok", false).t("error", "layer 0–1").done(); double sec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.3)));
@@ -1024,7 +1028,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
         else { std::vector<uint8_t> rgba((size_t)W * H * 4); for (int y = 0; y < H; y++) memcpy(&rgba[(size_t)y * W * 4], p + (size_t)y * pitch, (size_t)W * 4); std::string s; b64(rgba.data(), rgba.size(), s); q.t("rgba", s); }
         reply(q.done()); }; });
     return ""; }  // Antwort kommt später
-  if (c == "quit") { scStopAll(); gRun = false; std::thread([] { Sleep(4000); logf("Beenden dauert zu lange – harter Ausstieg"); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return r.done(); }
+  if (c == "quit") { scStopAll(); k3Shutdown(); gRun = false; std::thread([] { Sleep(4000); logf("Beenden dauert zu lange – harter Ausstieg"); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return r.done(); }
   if (c == "crash") { logf("Absturztest auf Wunsch"); std::thread([] { Sleep(200); TerminateProcess(GetCurrentProcess(), 99); }).detach(); return r.done(); }
   return JW().b("ok", false).t("error", "unbekannt: " + c).done();
 }

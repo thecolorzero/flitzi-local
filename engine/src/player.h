@@ -302,7 +302,7 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
     P->hasImg = true;
   }
 }
-static Tex* plTex(int src) { if (src >= 4000 && src < 4008) return ndiTex(src);   /* NDI-Eingänge (ndi.h) */ Player* P = plOf(src); return P && P->hasImg && P->rgb.r ? &P->rgb : nullptr; }
+static Tex* plTex(int src) { if (isK3(src)) return k3Tex(src); if (src >= 4000 && src < 4008) return ndiTex(src);   /* NDI-Eingänge (ndi.h) */ Player* P = plOf(src); return P && P->hasImg && P->rgb.r ? &P->rgb : nullptr; }
 
 /* ---------- Ton der Player in die Summe (aus amixTick, gleicher Block) ---------- */
 static void plMix(float* M, int N) {
@@ -324,7 +324,7 @@ static void ovlDraw(Tex& dst, bool topPass) {   // zweimal pro Bild: unter der G
   std::lock_guard<std::mutex> l(gOvlM);
   for (Ovl& O : gOvl) { if (!topPass) { float st = (float)(dt * O.rate); O.a = O.want > O.a ? std::min(O.want, O.a + st) : std::max(O.want, O.a - st); }
     if (O.top != topPass || O.a <= 0.001f || O.src == SRC_BLACK) continue;
-    Tex* T = isPl(O.src) ? plTex(O.src) : nullptr; if (!T && O.src >= 0 && O.src < (int)gIn.size() && gIn[O.src]->hasImg) T = &gIn[O.src]->rgb; if (!T) continue;
+    Tex* T = isPl(O.src) || isK3(O.src) ? plTex(O.src) : nullptr;   // Clips und 3D-Kulissen als Ebene if (!T && O.src >= 0 && O.src < (int)gIn.size() && gIn[O.src]->hasImg) T = &gIn[O.src]->rgb; if (!T) continue;
     float x, y, w, h; fit(T->w, T->h, dst.w, dst.h, x, y, w, h); draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, x, y, w, h, O.a, -1, 0); }
 }
 

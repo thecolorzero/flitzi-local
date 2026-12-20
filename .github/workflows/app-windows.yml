@@ -121,6 +121,10 @@ jobs:
         working-directory: engine
         shell: pwsh
         run: node test/jingle-test.js
+      - name: 3D-Kulisse in der Maschine (laden, Licht, Schatten, Schnitt, neu laden, als Video rechnen)
+        working-directory: engine
+        shell: pwsh
+        run: node test/k3d-test.js "$env:RUNNER_TEMP\ff\bin\ffmpeg.exe"
       - name: Dauertest (12 Minuten Dauerlast, Leck-Prüfung für Speicher, Handles, VRAM)
         working-directory: engine
         shell: pwsh

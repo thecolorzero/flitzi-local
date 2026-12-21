@@ -36,7 +36,7 @@ function png(w, h, rgb) {   // einfarbiges PNG als base64 (Folienbild)
   P = await px(3001, row); ok(P.some(p => p[0] > 200 && p[1] < 120 && p[2] < 120), 'Überzogen: Ziffern rot');
   // Nachricht → oranger Balken
   await call({ c: 'view', k: 1, msg: 'Noch 5 Minuten' }); await sleep(3600);
-  const mb = (await px(3001, [0.02, 0.18]))[0] || [0, 0, 0]; ok(mb[0] > 200 && mb[1] > 120 && mb[1] < 190 && mb[2] < 100, 'Nachricht als oranger Balken (' + mb + ')');
+  const mb = (await px(3001, [0.02, 0.88]))[0] || [0, 0, 0]; ok(mb[0] > 200 && mb[1] > 120 && mb[1] < 190 && mb[2] < 100, 'Nachricht als oranger Balken (' + mb + ')');
 
   // 2 Folien + Redezeit: Folienbild grün
   r = await call({ c: 'view', k: 2, dur: 300, el: 0, run: 1, vis: 1, slideNo: 'Folie 1 / 3', img: 'data:image/png;base64,' + png(160, 90, [20, 200, 60]) });

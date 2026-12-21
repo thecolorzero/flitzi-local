@@ -84,8 +84,8 @@ static bool viewPaint(View& V, int W, int H, double now) {
     if (V.tmVis && V.dur > 0) vText(dc, V.lbl, 0, H * 22 / 100, W, H / 16, H / 30, FW_BOLD, MU, DT_CENTER | DT_SINGLELINE);
     vText(dc, T, 0, H * 26 / 100, W, H * 44 / 100, H * 40 / 100, FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
     if (V.tmVis && V.dur > 0) bar(W * 15 / 100, H * 73 / 100, W * 70 / 100, H / 80);
-    if (!V.next.empty()) { vText(dc, L"DANACH", W / 30, H * 84 / 100, W / 4, H / 20, H / 32, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, V.next, W / 30, H * 84 / 100 + H / 22, W * 9 / 10, H / 14, H / 22, FW_SEMIBOLD, TX, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS); }
-    msgBox(0, H * 11 / 100, W, H * 14 / 100); }
+    if (!V.msg.empty()) msgBox(0, H * 80 / 100, W, H * 16 / 100);   // Nachricht unten statt „Danach“ – Jetzt-Zeile und Zeit bleiben frei
+    else if (!V.next.empty()) { vText(dc, L"DANACH", W / 30, H * 84 / 100, W / 4, H / 20, H / 32, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, V.next, W / 30, H * 84 / 100 + H / 22, W * 9 / 10, H / 14, H / 22, FW_SEMIBOLD, TX, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS); } }
   else if (V.kind == 2) {   // Folien + Redezeit
     const int sx = W / 40, sy = H / 22, sW = W * 74 / 100, sH = H - 2 * sy;
     vFill(dc, sx, sy, sW, sH, RGB(0, 0, 0));

@@ -307,7 +307,7 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c; if (
   else if (c === 'master') { const id = cmd._orig || cmd.id; for (const [k, w] of ENGS.wins) w.master = k === id; for (const [k, w] of ENGS.dls) w.master = k === id; }
   else if (c === 'lut') { if (cmd.file) ENGS.lut.set(cmd.i, { file: cmd.file, mix: cmd.mix }); else ENGS.lut.delete(cmd.i); }
   else if (c === 'open') ENGS.inputs.add(cmd.i); else if (c === 'close') ENGS.inputs.delete(cmd.i);
-  else if (c === 'win') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.wins.set(res.win, { mon: cmd.mon, which: cmd.which, master: !!cmd.master }); ENGS.map.set(res.win, res.win); }
+  else if (c === 'win') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } for (const [k, w] of ENGS.wins) if (w.mon === cmd.mon) ENGS.wins.delete(k);   /* ein Monitor = ein Ausgang */ ENGS.wins.set(res.win, Object.assign({ mon: cmd.mon, which: cmd.which, master: !!cmd.master }, cmd.w ? { w: cmd.w, h: cmd.h, hz: cmd.hz } : {})); ENGS.map.set(res.win, res.win); }
   else if (c === 'winclose') ENGS.wins.delete(cmd._orig || cmd.id);
   else if (c === 'map' && cmd.win != null) { const id = cmd._orig || cmd.win, w = ENGS.wins.get(id) || ENGS.dls.get(id); if (w) w.crop = { x: cmd.x, y: cmd.y, w: cmd.w, h: cmd.h, mode: cmd.mode | 0 }; }   // Feed-Mapping: Ausschnitt merken
   else if (c === 'state') { ENGS.pgm = res.program; ENGS.pvw = res.preview; }
@@ -330,7 +330,7 @@ async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle 
   await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); await latApply().catch(() => {}); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }
   for (const [i, x] of ENGS.lut) await engRaw({ c: 'lut', i, file: x.file, mix: x.mix });
   if (Object.keys(ATON.g).length) await engRaw(Object.assign({ c: 'audio' }, ATON.g)); await notPush().catch(() => {});
-  for (const [orig, w] of ENGS.wins) { const r = await engRaw({ c: 'win', mon: w.mon, which: w.which, master: w.master }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); if (w.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, w.crop)); } }
+  const seenMon = new Set(); for (const [orig, w] of [...ENGS.wins].reverse()) { if (seenMon.has(w.mon)) { ENGS.wins.delete(orig); continue; } seenMon.add(w.mon); const r = await engRaw(Object.assign({ c: 'win', mon: w.mon, which: w.which, master: w.master }, w.w ? { w: w.w, h: w.h, hz: w.hz } : {})); if (r && r.ok) { ENGS.map.set(orig, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); if (w.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, w.crop)); } }
   for (const [orig, d] of ENGS.dls) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0 }); if (r && r.ok) { ENGS.map.set(orig, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); if (d.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, d.crop)); } }
   if (ENGS.pgm != null) await engRaw({ c: 'cut', src: ENGS.pgm }); for (const p of Object.values(ENGS.pip || {})) await engRaw(p); if (ENGS.pvw != null) await engRaw({ c: 'pvw', src: ENGS.pvw });
   await plRestore();
@@ -619,6 +619,26 @@ ipcMain.handle('fz-eng-has', () => !!engExe());
 ipcMain.handle('fz-media-save', async (e, a) => { try { const crypto = require('crypto'); const buf = Buffer.from(a.data); const h = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
   const ext = (String(a.name || '').match(/\.[a-z0-9]{1,5}$/i) || [''])[0].toLowerCase() || '.bin'; const dir = path.join(app.getPath('userData'), 'medien'); fs.mkdirSync(dir, { recursive: true });
   const f = path.join(dir, h + ext); if (!fs.existsSync(f) || fs.statSync(f).size !== buf.length) fs.writeFileSync(f, buf); return { ok: true, path: f }; } catch (err) { return { ok: false, error: err.message }; } });
+/* PowerPoint → PDF für die Folien: zuerst PowerPoint selbst (Schriften und Layout exakt wie beim Redner), sonst LibreOffice (kostenlos).
+   Ergebnis liegt in userData/medien/folien und wird als Bytes zurückgegeben. Die Originaldatei wird nur gelesen. */
+ipcMain.handle('fz-pptx', async (e, a) => {
+  const src = path.resolve(String(a && a.file || '')); if (!/\.(pptx?|odp|key)$/i.test(src) || !fs.existsSync(src)) return { ok: false, error: 'Datei nicht gefunden' };
+  const outDir = path.join(app.getPath('userData'), 'medien', 'folien'); fs.mkdirSync(outDir, { recursive: true });
+  const base = path.basename(src).replace(/\.[^.]+$/, '').replace(/[^\w\- äöüÄÖÜß().]/g, '_').slice(0, 80) || 'praesentation'; const out = path.join(outDir, base + '-' + Date.now().toString(36) + '.pdf');
+  const run = (exe, args, ms) => new Promise(ok => { const p = require('child_process').execFile(exe, args, { windowsHide: true, timeout: ms }, (err, so, se) => ok({ err, so: String(so || ''), se: String(se || '') })); });
+  let how = '';
+  if (process.platform === 'win32' && !/\.key$/i.test(src)) {   // PowerPoint über COM (nur lesen, ohne Fenster)
+    const q = x => "'" + String(x).replace(/'/g, "''") + "'";
+    const ps = `$ErrorActionPreference='Stop'; $pp=New-Object -ComObject PowerPoint.Application; try { $p=$pp.Presentations.Open(${q(src)}, -1, 0, 0); $p.SaveAs(${q(out)}, 32); $p.Close() } finally { $pp.Quit() }`;
+    const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], 180000);
+    if (fs.existsSync(out)) how = 'PowerPoint'; else log('PowerPoint-Umwandlung ging nicht:', (r.se || (r.err && r.err.message) || '').slice(0, 200)); }
+  if (!how) {   // LibreOffice
+    const cands = [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean).map(d => path.join(d, 'LibreOffice', 'program', 'soffice.exe')).concat(['/usr/bin/soffice', '/Applications/LibreOffice.app/Contents/MacOS/soffice']);
+    const so = cands.find(f => { try { return fs.existsSync(f); } catch (x) { return false; } });
+    if (so) { const tmp = fs.mkdtempSync(path.join(app.getPath('temp'), 'fz-pptx-')); await run(so, ['--headless', '--convert-to', 'pdf', '--outdir', tmp, src], 180000);
+      const f = fs.readdirSync(tmp).find(x => /\.pdf$/i.test(x)); if (f) { fs.copyFileSync(path.join(tmp, f), out); how = 'LibreOffice'; } try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (x) {} } }
+  if (!how) return { ok: false, error: 'Weder PowerPoint noch LibreOffice gefunden', need: true };
+  log('Folien umgewandelt mit', how, '→', path.basename(out)); return { ok: true, how, file: out, name: base + '.pdf', data: fs.readFileSync(out) }; });
 ipcMain.handle('fz-media-read', (e, f) => { try { const dir = path.join(app.getPath('userData'), 'medien'), p = path.resolve(String(f || ''));
   if (!p.toLowerCase().startsWith(dir.toLowerCase() + path.sep)) return { ok: false, error: 'Nur Dateien aus dem Medien-Ordner' }; const st = fs.statSync(p); if (st.size > 300e6) return { ok: false, error: 'Datei zu groß' };
   return { ok: true, data: fs.readFileSync(p) }; } catch (x) { return { ok: false, error: x.message }; } });

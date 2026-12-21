@@ -558,7 +558,7 @@ class RbFrame : public IDeckLinkVideoFrame {
  private: std::atomic<ULONG> ref_{1};
 };
 struct DlOut {
-  std::vector<RbFrame*> rbf; RbFrame* slotF[FRAMES] = {}; UINT64 slotFv[FRAMES] = {}; RbFrame* lastSent = nullptr; bool zc = false; std::atomic<uint64_t> under{0}, latMiss{0}, adjust{0}; int prevLat = 0;
+  std::vector<RbFrame*> rbf; RbFrame* slotF[FRAMES] = {}; UINT64 slotFv[FRAMES] = {}; RbFrame* lastSent = nullptr; bool zc = false; std::atomic<uint64_t> under{0}, latMiss{0}, adjust{0}, resync{0}; int prevLat = 0;
   Crop crop; DOut dly; bool aOn = false; int64_t rbTick[FRAMES] = {}; std::vector<int32_t> abuf; int id = 0, dev = 0, delay = 0, src = 0; bool master = false, dead = false; IDeckLinkOutput* out = nullptr; IDeckLinkStatus* st = nullptr; OutCb* cb = nullptr; std::string name, mode;
   std::mutex m; std::vector<IDeckLinkMutableVideoFrame*> free; HANDLE tick = nullptr; BMDTimeValue dur = 1000, next = 0; BMDTimeScale scale = 50000;
   std::atomic<uint64_t> late{0}, dropped{0}, done{0}; Tex uyvy; ID3D12Resource* rb[FRAMES] = {}; UINT pitch = 0; bool rbFull[FRAMES] = {}; int w = 0, h = 0; bool v210 = false; UINT rowB = 0; int texW = 0;
@@ -699,6 +699,9 @@ static void dlSend() {   // fertige Bilder (Grafikkarte durch) an die Karte – 
     for (int oi = 0; oi < FRAMES; oi++) { int k = ord[oi]; RbFrame* F = O->slotF[k]; if (!F || O->slotFv[k] > done) continue; O->slotF[k] = nullptr;
       std::lock_guard<std::mutex> sl(O->sm); const int lat = gOutLat;
       unsigned int buf = 0; O->out->GetBufferedVideoFrameCount(&buf);
+      if (buf > 0) { BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp);   // Karte läuft, aber unsere Zeitmarken liegen schon in der Vergangenheit
+        if (O->next < hw + O->dur) { O->latMiss++; O->resync++; O->next = hw + O->dur * lat;          // (z. B. nach Wechsel des Taktgebers): neu ausrichten statt jedes Bild zu spät zu senden
+          static thread_local ULONGLONG lastR = 0; ULONGLONG nm = GetTickCount64(); if (nm - lastR > 5000) { lastR = nm; logf("SDI %s neu ausgerichtet (Zeitmarke lag hinter der Karte, Latenz %d)", O->name.c_str(), lat); } } }
       if (buf == 0) { O->under++; O->latMiss++; BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp);
         static thread_local ULONGLONG lastLog = 0; ULONGLONG nowMs = GetTickCount64(); if (nowMs - lastLog > 5000) { lastLog = nowMs;   // Diagnose für den 3090-Test: warum leert die Karte jedes Bild?
           logf("SDI-Diagnose %s: Karte leer, hw=%lld next=%lld dur=%lld scale=%lld lat=%d speed=%.2f late=%llu dropped=%llu under=%llu direkt=%d sync=%d", O->name.c_str(), (long long)hw, (long long)O->next, (long long)O->dur, (long long)O->scale, lat, sp, (unsigned long long)O->late.load(), (unsigned long long)O->dropped.load(), (unsigned long long)O->under.load(), (int)O->zc, (int)O->master); }
@@ -1144,7 +1147,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   std::string c = jstr(o, "c"); JW r; r.b("ok", true);
   if (c == "hello") { r.t("version", FZ_VERSION).b("player", ffAvailable()).t("gpu", gGpuName).b("warp", gWarp).n("inputs", (double)gIn.size()).t("luid", std::to_string((long)gLuid.HighPart) + "," + std::to_string((unsigned long)gLuid.LowPart)).n("vendor", gGpuVen).n("device", gGpuDev).n("vramMB", gVramTotalMB); return r.done(); }
   if (c == "adapters") return r.k("list").raw(adapterList()).done();
-  if (c == "inputs") { std::string a = "["; for (size_t i = 0; i < gIn.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", gIn[i]->name).done(); } return r.k("list").raw(a + "]").done(); }
+  if (c == "inputs") { std::string a = "["; for (size_t i = 0; i < gIn.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("open", gIn[i]->open).b("sig", gIn[i]->open && gIn[i]->hasImg).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "open") { int i = (int)jnum(o, "i", -1); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
     post([&] { e = openInput(i); std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); }); std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; });
     if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.done(); }
@@ -1280,7 +1283,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "luts") { std::string a = "["; for (int k = 0; k < LUT_N; k++) { const Lut& L = gLut[k]; if (!L.on && L.err.empty()) continue; if (a.size() > 1) a += ","; a += JW().n("i", k == LUT_PGM ? -1 : k).t("file", L.file).n("size", L.n).n("mix", L.mix).t("error", L.err).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "indelay") { int i = (int)jnum(o, "i", -1); double ms = jnum(o, "ms", 0), per = 1000.0 * gFpsD / gFpsN; int fr = std::max(0, std::min(dlyMaxFrames(), (int)std::lround(ms / per)));
     if (i < 0 || i >= (int)gIn.size() || i > 15) return JW().b("ok", false).t("error", "Eingang gibt es nicht").done(); gIn[i]->delay = fr; return r.n("frames", fr).n("ms", fr * per).n("max", dlyMaxFrames() * per).done(); }
-  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = sr0 >= 100 && sr0 < 200 ? sr0 : std::max(0, std::min(3, sr0)); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
+  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 8) ? sr0 : std::max(0, std::min(3, sr0)); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
   if (c == "gfx") {   // Grafik-Ebene an/aus, Deckkraft; Antwort: Name der Grafik-Pipe
     if (o.count("on")) gG.on = jnum(o, "on", 0) != 0; if (o.count("alpha")) gG.alpha = (float)std::max(0.0, std::min(1.0, jnum(o, "alpha", 1)));
     if (o.count("clear")) { gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true); gGG.on = false; std::lock_guard<std::mutex> l(gGG.m); gGG.latest = gGG.drawn = -1; }

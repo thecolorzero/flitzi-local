@@ -53,6 +53,7 @@ contextBridge.exposeInMainWorld('fzApp', {
   prores: { open: o => ipcRenderer.invoke('fz-prores', Object.assign({ op: 'open' }, o)), frame: (id, data) => ipcRenderer.invoke('fz-prores', { op: 'frame', id, data }), close: id => ipcRenderer.invoke('fz-prores', { op: 'close', id }), cancel: id => ipcRenderer.invoke('fz-prores', { op: 'cancel', id }), show: f => ipcRenderer.invoke('fz-show-file', String(f || '')) },
   info: () => ipcRenderer.invoke('fz-info'),
   ident: L => ipcRenderer.invoke('fz-ident', L),
+  pptx: file => ipcRenderer.invoke('fz-pptx', { file: String(file || '') }),
   /* Updates: info/check/download/install/versions; check({v:'2.2.0'}) = auf diese Version zurück */
   upd: { call: c => ipcRenderer.invoke('fz-upd', Object.assign({}, c)), on: cb => { const f = (e, x) => cb(x); ipcRenderer.on('fz-upd', f); return () => ipcRenderer.removeListener('fz-upd', f); } },
   placeOut: (name, pos) => ipcRenderer.send('fz-place', { name: String(name), pos: Object.assign({}, pos) })
@@ -64,7 +65,7 @@ contextBridge.exposeInMainWorld('fzApp', {
 window.addEventListener('beforeunload', () => {
   try { DL.closeAll(); } catch (e) {} try { PTZ.closeAll(); } catch (e) {}
   if (IS_CHILD) return;
-  try { ENG && ENG.stop(); } catch (e) {} try { ENG && ENG.resetAllDisplayModes(); } catch (e) {}
+  try { ENG && ENG.stop(); } catch (e) {}   // Monitor-Formate NICHT zurückstellen: Strg+R lädt nur die Regie neu, die Ausgänge laufen weiter. Beim Beenden stellt Windows selbst zurück (CDS_FULLSCREEN).
 });
 
 /* In der Seite: enumerateDevices/getUserMedia um die DeckLink-Eingänge erweitern */

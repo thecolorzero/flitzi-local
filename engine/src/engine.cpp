@@ -566,7 +566,7 @@ HRESULT OutCb::ScheduledFrameCompleted(IDeckLinkVideoFrame* f, BMDOutputFrameCom
   bool mine = false; for (RbFrame* F : o_->rbf) if (static_cast<IDeckLinkVideoFrame*>(F) == f) { F->state = 0; mine = true; break; }   // unser Lesepuffer: wieder frei
   if (!mine) { std::lock_guard<std::mutex> l(o_->m); o_->free.push_back((IDeckLinkMutableVideoFrame*)f); } if (o_->tick) ReleaseSemaphore(o_->tick, 1, nullptr); return S_OK;
 }
-static std::map<int, DlOut*> gDl;
+static std::map<int, DlOut*> gDl; static std::atomic<bool> gIdentRun{false};
 static BMDDisplayMode modeFor(int w, int h, int fpsN, int fpsD, bool inter) {
   double f = (double)fpsN / fpsD;
   if (w == 3840) return f > 49 ? bmdMode4K2160p50 : bmdMode4K2160p25;
@@ -600,10 +600,11 @@ static void dlPool(DlOut* O, int need) {   // Lesepuffer = Bilder für die Karte
 static std::string dlOpen(DlOut* O) {
   if (O->dev < 0 || O->dev >= (int)gIn.size()) return "Anschluss gibt es nicht";
   if (gIn[O->dev]->open) return "Anschluss ist gerade als Eingang offen";
+  if (gIdentRun) return "„Ausgänge erkennen“ läuft noch – in ein paar Sekunden nochmal";
   if (gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&O->out) != S_OK || !O->out) return "Anschluss kann nicht ausgeben (Desktop Video Setup: als Ausgang einstellen)";
   gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkStatus, (void**)&O->st);
   BMDDisplayMode md = modeFor(gW, gH, gFpsN, gFpsD, gInter);
-  if (O->out->EnableVideoOutput(md, bmdVideoOutputFlagDefault) != S_OK) { rel(O->out); rel(O->st); return "Format wird von diesem Ausgang nicht unterstützt"; }
+  if (O->out->EnableVideoOutput(md, bmdVideoOutputFlagDefault) != S_OK) { rel(O->out); rel(O->st); return "Format geht auf diesem Anschluss nicht – meist ist er im Kartenprofil (Desktop Video Setup) ein Eingang. „Ausgänge erkennen“ zeigt, welche ausgeben können"; }
   O->w = gW; O->h = gH; O->scale = (BMDTimeScale)gFpsN * 1000; O->dur = (BMDTimeValue)gFpsD * 1000;
   O->v210 = gBits >= 10; O->rowB = O->v210 ? (UINT)((gW + 47) / 48) * 128 : (UINT)gW * 2;
   for (int k = 0; k < 6; k++) { IDeckLinkMutableVideoFrame* f = nullptr; if (O->out->CreateVideoFrame(gW, gH, (int32_t)O->rowB, O->v210 ? bmdFormat10BitYUV : bmdFormat8BitYUV, bmdFrameFlagDefault, &f) == S_OK) { void* p = nullptr; f->GetBytes(&p);
@@ -642,6 +643,46 @@ static void dlRecord() {
     D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = F->rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint.Footprint = {O->v210 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)O->texW, (UINT)O->h, 1, O->pitch};
     cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); O->slotF[fi] = F; O->slotFv[fi] = fenceVal + 1; O->rbTick[fi] = gTick - 1; }
 }
+// ---- Ausgänge erkennen: jedes freie SDI zeigt kurz ein Testbild mit seiner Nummer (wie „Identify“ in Desktop Video Setup) ----
+static void identDraw(uint8_t* d, int w, int h, int rowB, int n, const std::string& name, COLORREF col, const wchar_t* fmt) {
+  HDC dc = CreateCompatibleDC(nullptr); BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+  void* px = nullptr; HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &px, nullptr, 0); if (!bm || !px) { DeleteDC(dc); return; } HGDIOBJ ob = SelectObject(dc, bm);
+  RECT r = {0, 0, w, h}; HBRUSH b = CreateSolidBrush(col); FillRect(dc, &r, b); DeleteObject(b);
+  HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255)); for (int t = 0; t < h / 60; t++) { RECT e = {t, t, w - t, h - t}; FrameRect(dc, &e, wb); } DeleteObject(wb);   // weißer Rand: Bild nicht beschnitten?
+  SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
+  wchar_t big[32]; swprintf(big, 32, L"SDI %d", n);
+  HFONT f1 = CreateFontW(-(h * 40 / 100), 0, 0, 0, FW_HEAVY, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI"); HGDIOBJ of = SelectObject(dc, f1);
+  RECT r1 = {0, h * 14 / 100, w, h * 64 / 100}; DrawTextW(dc, big, -1, &r1, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  HFONT f2 = CreateFontW(-(h * 6 / 100), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI"); SelectObject(dc, f2);
+  int wl = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0); std::wstring wn(wl > 0 ? wl : 1, 0); MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, &wn[0], wl); wn.resize(wcslen(wn.c_str()));
+  std::wstring l2 = wn + L"  ·  " + fmt; RECT r2 = {0, h * 66 / 100, w, h * 76 / 100}; DrawTextW(dc, l2.c_str(), -1, &r2, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  RECT r3 = {0, h * 78 / 100, w, h * 86 / 100}; DrawTextW(dc, L"Flitzi Local · Ausgänge erkennen", -1, &r3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  SelectObject(dc, of); DeleteObject(f1); DeleteObject(f2); GdiFlush();
+  const uint8_t* s = (const uint8_t*)px;   // BGRA → UYVY (BT.709, begrenzter Bereich)
+  for (int y = 0; y < h; y++) { const uint8_t* a = s + (size_t)y * w * 4; uint8_t* o = d + (size_t)y * rowB;
+    for (int x = 0; x + 1 < w; x += 2) { double R0 = a[x * 4 + 2], G0 = a[x * 4 + 1], B0 = a[x * 4], R1 = a[x * 4 + 6], G1 = a[x * 4 + 5], B1 = a[x * 4 + 4];
+      auto Y = [](double R, double G, double B) { return (uint8_t)std::lround(16 + 0.1826 * R + 0.6142 * G + 0.0620 * B); };
+      double R = (R0 + R1) / 2, G = (G0 + G1) / 2, B = (B0 + B1) / 2;
+      o[x * 2] = (uint8_t)std::lround(128 - 0.1006 * R - 0.3386 * G + 0.4392 * B); o[x * 2 + 1] = Y(R0, G0, B0); o[x * 2 + 2] = (uint8_t)std::lround(128 + 0.4392 * R - 0.3989 * G - 0.0403 * B); o[x * 2 + 3] = Y(R1, G1, B1); } }
+  SelectObject(dc, ob); DeleteObject(bm); DeleteDC(dc); }
+static std::string dlIdent(int secs) {
+  if (gIdentRun.exchange(true)) return "[]";
+  static const COLORREF C[8] = {RGB(200, 40, 40), RGB(30, 120, 220), RGB(30, 160, 80), RGB(220, 140, 20), RGB(140, 60, 200), RGB(20, 160, 170), RGB(210, 60, 140), RGB(110, 110, 120)};
+  std::set<int> used; for (auto& kv : gDl) if (!kv.second->dead) used.insert(kv.second->dev);
+  struct On { IDeckLinkOutput* o; IDeckLinkMutableVideoFrame* f; }; std::vector<On> on; std::string a = "["; bool first = true;
+  struct Md { BMDDisplayMode m; const wchar_t* t; int w, h; }; const Md tryM[] = {{modeFor(gW, gH, gFpsN, gFpsD, gInter), L"wie Projekt", gW, gH}, {bmdModeHD1080p50, L"1080p50", 1920, 1080}, {bmdModeHD1080i50, L"1080i50", 1920, 1080}, {bmdModeHD720p50, L"720p50", 1280, 720}};
+  for (size_t i = 0; i < gIn.size(); i++) { std::string st = "ok", fm;
+    if (gIn[i]->open) st = "eingang"; else if (used.count((int)i)) st = "belegt";
+    IDeckLinkOutput* o = nullptr; if (st == "ok" && (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) != S_OK || !o)) { st = "nur-eingang"; o = nullptr; }
+    if (o) { const Md* ok = nullptr; for (const Md& m : tryM) if (o->EnableVideoOutput(m.m, bmdVideoOutputFlagDefault) == S_OK) { ok = &m; break; }
+      if (!ok) { st = "nur-eingang"; o->Release(); o = nullptr; }
+      else { IDeckLinkMutableVideoFrame* f = nullptr; int rb = ok->w * 2;
+        if (o->CreateVideoFrame(ok->w, ok->h, rb, bmdFormat8BitYUV, bmdFrameFlagDefault, &f) == S_OK && f) { void* p = nullptr; f->GetBytes(&p); identDraw((uint8_t*)p, ok->w, ok->h, rb, (int)i + 1, gIn[i]->name, C[i % 8], ok->t); o->DisplayVideoFrameSync(f); on.push_back({o, f}); fm = narrow(ok->t); }
+        else { st = "fehler"; o->DisableVideoOutput(); o->Release(); o = nullptr; } } }
+    if (!first) a += ","; first = false; a += JW().n("i", (double)i).t("name", gIn[i]->name).t("st", st).t("fmt", fm).done(); }
+  logf("Ausgänge erkennen: %d SDI zeigen ihre Nummer für %d s", (int)on.size(), secs);
+  std::thread([on, secs] { Sleep((DWORD)secs * 1000); for (auto& x : on) { x.o->DisableVideoOutput(); x.f->Release(); x.o->Release(); } gIdentRun = false; }).detach();
+  return a + "]"; }
 static void dlSchedOne(DlOut* O, IDeckLinkVideoFrame* f, int64_t atick) {   // ein Bild (und den Ton dazu) an die Karte
   HRESULT hr = O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
   if (O->aOn) { const ABlk* B = O->src == 3 ? nullptr : aBlk(atick - (O->src == 0 ? O->delay : 0)); unsigned n = B ? (unsigned)(B->s.size() / 2) : (unsigned)std::lround(48000.0 * O->dur / O->scale);
@@ -1176,6 +1217,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (ms) { for (auto& kv : gWins) kv.second->master = false; for (auto& kv : gDl) kv.second->master = false; } W->master = ms; std::string e; if (!winOpen(W, e)) { logf("%s", e.c_str()); delete W; return; } gWins[id] = W; });
     return r.n("win", id).done(); }
   if (c == "outlat") { if (o.count("lat")) { int v = (int)jnum(o, "lat", 3); gOutLat = std::max(1, std::min(8, v)); logf("In-to-Out-Latenz SDI: %d Bilder", (int)gOutLat); } return r.n("lat", gOutLat).done(); }
+  if (c == "dlident") { int sec = std::max(3, std::min(60, (int)jnum(o, "sec", 15))); return r.k("list").raw(dlIdent(sec)).done(); }
   if (c == "dlouts") { std::string a = "["; bool f = true; for (size_t i = 0; i < gIn.size(); i++) { IDeckLinkOutput* o = nullptr; if (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) == S_OK && o) { o->Release(); if (!f) a += ","; f = false; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("busyIn", gIn[i]->open).done(); } } return r.k("list").raw(a + "]").done(); }
   if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = std::max(0, std::min(3, (int)jnum(o, "src", 0))); bool ms = jnum(o, "master", 0) != 0; int id = ++gWinId; std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
     post([&] { DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; } gDl[id] = O; } else delete O; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });

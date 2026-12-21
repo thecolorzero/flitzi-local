@@ -184,6 +184,7 @@ static void viewThreadStart() {
 
 static std::string viewCmd(const JObj& o) {   // {"c":"view","k":1..4, Texte, Redezeit, "img": Folie als base64}
   int k = (int)jnum(o, "k", 0); if (k < 1 || k > 6) return JW().b("ok", false).t("error", "Ansicht gibt es nicht").done();
+  View& V = gView[k]; if (jnum(o, "off", 0) != 0) { std::lock_guard<std::mutex> l(V.m); V.used = false; return JW().b("ok", true).n("src", SRC_VIEW0 + k).b("off", true).done(); }   // von keinem Ausgang gezeigt: nicht mehr rechnen
   View& V = gView[k]; std::vector<uint8_t> img; int iw = 0, ih = 0; bool hasImg = o.count("img") > 0, imgOk = false;
   if (hasImg) { std::vector<uint8_t> raw; std::string s = jstr(o, "img"); if (s.empty()) imgOk = true; else if (unb64(s, raw)) imgOk = wicDecode(raw, img, iw, ih); }
   { std::lock_guard<std::mutex> l(V.m); V.used = true; V.kind = k >= 5 ? 5 : k;

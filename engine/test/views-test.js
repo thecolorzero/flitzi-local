@@ -84,6 +84,8 @@ function png(w, h, rgb) {   // einfarbiges PNG als base64 (Folienbild)
   await call({ c: 'pvw', src: 3001 }); await call({ c: 'take', tr: 0, sec: 0 }); await sleep(400);
   P = await px(-1, row); ok(P.some(p => bright(p) > 200), 'Ansicht ist eine normale Quelle (im Programm sichtbar)');
 
+  // Nicht gezeigte Ansichten abschalten (spart Rechenzeit; WARP im Test ist langsam)
+  for (const k of [2, 3, 4, 5, 6]) await call({ c: 'view', k, off: 1 }); await call({ c: 'mv', on: 0 }); await sleep(500);
   // Vorschaubilder für die Regie: Programm 25 Bilder/s groß, Ansicht 5 Bilder/s klein
   await call({ c: 'pvset', l: [-1, 25, 1, 3002, 5, 0] }); await sleep(2200);
   let seq = 0, got = { '-1': 0, '3002': 0 }; const t0 = Date.now();

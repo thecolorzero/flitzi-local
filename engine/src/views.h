@@ -1,0 +1,214 @@
+// views.h – Teil der Videomaschine (wird in engine.cpp eingebunden)
+//
+// 1) Ansichten: Bühne (Redezeit groß), Folien + Redezeit, Programm + Redezeit, Moderation.
+//    Die Maschine rechnet sie selbst (GDI → Textur → eigenes Bild in Projektgröße) und gibt sie auf jeden
+//    Ausgang (Monitor, SDI) wie ein Sendesignal. Die Regie schickt nur Daten (Texte, Redezeit mit Startpunkt,
+//    Folienbild beim Wechsel); die Redezeit zählt die Maschine selbst weiter, auch wenn die Regie hängt.
+//    Quelle für Ausgänge: SRC_VIEW0 + Nummer (1 Redezeit, 2 Folien, 3 Programm + Redezeit, 4 Moderation).
+//
+// 2) Vorschaubilder für die Regie: kleine JPEGs von Programm, Vorschau und Eingängen, mit fester Bildrate
+//    (Programm/Vorschau bis 25 Bilder/s, Kacheln 5 Bilder/s). Eigene Lesepuffer je Quelle (kein Warten
+//    auf einen gemeinsamen Puffer), JPEG im eigenen Faden – der Bildtakt wartet nie darauf.
+#include <wincodec.h>
+#pragma comment(lib, "windowscodecs.lib")
+
+static const int VIEW_N = 8, RTV_VIEW0 = 384, PV_N = 24, RTV_PV0 = 400;
+
+static std::wstring w8(const std::string& s) { if (s.empty()) return L""; int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0); std::wstring w(n > 0 ? n : 0, 0); if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n); return w; }
+
+/* ---------- WIC: JPEG lesen und schreiben ---------- */
+static IWICImagingFactory* wicFac() { static thread_local IWICImagingFactory* f = nullptr; if (!f) { CoInitializeEx(nullptr, COINIT_MULTITHREADED); CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)); } return f; }
+static bool wicDecode(const std::vector<uint8_t>& in, std::vector<uint8_t>& bgra, int& w, int& h) {   // beliebiges Bild (PNG/JPEG) → BGRA
+  IWICImagingFactory* F = wicFac(); if (!F || in.empty()) return false; IWICStream* st = nullptr; IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* cv = nullptr; bool ok = false;
+  if (SUCCEEDED(F->CreateStream(&st)) && SUCCEEDED(st->InitializeFromMemory((BYTE*)in.data(), (DWORD)in.size())) && SUCCEEDED(F->CreateDecoderFromStream(st, nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(F->CreateFormatConverter(&cv))
+      && SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+    UINT W = 0, H = 0; cv->GetSize(&W, &H); if (W > 0 && H > 0 && W <= 8192 && H <= 8192) { bgra.resize((size_t)W * H * 4); ok = SUCCEEDED(cv->CopyPixels(nullptr, W * 4, (UINT)bgra.size(), bgra.data())); w = (int)W; h = (int)H; } }
+  if (cv) cv->Release(); if (fr) fr->Release(); if (dec) dec->Release(); if (st) st->Release(); return ok; }
+static bool wicJpeg(const uint8_t* rgba, int w, int h, float q, std::vector<uint8_t>& out) {   // RGBA → JPEG
+  IWICImagingFactory* F = wicFac(); if (!F) return false; IStream* ms = nullptr; if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &ms))) return false;
+  IWICBitmapEncoder* enc = nullptr; IWICBitmapFrameEncode* fr = nullptr; IPropertyBag2* pb = nullptr; bool ok = false;
+  std::vector<uint8_t> bgr((size_t)w * h * 3); for (size_t i = 0, n = (size_t)w * h; i < n; i++) { bgr[i * 3] = rgba[i * 4 + 2]; bgr[i * 3 + 1] = rgba[i * 4 + 1]; bgr[i * 3 + 2] = rgba[i * 4]; }
+  if (SUCCEEDED(F->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &enc)) && SUCCEEDED(enc->Initialize(ms, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&fr, &pb))) {
+    PROPBAG2 opt = {}; opt.pstrName = (LPOLESTR)L"ImageQuality"; VARIANT v; VariantInit(&v); v.vt = VT_R4; v.fltVal = q; pb->Write(1, &opt, &v);
+    WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+    if (SUCCEEDED(fr->Initialize(pb)) && SUCCEEDED(fr->SetSize(w, h)) && SUCCEEDED(fr->SetPixelFormat(&pf)) && IsEqualGUID(pf, GUID_WICPixelFormat24bppBGR)
+        && SUCCEEDED(fr->WritePixels(h, w * 3, (UINT)bgr.size(), bgr.data())) && SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit())) {
+      HGLOBAL hg = nullptr; if (SUCCEEDED(GetHGlobalFromStream(ms, &hg))) { STATSTG ss = {}; ms->Stat(&ss, STATFLAG_NONAME); void* p = GlobalLock(hg); if (p) { out.assign((uint8_t*)p, (uint8_t*)p + (size_t)ss.cbSize.QuadPart); GlobalUnlock(hg); ok = true; } } } }
+  if (pb) pb->Release(); if (fr) fr->Release(); if (enc) enc->Release(); ms->Release(); return ok; }
+static bool unb64(const std::string& s, std::vector<uint8_t>& o) {
+  static int T[256]; static bool init = false; if (!init) { for (int i = 0; i < 256; i++) T[i] = -1; const char* A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; i++) T[(uint8_t)A[i]] = i; init = true; }
+  size_t st = s.find(','); st = (s.rfind("data:", 0) == 0 && st != std::string::npos) ? st + 1 : 0;   // auch „data:image/jpeg;base64,…“
+  o.clear(); o.reserve(s.size() * 3 / 4); int v = 0, b = -8; for (size_t i = st; i < s.size(); i++) { int c = T[(uint8_t)s[i]]; if (c < 0) continue; v = (v << 6) | c; b += 6; if (b >= 0) { o.push_back((uint8_t)((v >> b) & 0xFF)); b -= 8; } } return !o.empty(); }
+
+/* ---------- Ansichten ---------- */
+struct View {
+  std::mutex m; bool used = false; int kind = 0, ver = 0, drawnVer = -1, lastKey = INT_MIN, lastState = 0; double flashAt = -10, msgAt = -10;
+  std::wstring title, spk, next, msg, note, lbl = L"Redezeit", slideNo; bool light = false, tmVis = true; double dur = 0, el = 0, at = 0; bool run = false; int warn = 120;
+  std::vector<uint8_t> slide; int sw = 0, sh = 0; std::wstring lastMsg;
+  std::vector<uint8_t> cpu; int w = 0, h = 0; bool dirty = false, has = false;   // fertiges Bild (BGRA, vormultipliziert)
+  Tex tex, out; UINT pitch = 0; ID3D12Resource* up[FRAMES] = {}; int texSrv = -1, outSrv = -1;
+};
+static View gView[VIEW_N + 1];
+static std::atomic<bool> gViewThread{false};
+
+static void vFill(HDC dc, int x, int y, int w, int h, COLORREF c) { RECT r = {x, y, x + w, y + h}; HBRUSH b = CreateSolidBrush(c); FillRect(dc, &r, b); DeleteObject(b); }
+static void vText(HDC dc, const std::wstring& t, int x, int y, int w, int h, int px, int weight, COLORREF c, UINT fl, const wchar_t* face = L"Segoe UI") {
+  if (t.empty() || px < 4) return; HFONT f = CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face); HGDIOBJ of = SelectObject(dc, f); SetTextColor(dc, c); SetBkMode(dc, TRANSPARENT);
+  RECT r = {x, y, x + w, y + h}; DrawTextW(dc, t.c_str(), -1, &r, fl | DT_NOPREFIX); SelectObject(dc, of); DeleteObject(f); }
+static std::wstring vClock() { SYSTEMTIME t; GetLocalTime(&t); wchar_t b[16]; swprintf(b, 16, L"%02d:%02d", t.wHour, t.wMinute); return b; }
+static std::wstring vFmt(double s) { bool neg = s < 0; long long v = (long long)std::floor(std::fabs(s) + (neg ? 0.0 : 0.999)); wchar_t b[32]; if (v >= 3600) swprintf(b, 32, L"%s%lld:%02lld:%02lld", neg ? L"+" : L"", v / 3600, (v / 60) % 60, v % 60); else swprintf(b, 32, L"%s%02lld:%02lld", neg ? L"+" : L"", v / 60, v % 60); return b; }
+
+// Bild einer Ansicht rechnen (im eigenen Faden). Rückgabe: true, wenn sich etwas geändert hat.
+static bool viewPaint(View& V, int W, int H, double now) {
+  std::lock_guard<std::mutex> l(V.m); if (!V.used || W < 64 || H < 36) return false;
+  const double elp = V.el + (V.run ? now - V.at : 0), left = V.dur - elp; const int state = !V.tmVis || V.dur <= 0 ? 0 : left < 0 ? 2 : left <= V.warn ? 1 : 0;
+  if (state != V.lastState) { if (state > V.lastState) V.flashAt = now; V.lastState = state; }
+  if (V.msg != V.lastMsg) { if (!V.msg.empty()) V.msgAt = now; V.lastMsg = V.msg; }
+  const bool fl = now - V.flashAt < 3.0 && (int)((now - V.flashAt) * 2) % 2 == 0, mfl = now - V.msgAt < 3.0 && (int)((now - V.msgAt) * 2) % 2 == 0;
+  SYSTEMTIME st; GetLocalTime(&st); const int key = (int)std::floor(elp) * 8 + (fl ? 1 : 0) + (mfl ? 2 : 0) + (V.run ? 4 : 0) + st.wMinute * 100000;
+  if (V.drawnVer == V.ver && key == V.lastKey && V.w == W && V.h == H) return false; V.drawnVer = V.ver; V.lastKey = key;
+  HDC dc = CreateCompatibleDC(nullptr); BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+  void* px = nullptr; HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &px, nullptr, 0); if (!bm || !px) { DeleteDC(dc); return false; } HGDIOBJ ob = SelectObject(dc, bm);
+  const COLORREF BG = V.light ? RGB(244, 244, 246) : RGB(11, 11, 13), TX = V.light ? RGB(20, 20, 24) : RGB(244, 244, 245), MU = V.light ? RGB(96, 96, 104) : RGB(150, 150, 160);
+  const COLORREF TC = state == 2 ? RGB(255, 80, 72) : state == 1 ? RGB(242, 201, 76) : TX, TCF = fl ? (state == 2 ? RGB(255, 255, 255) : RGB(20, 20, 20)) : TC;
+  const std::wstring T = V.tmVis && V.dur > 0 ? vFmt(left) : vClock(), now2 = V.title + (V.spk.empty() ? L"" : (V.title.empty() ? L"" : L" · ") + V.spk);
+  std::vector<RECT> panels;   // bei „Programm + Redezeit“: nur diese Flächen sind sichtbar
+  auto bar = [&](int x, int y, int w, int h) { double p = V.dur > 0 ? std::max(0.0, std::min(1.0, elp / V.dur)) : 0; vFill(dc, x, y, w, h, V.light ? RGB(215, 215, 220) : RGB(40, 40, 46)); vFill(dc, x, y, (int)(w * p), h, TC); };
+  auto msgBox = [&](int x, int y, int w, int h) { if (V.msg.empty()) return; vFill(dc, x, y, w, h, mfl ? RGB(20, 20, 20) : RGB(242, 155, 56)); vText(dc, V.msg, x + h / 4, y, w - h / 2, h, (int)(h * 0.52), FW_BOLD, mfl ? RGB(242, 155, 56) : RGB(26, 18, 6), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS); panels.push_back({x, y, x + w, y + h}); };
+  if (V.kind == 3) { RECT a = {0, 0, W, H}; HBRUSH b = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &a, b); DeleteObject(b); }
+  else vFill(dc, 0, 0, W, H, BG);
+  if (V.kind == 1) {   // Bühne: Redezeit groß
+    vText(dc, now2.empty() ? L"" : L"JETZT", W / 30, H / 30, W / 4, H / 20, H / 32, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE);
+    vText(dc, now2, W / 30, H / 30 + H / 22, W * 2 / 3, H / 14, H / 20, FW_SEMIBOLD, TX, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    vText(dc, vClock(), W * 2 / 3, H / 30, W - W * 2 / 3 - W / 30, H / 10, H / 16, FW_SEMIBOLD, MU, DT_RIGHT | DT_SINGLELINE, L"Bahnschrift");
+    if (V.tmVis && V.dur > 0) vText(dc, V.lbl, 0, H * 22 / 100, W, H / 16, H / 30, FW_BOLD, MU, DT_CENTER | DT_SINGLELINE);
+    vText(dc, T, 0, H * 26 / 100, W, H * 44 / 100, H * 40 / 100, FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
+    if (V.tmVis && V.dur > 0) bar(W * 15 / 100, H * 73 / 100, W * 70 / 100, H / 80);
+    if (!V.next.empty()) { vText(dc, L"DANACH", W / 30, H * 84 / 100, W / 4, H / 20, H / 32, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, V.next, W / 30, H * 84 / 100 + H / 22, W * 9 / 10, H / 14, H / 22, FW_SEMIBOLD, TX, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS); }
+    msgBox(0, H * 11 / 100, W, H * 14 / 100); }
+  else if (V.kind == 2) {   // Folien + Redezeit
+    const int sx = W / 40, sy = H / 22, sW = W * 74 / 100, sH = H - 2 * sy;
+    vFill(dc, sx, sy, sW, sH, RGB(0, 0, 0));
+    if (!V.slide.empty() && V.sw > 0) { double k = std::min((double)sW / V.sw, (double)sH / V.sh); int dw = (int)(V.sw * k), dh = (int)(V.sh * k);
+      BITMAPINFO sb = {}; sb.bmiHeader.biSize = sizeof(sb.bmiHeader); sb.bmiHeader.biWidth = V.sw; sb.bmiHeader.biHeight = -V.sh; sb.bmiHeader.biPlanes = 1; sb.bmiHeader.biBitCount = 32;
+      SetStretchBltMode(dc, HALFTONE); SetBrushOrgEx(dc, 0, 0, nullptr); StretchDIBits(dc, sx + (sW - dw) / 2, sy + (sH - dh) / 2, dw, dh, 0, 0, V.sw, V.sh, V.slide.data(), &sb, DIB_RGB_COLORS, SRCCOPY); }
+    else vText(dc, L"Keine Folie", sx, sy, sW, sH, H / 24, FW_SEMIBOLD, MU, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    const int rx = sx + sW + W / 50, rw = W - rx - W / 40;
+    vText(dc, vClock(), rx, sy, rw, H / 12, H / 18, FW_SEMIBOLD, MU, DT_RIGHT | DT_SINGLELINE, L"Bahnschrift");
+    if (V.tmVis && V.dur > 0) { vText(dc, V.lbl, rx, sy + H / 8, rw, H / 22, H / 34, FW_BOLD, MU, DT_CENTER | DT_SINGLELINE); vText(dc, T, rx, sy + H / 6, rw, H / 5, H * 15 / 100, FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift"); bar(rx + rw / 10, sy + H * 38 / 100, rw * 8 / 10, H / 90); }
+    if (!V.slideNo.empty()) vText(dc, V.slideNo, rx, sy + H * 42 / 100, rw, H / 18, H / 30, FW_SEMIBOLD, MU, DT_CENTER | DT_SINGLELINE);
+    if (!V.next.empty()) { vText(dc, L"DANACH", rx, H * 70 / 100, rw, H / 22, H / 36, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, V.next, rx, H * 70 / 100 + H / 24, rw, H / 8, H / 34, FW_SEMIBOLD, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); }
+    if (!V.msg.empty()) msgBox(rx - W / 100, H * 50 / 100, rw + W / 50, H / 9); }
+  else if (V.kind == 3) {   // Programm + Redezeit: kleine Tafel unten rechts, Nachricht oben
+    if (V.tmVis && V.dur > 0) { const int bw = W * 22 / 100, bh = H * 15 / 100, bx = W - bw - W / 40, by = H - bh - H / 20; vFill(dc, bx, by, bw, bh, RGB(12, 12, 14));
+      vText(dc, V.lbl, bx, by + bh / 14, bw, bh / 4, bh / 6, FW_BOLD, RGB(150, 150, 160), DT_CENTER | DT_SINGLELINE); vText(dc, T, bx, by + bh / 4, bw, bh * 3 / 5, bh * 52 / 100, FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
+      double p = V.dur > 0 ? std::max(0.0, std::min(1.0, elp / V.dur)) : 0; vFill(dc, bx, by + bh - bh / 14, bw, bh / 14, RGB(40, 40, 46)); vFill(dc, bx, by + bh - bh / 14, (int)(bw * p), bh / 14, TC); panels.push_back({bx, by, bx + bw, by + bh}); }
+    msgBox(W / 10, H / 20, W * 8 / 10, H / 9); }
+  else {   // 4: Moderation
+    const int lx = W / 30, lw = W * 58 / 100, rx = lx + lw + W / 30, rw = W - rx - W / 30;
+    vText(dc, L"JETZT", lx, H / 20, lw, H / 22, H / 32, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE);
+    vText(dc, V.title.empty() ? V.spk : V.title, lx, H / 20 + H / 22, lw, H / 9, H / 14, FW_BOLD, TX, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (!V.spk.empty() && !V.title.empty()) vText(dc, V.spk, lx, H / 20 + H / 22 + H / 9, lw, H / 16, H / 26, FW_SEMIBOLD, MU, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    const int ny = H * 30 / 100, nh = H * 62 / 100; vFill(dc, lx, ny, lw, nh, V.light ? RGB(232, 232, 236) : RGB(22, 22, 26));
+    vText(dc, V.note.empty() ? L"Keine Notiz zu diesem Programmpunkt." : V.note, lx + W / 60, ny + H / 50, lw - W / 30, nh - H / 25, H / 26, FW_NORMAL, V.note.empty() ? MU : TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    vText(dc, vClock(), rx, H / 20, rw, H / 12, H / 18, FW_SEMIBOLD, MU, DT_RIGHT | DT_SINGLELINE, L"Bahnschrift");
+    if (V.tmVis && V.dur > 0) { vText(dc, V.lbl, rx, H * 17 / 100, rw, H / 22, H / 34, FW_BOLD, MU, DT_CENTER | DT_SINGLELINE); vText(dc, T, rx, H * 21 / 100, rw, H / 4, H * 19 / 100, FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift"); bar(rx + rw / 10, H * 48 / 100, rw * 8 / 10, H / 90); }
+    if (!V.next.empty()) { vText(dc, L"DANACH", rx, H * 70 / 100, rw, H / 22, H / 34, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, V.next, rx, H * 70 / 100 + H / 22, rw, H / 6, H / 28, FW_SEMIBOLD, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); }
+    if (!V.msg.empty()) msgBox(rx, H * 53 / 100, rw, H / 9); }
+  GdiFlush();
+  uint8_t* p = (uint8_t*)px; const size_t n = (size_t)W * H;   // Deckkraft: GDI schreibt kein Alpha
+  if (V.kind == 3) { for (size_t i = 0; i < n; i++) p[i * 4 + 3] = 0; for (const RECT& r : panels) for (int y = std::max(0, (int)r.top); y < std::min(H, (int)r.bottom); y++) for (int x = std::max(0, (int)r.left); x < std::min(W, (int)r.right); x++) p[((size_t)y * W + x) * 4 + 3] = 255;
+    for (size_t i = 0; i < n; i++) if (!p[i * 4 + 3]) { p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = 0; } }
+  else for (size_t i = 0; i < n; i++) p[i * 4 + 3] = 255;
+  V.cpu.assign(p, p + n * 4); V.w = W; V.h = H; V.dirty = true;
+  SelectObject(dc, ob); DeleteObject(bm); DeleteDC(dc); return true; }
+
+static void viewThreadStart() {
+  if (gViewThread.exchange(true)) return;
+  std::thread([] { while (gRun) { const int W = gW, H = gH; const double now = qnow(); bool any = false; for (int i = 1; i <= VIEW_N; i++) { if (gView[i].used) { any = true; viewPaint(gView[i], W, H, now); } } Sleep(any ? 40 : 200); } }).detach(); }
+
+static std::string viewCmd(const JObj& o) {   // {"c":"view","k":1..4, Texte, Redezeit, "img": Folie als base64}
+  int k = (int)jnum(o, "k", 0); if (k < 1 || k > 4) return JW().b("ok", false).t("error", "Ansicht gibt es nicht").done();
+  View& V = gView[k]; std::vector<uint8_t> img; int iw = 0, ih = 0; bool hasImg = o.count("img") > 0, imgOk = false;
+  if (hasImg) { std::vector<uint8_t> raw; std::string s = jstr(o, "img"); if (s.empty()) imgOk = true; else if (unb64(s, raw)) imgOk = wicDecode(raw, img, iw, ih); }
+  { std::lock_guard<std::mutex> l(V.m); V.used = true; V.kind = k;
+    if (o.count("title")) V.title = w8(jstr(o, "title")); if (o.count("spk")) V.spk = w8(jstr(o, "spk")); if (o.count("next")) V.next = w8(jstr(o, "next"));
+    if (o.count("msg")) V.msg = w8(jstr(o, "msg")); if (o.count("note")) V.note = w8(jstr(o, "note")); if (o.count("lbl")) V.lbl = w8(jstr(o, "lbl"));
+    if (o.count("slideNo")) V.slideNo = w8(jstr(o, "slideNo")); if (o.count("light")) V.light = jnum(o, "light", 0) != 0;
+    if (o.count("dur")) { V.dur = jnum(o, "dur", 0); V.el = jnum(o, "el", 0); V.run = jnum(o, "run", 0) != 0; V.at = qnow(); V.tmVis = jnum(o, "vis", 1) != 0; V.warn = (int)jnum(o, "warn", 120); }
+    if (hasImg && imgOk) { V.slide.swap(img); V.sw = iw; V.sh = ih; }
+    V.ver++; }
+  viewThreadStart(); return JW().b("ok", true).n("src", SRC_VIEW0 + k).b("img", !hasImg || imgOk).done(); }
+
+static Tex* viewTex(int src) { int k = src - SRC_VIEW0; if (k < 1 || k > VIEW_N) return nullptr; View& V = gView[k]; return V.used && V.has && V.out.r ? &V.out : nullptr; }
+
+static void viewsRecord() {   // im Bildtakt: neues Bild hochladen, dann in Projektgröße zusammensetzen (bei 3 über das Programm)
+  const float black[4] = {0, 0, 0, 1};
+  for (int k = 1; k <= VIEW_N; k++) { View& V = gView[k]; if (!V.used) continue;
+    { std::lock_guard<std::mutex> l(V.m); if (V.dirty && V.w == pgm.w && V.h == pgm.h) {
+        if (V.tex.w != V.w || V.tex.h != V.h || !V.up[0]) { if (V.texSrv < 0) V.texSrv = srvAlloc(); if (V.texSrv < 0) { V.dirty = false; continue; }
+          mkTex(V.tex, V.w, V.h, V.texSrv, -1, D3D12_RESOURCE_STATE_COPY_DEST); V.pitch = ((UINT)V.w * 4 + 255) & ~255u;
+          for (int f = 0; f < FRAMES; f++) { relLater(V.up[f]); V.up[f] = nullptr; D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_UPLOAD; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)V.pitch * V.h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), (void**)&V.up[f]); } }
+        uint8_t* m = nullptr; D3D12_RANGE none = {0, 0}; if (V.up[fi] && SUCCEEDED(V.up[fi]->Map(0, &none, (void**)&m))) { for (int y = 0; y < V.h; y++) memcpy(m + (size_t)y * V.pitch, V.cpu.data() + (size_t)y * V.w * 4, (size_t)V.w * 4); D3D12_RANGE wr = {0, (SIZE_T)V.pitch * V.h}; V.up[fi]->Unmap(0, &wr);
+          barrier(V.tex.r, V.tex.st, D3D12_RESOURCE_STATE_COPY_DEST);
+          D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = V.tex.r; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+          D3D12_TEXTURE_COPY_LOCATION src = {}; src.pResource = V.up[fi]; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)V.w, (UINT)V.h, 1, V.pitch};
+          cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); barrier(V.tex.r, V.tex.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); V.dirty = false; V.has = true; } } }
+    if (!V.has || !V.tex.r) continue;
+    if (V.out.w != pgm.w || V.out.h != pgm.h || !V.out.r) { if (V.outSrv < 0) V.outSrv = srvAlloc(); if (V.outSrv < 0) continue; if (!mkTex(V.out, pgm.w, pgm.h, V.outSrv, RTV_VIEW0 + k - 1, D3D12_RESOURCE_STATE_RENDER_TARGET)) continue; }
+    barrier(V.out.r, V.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); cl->ClearRenderTargetView(rtv(RTV_VIEW0 + k - 1), black, 0, nullptr);
+    if (V.kind == 3) draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, pgm.srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0);
+    draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, V.tex.srv, psoGfx, 0, 0, 1, 1, 1, -1, 0);
+    barrier(V.out.r, V.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
+}
+
+/* ---------- Vorschaubilder für die Regie (JPEG) ---------- */
+struct PvSlot { int which = -1, w = 0, h = 0, div = 2, phase = 0; Tex tex; int srv = -1; ID3D12Resource* rb[FRAMES] = {}; UINT64 fv[FRAMES] = {}; UINT pitch = 0; bool on = false; };
+static PvSlot gPv[PV_N]; static uint64_t gPvFrame = 0;
+struct PvJob { int which, w, h; std::vector<uint8_t> px; };
+static std::mutex gPvM; static std::condition_variable gPvCv; static std::deque<PvJob> gPvQ;
+struct PvPic { uint64_t seq = 0; std::string b64; }; static std::map<int, PvPic> gPvOut; static std::mutex gPvOutM; static uint64_t gPvSeq = 0; static std::atomic<bool> gPvThread{false};
+
+static void pvThreadStart() {
+  if (gPvThread.exchange(true)) return;
+  std::thread([] { while (gRun) { PvJob J; { std::unique_lock<std::mutex> l(gPvM); gPvCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gPvQ.empty() || !gRun; }); if (gPvQ.empty()) continue; J = std::move(gPvQ.front()); gPvQ.pop_front(); }
+      std::vector<uint8_t> jpg; if (!wicJpeg(J.px.data(), J.w, J.h, 0.82f, jpg)) continue; std::string s; b64(jpg.data(), jpg.size(), s);
+      std::lock_guard<std::mutex> l(gPvOutM); PvPic& P = gPvOut[J.which]; P.seq = ++gPvSeq; P.b64.swap(s); } }).detach(); }
+
+static std::string pvSet(const JObj& o) {   // {"c":"pvset","l":[which, Bilder/s, groß(0/1), …]} – ersetzt die Liste
+  auto it = o.find("l"); std::vector<double> L = it != o.end() ? it->second.a : std::vector<double>();
+  post([L] { for (auto& S : gPv) S.on = false; int n = 0;
+    for (size_t i = 0; i + 2 < L.size() && n < PV_N; i += 3, n++) { PvSlot& S = gPv[n]; int w = L[i + 2] != 0 ? 640 : 320, h = w * 9 / 16; double fps = std::max(1.0, std::min(25.0, L[i + 1]));
+      S.which = (int)L[i]; S.div = std::max(1, (int)std::lround((double)gFpsN / gFpsD / fps)); S.phase = n % S.div; S.on = true;
+      if (S.w != w || S.h != h || !S.tex.r) { for (int f = 0; f < FRAMES; f++) { if (S.fv[f]) waitFence(fenceVal); relLater(S.rb[f]); S.rb[f] = nullptr; S.fv[f] = 0; } if (S.srv < 0) S.srv = srvAlloc(); if (S.srv < 0) { S.on = false; continue; }
+        S.w = w; S.h = h; if (!mkTex(S.tex, w, h, S.srv, RTV_PV0 + n, D3D12_RESOURCE_STATE_RENDER_TARGET)) { S.on = false; continue; } S.pitch = ((UINT)w * 4 + 255) & ~255u;
+        for (int f = 0; f < FRAMES; f++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)S.pitch * h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+          dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&S.rb[f]); } } } });
+  pvThreadStart(); return JW().b("ok", true).done(); }
+
+static std::string pvGet(const JObj& o) {   // {"c":"pv","since":Nummer} → alle Bilder, die neuer sind
+  uint64_t since = (uint64_t)jnum(o, "since", 0); std::string a = "["; bool f = true; uint64_t top = since;
+  { std::lock_guard<std::mutex> l(gPvOutM); for (auto& kv : gPvOut) { if (kv.second.seq <= since) continue; if (!f) a += ","; f = false; a += "{\"w\":" + std::to_string(kv.first) + ",\"s\":" + std::to_string(kv.second.seq) + ",\"j\":\"" + kv.second.b64 + "\"}"; top = std::max(top, kv.second.seq); } }
+  return JW().b("ok", true).n("seq", (double)top).k("list").raw(a + "]").done(); }
+
+static void pvRecord() {   // im Bildtakt: fällige Quellen klein zeichnen und in einen freien Lesepuffer kopieren
+  gPvFrame++; const float black[4] = {0, 0, 0, 1};
+  for (int n = 0; n < PV_N; n++) { PvSlot& S = gPv[n]; if (!S.on || !S.tex.r || (gPvFrame % S.div) != (uint64_t)S.phase) continue;
+    int k = -1; for (int f = 0; f < FRAMES; f++) if (!S.fv[f] && S.rb[f]) { k = f; break; } if (k < 0) continue;
+    barrier(S.tex.r, S.tex.st, D3D12_RESOURCE_STATE_RENDER_TARGET); cl->ClearRenderTargetView(rtv(RTV_PV0 + n), black, 0, nullptr);
+    if (S.which == -1 || S.which == -2) draw(rtv(RTV_PV0 + n), S.w, S.h, (S.which == -2 ? pvw : pgm).srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0); else drawSrc(S.tex, S.which, 1, -1);
+    barrier(S.tex.r, S.tex.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION src = {}; src.pResource = S.tex.r; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION dst = {}; dst.pResource = S.rb[k]; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)S.w, (UINT)S.h, 1, S.pitch};
+    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); S.fv[k] = UINT64_MAX; }
+}
+static void pvAfterSignal(UINT64 v) { for (auto& S : gPv) for (int f = 0; f < FRAMES; f++) if (S.fv[f] == UINT64_MAX) S.fv[f] = v; }
+static void pvCheck() {   // fertige Lesepuffer an den JPEG-Faden geben
+  const UINT64 done = fence->GetCompletedValue();
+  for (auto& S : gPv) for (int f = 0; f < FRAMES; f++) { if (!S.fv[f] || S.fv[f] == UINT64_MAX || S.fv[f] > done || !S.rb[f]) continue; S.fv[f] = 0; if (!S.on) continue;
+    uint8_t* p = nullptr; D3D12_RANGE r = {0, (SIZE_T)S.pitch * S.h}; if (FAILED(S.rb[f]->Map(0, &r, (void**)&p)) || !p) continue;
+    PvJob J; J.which = S.which; J.w = S.w; J.h = S.h; J.px.resize((size_t)S.w * S.h * 4); for (int y = 0; y < S.h; y++) memcpy(&J.px[(size_t)y * S.w * 4], p + (size_t)y * S.pitch, (size_t)S.w * 4);
+    D3D12_RANGE none = {0, 0}; S.rb[f]->Unmap(0, &none);
+    { std::lock_guard<std::mutex> l(gPvM); while (gPvQ.size() > 8) gPvQ.pop_front(); gPvQ.push_back(std::move(J)); } gPvCv.notify_one(); }
+}

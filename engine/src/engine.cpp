@@ -7,6 +7,9 @@
 #endif
 #include <windows.h>
 #include <d3d12.h>
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <avrt.h>
@@ -472,7 +475,7 @@ static Tex pgm, pvw;
 static std::atomic<int> gPgm{SRC_BLACK}, gPvw{SRC_BLACK};
 static int tFrom = SRC_BLACK, tTo = SRC_BLACK, tKind = 0; static double tDur = 0, tT0 = 0; static bool tOn = false;
 struct Win { Crop crop; int id = 0, slot = 0, monitor = 0, which = 0; bool master = false, dead = false; HWND hwnd = nullptr; IDXGISwapChain3* sc = nullptr; IDXGIOutput* out = nullptr; HANDLE wait = nullptr; double lastVb = 0, period = 0; int delay = 0; DOut dly;   /* which: 0 Program, 1 Vorschau, 2 Fill (Grafik), 3 Key (Alpha) */ ID3D12Resource* bb[3] = {}; D3D12_RESOURCE_STATES st[3] = {}; int w = 0, h = 0; UINT lastPC = 0, lastRC = 0; uint64_t glitches = 0; };
-static std::map<int, Win*> gWins; static int gWinId = 0;
+static std::map<int, Win*> gWins; static int gWinId = 0; static std::atomic<bool> gWinRecheck{false};
 struct Stats { double fps = 0, cpuMs = 0, cpuMsMax = 0, gpuMs = 0, gpuMsMax = 0, cpuProc = 0, cpuSys = 0; uint64_t frames = 0, late = 0, glitches = 0; std::string clock = "Uhr"; bool free = false; int ref = -1; } gS; static std::mutex gSM;
 static std::mutex gCmdM; static std::deque<std::function<void()>> gCmds;
 static std::atomic<bool> gRun{true};
@@ -785,6 +788,7 @@ static void encSend() {
 /* ---------- Ausgabe-Fenster ---------- */
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (m == WM_CLOSE) { for (auto& kv : gWins) if (kv.second->hwnd == h) kv.second->dead = true; return 0; }
+  if (m == WM_DISPLAYCHANGE || m == WM_DPICHANGED || m == WM_SETTINGCHANGE) gWinRecheck = true;   // Auflösung/Hz/Skalierung geändert: Ausgang neu auf den Monitor legen
   if (m == WM_SETCURSOR) { SetCursor(nullptr); return TRUE; } return DefWindowProcW(h, m, w, l);
 }
 struct MonInfo { int i; std::string name; RECT r; bool primary; int hz = 0, pw = 0, ph = 0; };
@@ -1075,6 +1079,10 @@ static void renderLoop() {
     MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     std::deque<std::function<void()>> C; { std::lock_guard<std::mutex> l(gCmdM); C.swap(gCmds); } for (auto& f : C) f();
     for (auto it = gWins.begin(); it != gWins.end();) { if (it->second->dead) { winClose(it->second); delete it->second; it = gWins.erase(it); } else ++it; }
+    { static double lastChk = 0; if (gWinRecheck.exchange(false) || qnow() - lastChk > 2.0) { lastChk = qnow(); auto MM = monitors();   // Ausgang muss den ganzen Monitor decken (keine Taskleiste, kein Rand)
+        for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->hwnd || W->monitor < 0 || W->monitor >= (int)MM.size()) continue; RECT wr = {}; GetWindowRect(W->hwnd, &wr); const RECT& mr = MM[W->monitor].r;
+          if (wr.left != mr.left || wr.top != mr.top || wr.right != mr.right || wr.bottom != mr.bottom) { std::string e; flushGpu(); winClose(W); if (!winOpen(W, e)) { logf("Ausgang %d: neu anlegen ging nicht (%s)", W->id, e.c_str()); W->dead = true; } else logf("Ausgang %d neu auf Monitor %d gelegt: %dx%d", W->id, W->monitor + 1, W->w, W->h); }
+          else if (GetForegroundWindow() != W->hwnd) SetWindowPos(W->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } } }
     // Takt: Monitor-Bildwechsel des Master-Ausgangs – sonst Präzisions-Uhr
     DlOut* D = dlMaster(); Win* M = D ? nullptr : master(); const double per = (double)gFpsD / gFpsN; bool fly = false;   // bei Halbbildern (1080i50) ist gFpsN = 25 Vollbilder
     if (D) {   // Takt = Ausgabe-Uhr der Karte (mit Referenz am Ref-In: genlocked)

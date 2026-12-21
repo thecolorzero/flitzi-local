@@ -80,13 +80,16 @@ async function startServer() {
 }
 
 /* ---------- Rechte: alles, was die Regie braucht, ohne Nachfrage – aber nur für die lokale Regie ---------- */
-const OK_PERM = new Set(['media', 'mediaKeySystem', 'window-management', 'fullscreen', 'clipboard-read', 'clipboard-sanitized-write', 'notifications', 'local-fonts', 'display-capture', 'pointerLock', 'keyboardLock', 'speaker-selection']);
+const OK_PERM = new Set(['media', 'mediaKeySystem', 'window-management', 'fullscreen', 'clipboard-read', 'clipboard-sanitized-write', 'notifications', 'local-fonts', 'display-capture', 'pointerLock', 'keyboardLock', 'speaker-selection', 'hid']);
 const isOwnLan = u => { try { const x = new URL(u); if (+x.port !== PORT || !/^https?:$/.test(x.protocol)) return false; const ips = Object.values(require('os').networkInterfaces()).flat().map(n => n && n.address); return ips.includes(x.hostname); } catch (e) { return false; } };
 const isLocal = u => { try { const x = new URL(u); return (x.hostname === 'localhost' || x.hostname === '127.0.0.1') && +x.port === PORT || u === 'about:blank' || u === ''; } catch (e) { return false; } };
 function setupSession(ses) {
   ses.setPermissionRequestHandler((wc, perm, cb, det) => cb(OK_PERM.has(perm) && isLocal((det && det.requestingUrl) || wc.getURL())));
   ses.setPermissionCheckHandler((wc, perm, origin) => OK_PERM.has(perm) && isLocal(origin || (wc && wc.getURL()) || ''));
   ses.setDevicePermissionHandler(d => isLocal(d.origin));
+  /* Stream Deck direkt (WebHID): Electron hat keinen Auswahl-Dialog – nur Elgato-Geräte (Hersteller 0x0fd9) und nur für eigene Seiten.
+     Kein Gerät → leere Antwort, die Oberfläche meldet dann „Kein Stream Deck gefunden“. */
+  ses.on('select-hid-device', (ev, det, cb) => { ev.preventDefault(); let ok = false; try { ok = isLocal(det.frame ? det.frame.url : ''); } catch (e) {} const d = ok && (det.deviceList || []).find(x => x.vendorId === 0x0fd9); cb(d ? d.deviceId : ''); });
   /* Bildschirm oder Fenster teilen: kleine Auswahl statt Browser-Dialog */
   ses.setDisplayMediaRequestHandler(async (req, cb) => {
     try {
@@ -105,6 +108,16 @@ function winOpts(extra) { return Object.assign({ backgroundColor: '#0a0a0c', aut
 const SEPW = new Map();   // eigenständige Fenster (eigener Prozess), Schlüssel = Fenstername
 function wire(wc) {
   wc.setWindowOpenHandler(({ url, frameName }) => {
+    /* Eigene Cloud-Seiten (Publikums-Verwaltung, Zugänge, Fahrplan) in einem App-Fenster statt im externen Browser –
+       ohne Preload und in der Sandbox: die Seite bekommt keinen Zugriff auf Maschine oder Dateien. */
+    if (url && /^https:\/\/(([a-z0-9-]+\.)*flitzi\.app|[a-z0-9-]+\.cihan-hazar\.workers\.dev)(\/|$)/i.test(url)) {
+      const key = 'web:' + (frameName || url); const old = SEPW.get(key);
+      if (old && !old.isDestroyed()) { try { if (old.webContents.getURL() !== url) old.loadURL(url); old.show(); old.focus(); } catch (e) {} return { action: 'deny' }; }
+      const w = new BrowserWindow({ width: 1360, height: 900, title: 'Flitzi', backgroundColor: '#101012', autoHideMenuBar: true, webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false } });
+      SEPW.set(key, w); w.on('closed', () => { if (SEPW.get(key) === w) SEPW.delete(key); });
+      w.webContents.setWindowOpenHandler(({ url: u }) => { if (/^https?:/.test(u)) shell.openExternal(u); return { action: 'deny' }; });
+      w.loadURL(url).catch(e => log('Fenster laden fehlgeschlagen', e && e.message)); return { action: 'deny' };
+    }
     if (url && !url.startsWith('about:') && !isLocal(url) && !isOwnLan(url)) { shell.openExternal(url); return { action: 'deny' }; }   // eigene Seiten über die LAN-Adresse (z. B. Moderator-Ansicht) bleiben in der App
     /* Eigene Seiten mit Adresse (3D-Kulisse ?kul=1, Moderator …) als eigenständiges Fenster mit eigenem Prozess öffnen.
        Per window.open liefen sie im Prozess des Hauptfensters – beim Schließen stürzte dann der ganze Prozess ab

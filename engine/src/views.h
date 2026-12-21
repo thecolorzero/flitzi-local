@@ -169,7 +169,9 @@ static bool viewPaint(View& V, int W, int H, double now) {
     else if (V.lay == 3) { const int cw = W * 30 / 100; head(m, W - cw - 3 * m); timer(W - cw - m, top, cw, hdr + H / 8, H * 12 / 100);
       const int ny = hdr + H / 8 + H / 40, nb = !V.msg.empty() ? H * 84 / 100 : H - top; notes(m, ny, W - 2 * m, nb - ny, H / 14);
       if (!V.msg.empty()) msgBox(m, H * 86 / 100, W - 2 * m, H * 11 / 100); }
-    else { const int sW = std::max(W * 40 / 100, std::min(W * 85 / 100, W * V.zS / 100)), rx = m + sW + m, rw = W - rx - m;
+    else { const int sW0 = std::max(W * 40 / 100, std::min(W * 85 / 100, W * V.zS / 100));
+      /* großer Zähler (über 100 %) braucht Breite: die Folie gibt bei „Folie + Zähler“ Platz ab, sonst wächst die Zahl in der schmalen Spalte kaum */
+      const int sW = V.lay == 2 && kT > 1.0 ? std::max(W * 34 / 100, sW0 - (int)((kT - 1.0) * W * 0.2)) : sW0, rx = m + sW + m, rw = W - rx - m;
       if (V.lay == 2) { slideIn(m, top, sW, H - 2 * top); }
       else { const int sh = (H - 2 * top) * 58 / 100; slideIn(m, top, sW, sh); notes(m, top + sh + H / 60, sW, H - 2 * top - sh - H / 60, H / 22); }
       if (V.clk) vText(dc, vClock(), rx, top, rw, H / 12, H / 20, FW_SEMIBOLD, MU, DT_RIGHT | DT_SINGLELINE, L"Bahnschrift");

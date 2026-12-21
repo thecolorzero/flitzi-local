@@ -69,6 +69,13 @@ function png(w, h, rgb) {   // einfarbiges PNG als base64 (Folienbild)
   await call({ c: 'view', k: 4, msg: 'Bitte zum Ende kommen, die nächste Runde wartet schon und das Publikum hat noch Fragen' }); await sleep(3600);
   ok(true, 'Lange Nachricht gesendet (Sichtprüfung am 3090)');
 
+  // 7 Multiview: Vorschau | Programm oben, Quellen darunter, Tally-Rahmen rot am Programm
+  r = await call({ c: 'mv', on: 1, l: [1000, 3001], n0: 'Farbbalken', n1: 'Redezeit' }); ok(r.ok && r.src === 3007, 'Multiview angelegt (Quelle 3007)'); await sleep(1200);
+  const mvp = await px(3007, [0.125, 0.6, 0.5047, 0.25, 0.25, 0.25]);
+  ok(mvp[0] && Math.max(...mvp[0]) - Math.min(...mvp[0]) > 60, 'Multiview: Feld 1 zeigt die Farbbalken (' + mvp[0] + ')');
+  ok(mvp[1] && mvp[1][0] > 180 && mvp[1][1] < 90, 'Multiview: Programm mit rotem Rahmen (' + mvp[1] + ')');
+  ok(mvp[2] && bright(mvp[2]) >= 0, 'Multiview: Vorschau-Feld gezeichnet');
+
   // Redezeit zählt die Maschine selbst: zwei Proben im Abstand
   await call({ c: 'view', k: 1, msg: '', dur: 600, el: 0, run: 1, vis: 1 }); await sleep(3600);
   const a1 = JSON.stringify(await px(3001, row)); await sleep(1500); const a2 = JSON.stringify(await px(3001, row)); ok(a1 !== a2, 'Redezeit läuft in der Maschine weiter (Bild ändert sich ohne neue Daten)');

@@ -50,6 +50,12 @@ struct View {
   Tex tex, out; UINT pitch = 0; ID3D12Resource* up[FRAMES] = {}; int texSrv = -1, outSrv = -1;
 };
 static View gView[VIEW_N + 1];
+/* Multiview (Ansicht 7 = Quelle 3007), Aufbau wie an Bildmischern: oben Vorschau | Programm, darunter 2 × 4 Quellen.
+   Bilder setzt die Grafikkarte direkt zusammen (volle Bildrate), Beschriftung, Rahmen und Tally (rot = Programm, grün = Vorschau) kommen als Ebene darüber. */
+struct MvCfg { int src[8] = {}; std::wstring nm[8]; int n = 0; } gMvC;   // geschützt durch gView[7].m
+static const int MV_K = 7;
+static void mvRect(int i, float& x, float& y, float& w, float& h) { const float g = 0.003f;   // i: 0 Vorschau, 1 Programm, 2..9 kleine Felder
+  if (i < 2) { x = i * 0.5f + g; y = g; w = 0.5f - 2 * g; h = 0.5f - 2 * g; return; } int k = i - 2; x = (k % 4) * 0.25f + g; y = 0.5f + (k / 4) * 0.25f + g; w = 0.25f - 2 * g; h = 0.25f - 2 * g; }
 static std::atomic<bool> gViewThread{false};
 
 static void vFill(HDC dc, int x, int y, int w, int h, COLORREF c) { RECT r = {x, y, x + w, y + h}; HBRUSH b = CreateSolidBrush(c); FillRect(dc, &r, b); DeleteObject(b); }
@@ -74,7 +80,7 @@ static bool viewPaint(View& V, int W, int H, double now) {
   if (state != V.lastState) { if (state > V.lastState) V.flashAt = now; V.lastState = state; }
   if (V.msg != V.lastMsg) { if (!V.msg.empty()) V.msgAt = now; V.lastMsg = V.msg; }
   const bool fl = now - V.flashAt < 3.0 && (int)((now - V.flashAt) * 2) % 2 == 0, mfl = now - V.msgAt < 3.0 && (int)((now - V.msgAt) * 2) % 2 == 0;
-  SYSTEMTIME st; GetLocalTime(&st); const int key = (int)std::floor(elp) * 8 + (fl ? 1 : 0) + (mfl ? 2 : 0) + (V.run ? 4 : 0) + st.wMinute * 100000;
+  SYSTEMTIME st; GetLocalTime(&st); const int key = V.kind == 7 ? (int)(gPgm * 7919 + gPvw * 104729 + st.wSecond + st.wMinute * 60) : (int)std::floor(elp) * 8 + (fl ? 1 : 0) + (mfl ? 2 : 0) + (V.run ? 4 : 0) + st.wMinute * 100000;
   if (V.drawnVer == V.ver && key == V.lastKey && V.w == W && V.h == H) return false; V.drawnVer = V.ver; V.lastKey = key;
   HDC dc = CreateCompatibleDC(nullptr); BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
   void* px = nullptr; HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &px, nullptr, 0); if (!bm || !px) { DeleteDC(dc); return false; } HGDIOBJ ob = SelectObject(dc, bm);
@@ -84,7 +90,7 @@ static bool viewPaint(View& V, int W, int H, double now) {
   std::vector<RECT> panels;   // bei „Programm + Redezeit“: nur diese Flächen sind sichtbar
   auto bar = [&](int x, int y, int w, int h) { double p = V.dur > 0 ? std::max(0.0, std::min(1.0, elp / V.dur)) : 0; vFill(dc, x, y, w, h, V.light ? RGB(215, 215, 220) : RGB(40, 40, 46)); vFill(dc, x, y, (int)(w * p), h, TC); };
   auto msgBox = [&](int x, int y, int w, int h) { if (V.msg.empty()) return; vFill(dc, x, y, w, h, mfl ? RGB(20, 20, 20) : RGB(242, 155, 56)); vText(dc, V.msg, x + h / 4, y, w - h / 2, h, (int)(h * 0.52), FW_BOLD, mfl ? RGB(242, 155, 56) : RGB(26, 18, 6), DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS); panels.push_back({x, y, x + w, y + h}); };
-  if (V.kind == 3) { RECT a = {0, 0, W, H}; HBRUSH b = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &a, b); DeleteObject(b); }
+  if (V.kind == 3 || V.kind == 7) { RECT a = {0, 0, W, H}; HBRUSH b = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &a, b); DeleteObject(b); }
   else vFill(dc, 0, 0, W, H, BG);
   if (V.kind == 1) {   // Bühne: Redezeit groß
     vText(dc, now2.empty() ? L"" : L"JETZT", W / 30, H / 30, W / 4, H / 20, H / 32, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE);
@@ -113,6 +119,16 @@ static bool viewPaint(View& V, int W, int H, double now) {
       vText(dc, V.lbl, bx, by + bh / 14, bw, bh / 4, bh / 6, FW_BOLD, RGB(150, 150, 160), DT_CENTER | DT_SINGLELINE); vText(dc, T, bx, by + bh / 4, bw, bh * 3 / 5, bh * 52 / 100, FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
       double p = V.dur > 0 ? std::max(0.0, std::min(1.0, elp / V.dur)) : 0; vFill(dc, bx, by + bh - bh / 14, bw, bh / 14, RGB(40, 40, 46)); vFill(dc, bx, by + bh - bh / 14, (int)(bw * p), bh / 14, TC); panels.push_back({bx, by, bx + bw, by + bh}); }
     msgBox(W / 10, H / 20, W * 8 / 10, H / 9); }
+  else if (V.kind == 7) {   // Multiview: nur Rahmen, Namen, Tally und Uhr – die Bilder setzt die Grafikkarte darunter
+    const int pg = gPgm, pv = gPvw; auto lab = [&](int i, const std::wstring& t, COLORREF tally) { float x, y, w, h; mvRect(i, x, y, w, h); const int X = (int)(x * W), Y = (int)(y * H), Wd = (int)(w * W), Hd = (int)(h * H);
+      const int b = tally != RGB(60, 60, 66) ? std::max(3, H / 180) : std::max(1, H / 540); vFill(dc, X, Y, Wd, b, tally); vFill(dc, X, Y + Hd - b, Wd, b, tally); vFill(dc, X, Y, b, Hd, tally); vFill(dc, X + Wd - b, Y, b, Hd, tally);
+      panels.push_back({X, Y, X + Wd, Y + b}); panels.push_back({X, Y + Hd - b, X + Wd, Y + Hd}); panels.push_back({X, Y, X + b, Y + Hd}); panels.push_back({X + Wd - b, Y, X + Wd, Y + Hd});
+      const int lh = std::max(14, Hd / 9), lw = std::min(Wd - 2 * b, std::max(Wd / 3, (int)(t.size() * lh * 0.62) + lh)); const int lx = X + (Wd - lw) / 2, ly = Y + Hd - b - lh - Hd / 40;
+      vFill(dc, lx, ly, lw, lh, tally != RGB(60, 60, 66) ? tally : RGB(12, 12, 14)); vText(dc, t, lx + lh / 4, ly, lw - lh / 2, lh, lh * 70 / 100, FW_BOLD, RGB(250, 250, 250), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS); panels.push_back({lx, ly, lx + lw, ly + lh}); };
+    lab(0, L"VORSCHAU", RGB(46, 190, 90)); lab(1, L"PROGRAMM", RGB(230, 40, 34));
+    for (int i = 0; i < gMvC.n && i < 8; i++) { const int s = gMvC.src[i]; lab(2 + i, gMvC.nm[i].empty() ? L"Quelle" : gMvC.nm[i], s == pg ? RGB(230, 40, 34) : s == pv ? RGB(46, 190, 90) : RGB(60, 60, 66)); }
+    SYSTEMTIME t2; GetLocalTime(&t2); wchar_t cb[16]; swprintf(cb, 16, L"%02d:%02d:%02d", t2.wHour, t2.wMinute, t2.wSecond); const int cw = W / 9, ch = H / 22, cx = W / 2 - cw / 2, cy = H / 2 - ch - H / 120;
+    vFill(dc, cx, cy, cw, ch, RGB(12, 12, 14)); vText(dc, cb, cx, cy, cw, ch, ch * 80 / 100, FW_SEMIBOLD, RGB(240, 240, 240), DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift"); panels.push_back({cx, cy, cx + cw, cy + ch}); }
   else if (V.kind == 5) {   // Redner-Ansicht, vom Nutzer eingestellt
     const double kT = V.zT / 100.0, kN = V.zN / 100.0; const int m = W / 40, top = H / 22;
     auto slideIn = [&](int x, int y, int w, int h) { vFill(dc, x, y, w, h, RGB(0, 0, 0));
@@ -156,7 +172,7 @@ static bool viewPaint(View& V, int W, int H, double now) {
     if (!V.msg.empty()) msgBox(rx, H * 53 / 100, rw, H / 9); }
   GdiFlush();
   uint8_t* p = (uint8_t*)px; const size_t n = (size_t)W * H;   // Deckkraft: GDI schreibt kein Alpha
-  if (V.kind == 3) { for (size_t i = 0; i < n; i++) p[i * 4 + 3] = 0; for (const RECT& r : panels) for (int y = std::max(0, (int)r.top); y < std::min(H, (int)r.bottom); y++) for (int x = std::max(0, (int)r.left); x < std::min(W, (int)r.right); x++) p[((size_t)y * W + x) * 4 + 3] = 255;
+  if (V.kind == 3 || V.kind == 7) { for (size_t i = 0; i < n; i++) p[i * 4 + 3] = 0; for (const RECT& r : panels) for (int y = std::max(0, (int)r.top); y < std::min(H, (int)r.bottom); y++) for (int x = std::max(0, (int)r.left); x < std::min(W, (int)r.right); x++) p[((size_t)y * W + x) * 4 + 3] = 255;
     for (size_t i = 0; i < n; i++) if (!p[i * 4 + 3]) { p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = 0; } }
   else for (size_t i = 0; i < n; i++) p[i * 4 + 3] = 255;
   V.cpu.assign(p, p + n * 4); V.w = W; V.h = H; V.dirty = true;
@@ -182,6 +198,12 @@ static std::string viewCmd(const JObj& o) {   // {"c":"view","k":1..4, Texte, Re
     V.ver++; }
   viewThreadStart(); return JW().b("ok", true).n("src", SRC_VIEW0 + k).b("img", !hasImg || imgOk).done(); }
 
+static std::string mvCmd(const JObj& o) {   // {"c":"mv","on":1,"l":[Quelle, …bis 8],"n0":"Kamera 1",…}
+  View& V = gView[MV_K]; { std::lock_guard<std::mutex> l(V.m); V.used = jnum(o, "on", 1) != 0; V.kind = 7;
+    auto it = o.find("l"); if (it != o.end()) { gMvC.n = std::min(8, (int)it->second.a.size()); for (int i = 0; i < gMvC.n; i++) gMvC.src[i] = (int)it->second.a[i]; }
+    for (int i = 0; i < 8; i++) { std::string kk = "n" + std::to_string(i); if (o.count(kk)) gMvC.nm[i] = w8(jstr(o, kk)); } V.ver++; }
+  viewThreadStart(); return JW().b("ok", true).n("src", SRC_VIEW0 + MV_K).n("n", gMvC.n).done(); }
+
 static Tex* viewTex(int src) { int k = src - SRC_VIEW0; if (k < 1 || k > VIEW_N) return nullptr; View& V = gView[k]; return V.used && V.has && V.out.r ? &V.out : nullptr; }
 
 static void viewsRecord() {   // im Bildtakt: neues Bild hochladen, dann in Projektgröße zusammensetzen (bei 3 über das Programm)
@@ -201,6 +223,13 @@ static void viewsRecord() {   // im Bildtakt: neues Bild hochladen, dann in Proj
     if (V.out.w != pgm.w || V.out.h != pgm.h || !V.out.r) { if (V.outSrv < 0) V.outSrv = srvAlloc(); if (V.outSrv < 0) continue; if (!mkTex(V.out, pgm.w, pgm.h, V.outSrv, RTV_VIEW0 + k - 1, D3D12_RESOURCE_STATE_RENDER_TARGET)) continue; }
     barrier(V.out.r, V.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); cl->ClearRenderTargetView(rtv(RTV_VIEW0 + k - 1), black, 0, nullptr);
     if (V.kind == 3) draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, pgm.srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0);
+    if (V.kind == 7) { int S[10]; int nS = 2; S[0] = -2; S[1] = -1; { std::lock_guard<std::mutex> l(V.m); for (int i = 0; i < gMvC.n && i < 8; i++) S[nS++] = gMvC.src[i]; }
+      for (int i = 0; i < nS; i++) { float x, y, w, h; mvRect(i, x, y, w, h); const int s = S[i];
+        if (s == SRC_BARS) { draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, -1, psoBars, x, y, w, h, 1, -1, 0); continue; }
+        Tex* T = s == -1 ? &pgm : s == -2 ? &pvw : (s > SRC_VIEW0 && s <= SRC_VIEW0 + 8 && s != SRC_VIEW0 + MV_K) ? viewTex(s) : plIsSrc(s) ? plTex(s) : nullptr;
+        if (!T && s >= 0 && s < (int)gIn.size()) { In* I = gIn[s]; if (I->open && I->hasImg) T = I->delay > 0 ? (I->dout.ok ? &I->dout.t : nullptr) : &I->rgb; }
+        if (!T || T->w <= 0 || !T->r) continue; float fx, fy, fw, fh; fit(T->w, T->h, (int)(w * V.out.w), (int)(h * V.out.h), fx, fy, fw, fh);
+        draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, T->srv, psoTexNoBlend, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0); } }
     draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, V.tex.srv, psoGfx, 0, 0, 1, 1, 1, -1, 0);
     barrier(V.out.r, V.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
 }

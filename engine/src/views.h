@@ -52,10 +52,19 @@ struct View {
 static View gView[VIEW_N + 1];
 /* Multiview (Ansicht 7 = Quelle 3007), Aufbau wie an Bildmischern: oben Vorschau | Programm, darunter 2 × 4 Quellen.
    Bilder setzt die Grafikkarte direkt zusammen (volle Bildrate), Beschriftung, Rahmen und Tally (rot = Programm, grün = Vorschau) kommen als Ebene darüber. */
-struct MvCfg { int src[8] = {}; std::wstring nm[8]; int n = 0; } gMvC;   // geschützt durch gView[7].m
+struct MvCfg { int src[8] = {}; std::wstring nm[8]; int n = 0; int lay = 0, look = 0; bool hdr = true; int pv = -1; double dur = 0, el = 0, t0 = 0; bool run = false; std::wstring now; } gMvC;   // geschützt durch gView[7].m
 static const int MV_K = 7;
-static void mvRect(int i, float& x, float& y, float& w, float& h) { const float g = 0.003f;   // i: 0 Vorschau, 1 Programm, 2..9 kleine Felder
-  if (i < 2) { x = i * 0.5f + g; y = g; w = 0.5f - 2 * g; h = 0.5f - 2 * g; return; } int k = i - 2; x = (k % 4) * 0.25f + g; y = 0.5f + (k / 4) * 0.25f + g; w = 0.25f - 2 * g; h = 0.25f - 2 * g; }
+/* Aufteilungen wie an Bildmischern. lay 0: Vorschau | Programm oben, 2 × 4 Quellen · 1: Vorschau | Programm, 2 × 2 große Quellen · 2: Programm groß, Vorschau + 6 Quellen
+   i: 0 Vorschau, 1 Programm, 2.. Quellen. Rückgabe false = Feld gibt es in dieser Aufteilung nicht */
+static int mvSlots(int lay) { return lay == 1 ? 4 : lay == 2 ? 6 : 8; }
+static bool mvRect(int i, float& x, float& y, float& w, float& h) { const float g = 0.003f; const int lay = gMvC.lay;
+  auto set = [&](float X, float Y, float W, float H) { x = X + g; y = Y + g; w = W - 2 * g; h = H - 2 * g; return true; };
+  if (lay == 2) { if (i == 1) return set(0, 0, .75f, .75f); if (i == 0) return set(.75f, 0, .25f, .25f); const int k = i - 2; if (k < 0 || k >= 6) return false;
+    static const float P[6][2] = {{.75f, .25f}, {.75f, .5f}, {0, .75f}, {.25f, .75f}, {.5f, .75f}, {.75f, .75f}}; return set(P[k][0], P[k][1], .25f, .25f); }
+  if (i < 2) return set(i * 0.5f, 0, 0.5f, 0.5f); const int k = i - 2;
+  if (lay == 1) { if (k >= 4) return false; return set((k % 2) * 0.5f, 0.5f + (k / 2) * 0.25f, 0.5f, 0.25f); }
+  if (k >= 8) return false; return set((k % 4) * 0.25f, 0.5f + (k / 4) * 0.25f, 0.25f, 0.25f); }
+static bool mvOnPip(int s) { std::lock_guard<std::mutex> l(gPipM); for (auto& P : gPip) if (P.src == s && P.want > 0) return true; return false; }   // Quelle steckt in einem Bild-im-Bild-Fenster im Programm
 static std::atomic<bool> gViewThread{false};
 
 static void vFill(HDC dc, int x, int y, int w, int h, COLORREF c) { RECT r = {x, y, x + w, y + h}; HBRUSH b = CreateSolidBrush(c); FillRect(dc, &r, b); DeleteObject(b); }
@@ -119,16 +128,26 @@ static bool viewPaint(View& V, int W, int H, double now) {
       vText(dc, V.lbl, bx, by + bh / 14, bw, bh / 4, bh / 6, FW_BOLD, RGB(150, 150, 160), DT_CENTER | DT_SINGLELINE); vText(dc, T, bx, by + bh / 4, bw, bh * 3 / 5, bh * 52 / 100, FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
       double p = V.dur > 0 ? std::max(0.0, std::min(1.0, elp / V.dur)) : 0; vFill(dc, bx, by + bh - bh / 14, bw, bh / 14, RGB(40, 40, 46)); vFill(dc, bx, by + bh - bh / 14, (int)(bw * p), bh / 14, TC); panels.push_back({bx, by, bx + bw, by + bh}); }
     msgBox(W / 10, H / 20, W * 8 / 10, H / 9); }
-  else if (V.kind == 7) {   // Multiview: nur Rahmen, Namen, Tally und Uhr – die Bilder setzt die Grafikkarte darunter
-    const int pg = gPgm, pv = gPvw; auto lab = [&](int i, const std::wstring& t, COLORREF tally) { float x, y, w, h; mvRect(i, x, y, w, h); const int X = (int)(x * W), Y = (int)(y * H), Wd = (int)(w * W), Hd = (int)(h * H);
-      const int b = tally != RGB(60, 60, 66) ? std::max(3, H / 180) : std::max(1, H / 540); vFill(dc, X, Y, Wd, b, tally); vFill(dc, X, Y + Hd - b, Wd, b, tally); vFill(dc, X, Y, b, Hd, tally); vFill(dc, X + Wd - b, Y, b, Hd, tally);
+  else if (V.kind == 7) {   // Multiview: Rahmen, Namen, Tally, Kopfzeile – die Bilder setzt die Grafikkarte darunter
+    const int pg = gPgm, pv = gMvC.pv; const COLORREF RED = RGB(230, 40, 34), GRN = RGB(46, 190, 90), OFF = RGB(60, 60, 66);
+    const COLORREF labBg = gMvC.look == 1 ? RGB(255, 107, 44) : RGB(12, 12, 14), labTx = gMvC.look == 1 ? RGB(17, 17, 17) : RGB(250, 250, 250); const wchar_t* face = gMvC.look == 2 ? L"Arial" : L"Segoe UI";
+    auto lab = [&](int i, const std::wstring& t, COLORREF tally) { float x, y, w, h; if (!mvRect(i, x, y, w, h)) return; const int X = (int)(x * W), Y = (int)(y * H), Wd = (int)(w * W), Hd = (int)(h * H);
+      const int b = tally != OFF ? std::max(3, H / 180) : std::max(1, H / 540); vFill(dc, X, Y, Wd, b, tally); vFill(dc, X, Y + Hd - b, Wd, b, tally); vFill(dc, X, Y, b, Hd, tally); vFill(dc, X + Wd - b, Y, b, Hd, tally);
       panels.push_back({X, Y, X + Wd, Y + b}); panels.push_back({X, Y + Hd - b, X + Wd, Y + Hd}); panels.push_back({X, Y, X + b, Y + Hd}); panels.push_back({X + Wd - b, Y, X + Wd, Y + Hd});
-      const int lh = std::max(14, Hd / 9), lw = std::min(Wd - 2 * b, std::max(Wd / 3, (int)(t.size() * lh * 0.62) + lh)); const int lx = X + (Wd - lw) / 2, ly = Y + Hd - b - lh - Hd / 40;
-      vFill(dc, lx, ly, lw, lh, tally != RGB(60, 60, 66) ? tally : RGB(12, 12, 14)); vText(dc, t, lx + lh / 4, ly, lw - lh / 2, lh, lh * 70 / 100, FW_BOLD, RGB(250, 250, 250), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS); panels.push_back({lx, ly, lx + lw, ly + lh}); };
-    lab(0, L"VORSCHAU", RGB(46, 190, 90)); lab(1, L"PROGRAMM", RGB(230, 40, 34));
-    for (int i = 0; i < gMvC.n && i < 8; i++) { const int s = gMvC.src[i]; lab(2 + i, gMvC.nm[i].empty() ? L"Quelle" : gMvC.nm[i], s == pg ? RGB(230, 40, 34) : s == pv ? RGB(46, 190, 90) : RGB(60, 60, 66)); }
-    SYSTEMTIME t2; GetLocalTime(&t2); wchar_t cb[16]; swprintf(cb, 16, L"%02d:%02d:%02d", t2.wHour, t2.wMinute, t2.wSecond); const int cw = W / 9, ch = H / 22, cx = W / 2 - cw / 2, cy = H / 2 - ch - H / 120;
-    vFill(dc, cx, cy, cw, ch, RGB(12, 12, 14)); vText(dc, cb, cx, cy, cw, ch, ch * 80 / 100, FW_SEMIBOLD, RGB(240, 240, 240), DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift"); panels.push_back({cx, cy, cx + cw, cy + ch}); }
+      const int lh = std::max(14, std::min(H / 24, Hd / 8)), lw = std::min(Wd - 2 * b, std::max(Wd / 3, (int)(t.size() * lh * 0.62) + lh)); const int lx = X + (Wd - lw) / 2, ly = Y + Hd - b - lh - Hd / 40;
+      vFill(dc, lx, ly, lw, lh, tally != OFF && gMvC.look != 1 ? tally : labBg); vText(dc, t, lx + lh / 4, ly, lw - lh / 2, lh, lh * 70 / 100, FW_BOLD, tally != OFF && gMvC.look != 1 ? RGB(250, 250, 250) : labTx, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, face); panels.push_back({lx, ly, lx + lw, ly + lh}); };
+    lab(0, L"VORSCHAU", GRN); lab(1, L"PROGRAMM", RED);
+    for (int i = 0; i < gMvC.n && i < mvSlots(gMvC.lay); i++) { const int s = gMvC.src[i]; lab(2 + i, gMvC.nm[i].empty() ? L"Quelle" : gMvC.nm[i], (s == pg || mvOnPip(s)) ? RED : s == pv ? GRN : OFF); }
+    if (gMvC.hdr) {   // Kopfzeile in der Mitte: Uhr · Redezeit · Jetzt
+      SYSTEMTIME t2; GetLocalTime(&t2); wchar_t cb[16]; swprintf(cb, 16, L"%02d:%02d:%02d", t2.wHour, t2.wMinute, t2.wSecond);
+      std::wstring tm; COLORREF tc = RGB(240, 240, 240); if (gMvC.dur > 0) { double e = gMvC.el + (gMvC.run ? qnow() - gMvC.t0 : 0), rem = gMvC.dur - e; int sgn = rem < 0; int r2 = (int)std::ceil(std::fabs(rem)); wchar_t tb[24];
+        if (r2 >= 3600) swprintf(tb, 24, L"%s%d:%02d:%02d", sgn ? L"+" : L"", r2 / 3600, (r2 / 60) % 60, r2 % 60); else swprintf(tb, 24, L"%s%02d:%02d", sgn ? L"+" : L"", r2 / 60, r2 % 60); tm = tb; tc = sgn ? RED : rem < 120 ? RGB(242, 200, 40) : RGB(240, 240, 240); }
+      float px0, py0, pw0, ph0; mvRect(gMvC.lay == 2 ? 1 : 0, px0, py0, pw0, ph0); const int ch = H / 22, cy = gMvC.lay == 2 ? (int)((py0 + ph0) * H) - ch - H / 120 : H / 2 - ch - H / 120;
+      const int cw = W * (tm.empty() ? 11 : 20) / 100, cx = gMvC.lay == 2 ? (int)((px0 + pw0) * W) - cw - W / 120 : W / 2 - cw / 2;
+      vFill(dc, cx, cy, cw, ch, RGB(12, 12, 14)); panels.push_back({cx, cy, cx + cw, cy + ch});
+      if (tm.empty()) vText(dc, cb, cx, cy, cw, ch, ch * 80 / 100, FW_SEMIBOLD, RGB(240, 240, 240), DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
+      else { vText(dc, cb, cx + ch / 3, cy, cw / 2 - ch / 3, ch, ch * 78 / 100, FW_SEMIBOLD, RGB(200, 200, 206), DT_LEFT | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift"); vText(dc, tm, cx + cw / 2, cy, cw / 2 - ch / 3, ch, ch * 85 / 100, FW_BOLD, tc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift"); }
+      if (!gMvC.now.empty()) { const int nh = ch * 3 / 4, nw = cw; vFill(dc, cx, cy - nh, nw, nh, RGB(12, 12, 14)); vText(dc, L"JETZT  " + gMvC.now, cx + ch / 3, cy - nh, nw - ch * 2 / 3, nh, nh * 70 / 100, FW_SEMIBOLD, RGB(220, 220, 226), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, face); panels.push_back({cx, cy - nh, cx + nw, cy}); } } }
   else if (V.kind == 5) {   // Redner-Ansicht, vom Nutzer eingestellt
     const double kT = V.zT / 100.0, kN = V.zN / 100.0; const int m = W / 40, top = H / 22;
     auto slideIn = [&](int x, int y, int w, int h) { vFill(dc, x, y, w, h, RGB(0, 0, 0));
@@ -202,7 +221,10 @@ static std::string viewCmd(const JObj& o) {   // {"c":"view","k":1..4, Texte, Re
 static std::string mvCmd(const JObj& o) {   // {"c":"mv","on":1,"l":[Quelle, …bis 8],"n0":"Kamera 1",…}
   View& V = gView[MV_K]; { std::lock_guard<std::mutex> l(V.m); V.used = jnum(o, "on", 1) != 0; V.kind = 7;
     auto it = o.find("l"); if (it != o.end()) { gMvC.n = std::min(8, (int)it->second.a.size()); for (int i = 0; i < gMvC.n; i++) gMvC.src[i] = (int)it->second.a[i]; }
-    for (int i = 0; i < 8; i++) { std::string kk = "n" + std::to_string(i); if (o.count(kk)) gMvC.nm[i] = w8(jstr(o, kk.c_str())); } V.ver++; }
+    for (int i = 0; i < 8; i++) { std::string kk = "n" + std::to_string(i); if (o.count(kk)) gMvC.nm[i] = w8(jstr(o, kk.c_str())); }
+    if (o.count("lay")) gMvC.lay = std::max(0, std::min(2, (int)jnum(o, "lay", 0))); if (o.count("look")) gMvC.look = std::max(0, std::min(2, (int)jnum(o, "look", 0))); if (o.count("hdr")) gMvC.hdr = jnum(o, "hdr", 1) != 0;
+    if (o.count("pv")) gMvC.pv = (int)jnum(o, "pv", -1); if (o.count("now")) gMvC.now = w8(jstr(o, "now"));
+    if (o.count("dur")) { gMvC.dur = jnum(o, "dur", 0); gMvC.el = jnum(o, "el", 0); gMvC.run = jnum(o, "run", 0) != 0; gMvC.t0 = qnow(); } V.ver++; }
   viewThreadStart(); return JW().b("ok", true).n("src", SRC_VIEW0 + MV_K).n("n", gMvC.n).done(); }
 
 static Tex* viewTex(int src) { int k = src - SRC_VIEW0; if (k < 1 || k > VIEW_N) return nullptr; View& V = gView[k]; return V.used && V.has && V.out.r ? &V.out : nullptr; }
@@ -224,10 +246,10 @@ static void viewsRecord() {   // im Bildtakt: neues Bild hochladen, dann in Proj
     if (V.out.w != pgm.w || V.out.h != pgm.h || !V.out.r) { if (V.outSrv < 0) V.outSrv = srvAlloc(); if (V.outSrv < 0) continue; if (!mkTex(V.out, pgm.w, pgm.h, V.outSrv, RTV_VIEW0 + k - 1, D3D12_RESOURCE_STATE_RENDER_TARGET)) continue; }
     barrier(V.out.r, V.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); cl->ClearRenderTargetView(rtv(RTV_VIEW0 + k - 1), black, 0, nullptr);
     if (V.kind == 3) draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, pgm.srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0);
-    if (V.kind == 7) { int S[10]; int nS = 2; S[0] = -2; S[1] = -1; { std::lock_guard<std::mutex> l(V.m); for (int i = 0; i < gMvC.n && i < 8; i++) S[nS++] = gMvC.src[i]; }
-      for (int i = 0; i < nS; i++) { float x, y, w, h; mvRect(i, x, y, w, h); const int s = S[i];
+    if (V.kind == 7) { int S[10]; int nS = 2; { std::lock_guard<std::mutex> l(V.m); S[0] = gMvC.pv; S[1] = -1; for (int i = 0; i < gMvC.n && i < mvSlots(gMvC.lay); i++) S[nS++] = gMvC.src[i]; }
+      for (int i = 0; i < nS; i++) { float x, y, w, h; if (!mvRect(i, x, y, w, h)) continue; const int s = S[i];   // Feld 0 = Vorschau-Quelle der Regie (leer = schwarz), Feld 1 = fertiges Programm
         if (s == SRC_BARS) { draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, -1, psoBars, x, y, w, h, 1, -1, 0); continue; }
-        Tex* T = s == -1 ? &pgm : s == -2 ? &pvw : (s > SRC_VIEW0 && s <= SRC_VIEW0 + 8 && s != SRC_VIEW0 + MV_K) ? viewTex(s) : plIsSrc(s) ? plTex(s) : nullptr;
+        Tex* T = s == -1 && i == 1 ? &pgm : (s > SRC_VIEW0 && s <= SRC_VIEW0 + 8 && s != SRC_VIEW0 + MV_K) ? viewTex(s) : (s >= 0 && plIsSrc(s)) ? plTex(s) : nullptr;
         if (!T && s >= 0 && s < (int)gIn.size()) { In* I = gIn[s]; if (I->open && I->hasImg) T = I->delay > 0 ? (I->dout.ok ? &I->dout.t : nullptr) : &I->rgb; }
         if (!T || T->w <= 0 || !T->r) continue; float fx, fy, fw, fh; fit(T->w, T->h, (int)(w * V.out.w), (int)(h * V.out.h), fx, fy, fw, fh);
         draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, T->srv, psoTexNoBlend, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0); } }

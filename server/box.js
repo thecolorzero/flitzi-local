@@ -243,6 +243,7 @@ async function evProxy(req, u, p) {
 }
 
 /* ---------- Server ---------- */
+const BLOBS = new Map();   // Kanal/Name → Bild (nur im Speicher)
 const NOCACHE = /^\/(index\.html|sw\.js|manifest\.webmanifest)?$/;
 const server = Bun.serve({
   port: CONF.port, hostname: '0.0.0.0', maxRequestBodySize: 16 * 1024 * 1024, websocket: WS,
@@ -263,6 +264,12 @@ async function handle(req, server, u, p) {
       if (p === '/fern' || p === '/fern/') return Response.redirect(u.origin + '/#fern', 302);
       if (p === '/kam' || p === '/kam/') return Response.redirect(u.origin + '/#mc', 302);
       let m = p.match(/^\/ch\/([a-z0-9]{16,40})\/(cmd|state)$/); if (m) return chHttp(req, u, m[1]);
+      if (p === '/zeit') return Response.json({ t: Date.now() }, { headers: { 'cache-control': 'no-store', ...CORS } });   // Uhr der Regie für die Geräte (gleicher Rechner)
+      m = p.match(/^\/ch\/([a-z0-9]{16,40})\/blob\/(slide)$/); if (m) {   // aktuelles Folienbild für die kleine Geräteseite: schreiben nur vom Regie-Rechner, lesen im WLAN
+        const k = m[1] + '/' + m[2];
+        if (req.method === 'POST') { const isLocal = /^(127\.|::1|::ffff:127\.)/.test((server.requestIP(req) || {}).address || ''); if (!isLocal) return new Response('Nur vom Regie-Rechner', { status: 403 });
+          const buf = new Uint8Array(await req.arrayBuffer()); if (buf.length > 8 * 1024 * 1024) return new Response('Zu groß', { status: 413 }); BLOBS.set(k, { type: req.headers.get('content-type') || 'image/jpeg', buf }); return Response.json({ ok: true }); }
+        const b = BLOBS.get(k); if (!b) return new Response('', { status: 404, headers: { 'cache-control': 'no-store' } }); return new Response(b.buf, { headers: { 'content-type': b.type, 'cache-control': 'no-store', ...CORS } }); }
       if (/^\/ev\/[A-Za-z0-9]{16,40}\/(pub|img\/[a-f0-9]{32}|api|up)$/.test(p)) return evProxy(req, u, p);
       if (/^\/ev\//.test(p)) return Response.json({ ok: false, error: 'Unbekannte Event-Adresse' }, { status: 404, headers: { 'cache-control': 'no-store' } });
       m = p.match(/^\/hf\/((?:onnx-community|Xenova)\/[\w.-]+\/resolve\/[\w.-]+\/[\w./-]+)$/); if (m) return serveCached('huggingface.co', 'https://huggingface.co/' + m[1], '/' + m[1], '', { cdn: true });

@@ -53,8 +53,16 @@ static std::atomic<bool> gViewThread{false};
 
 static void vFill(HDC dc, int x, int y, int w, int h, COLORREF c) { RECT r = {x, y, x + w, y + h}; HBRUSH b = CreateSolidBrush(c); FillRect(dc, &r, b); DeleteObject(b); }
 static void vText(HDC dc, const std::wstring& t, int x, int y, int w, int h, int px, int weight, COLORREF c, UINT fl, const wchar_t* face = L"Segoe UI") {
-  if (t.empty() || px < 4) return; HFONT f = CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face); HGDIOBJ of = SelectObject(dc, f); SetTextColor(dc, c); SetBkMode(dc, TRANSPARENT);
-  RECT r = {x, y, x + w, y + h}; DrawTextW(dc, t.c_str(), -1, &r, fl | DT_NOPREFIX); SelectObject(dc, of); DeleteObject(f); }
+  if (t.empty() || px < 4 || w <= 0 || h <= 0) return; SetTextColor(dc, c); SetBkMode(dc, TRANSPARENT);
+  // Einpassen statt abschneiden: zu breit (einzeilig) bzw. zu hoch (mehrzeilig) → Schrift kleiner, bis es passt (höchstens auf 40 %)
+  const bool wrap = (fl & DT_WORDBREAK) != 0; const int minPx = std::max(4, px * 2 / 5); HFONT f = nullptr; HGDIOBJ of = nullptr; int th = 0;
+  for (int p = px;;) { if (f) { SelectObject(dc, of); DeleteObject(f); } f = CreateFontW(-p, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face); of = SelectObject(dc, f);
+    RECT m = {0, 0, wrap ? w : 1000000, 0}; DrawTextW(dc, t.c_str(), -1, &m, (fl & ~(DT_VCENTER | DT_BOTTOM | DT_END_ELLIPSIS | DT_WORD_ELLIPSIS)) | DT_CALCRECT | DT_NOPREFIX);
+    int mw = m.right - m.left, mh = m.bottom - m.top; th = mh; bool fits = mw <= w && (!wrap || mh <= h);
+    if (fits || p <= minPx) break;
+    int np = wrap ? p * 9 / 10 : (int)(p * (double)w / std::max(1, mw) * 0.97); if (np >= p) np = p - 1; p = std::max(minPx, np); }
+  RECT r = {x, y, x + w, y + h}; if (wrap && (fl & DT_VCENTER) && th < h) r.top = y + (h - th) / 2;   // mehrzeilig senkrecht mittig
+  DrawTextW(dc, t.c_str(), -1, &r, fl | DT_NOPREFIX); SelectObject(dc, of); DeleteObject(f); }
 static std::wstring vClock() { SYSTEMTIME t; GetLocalTime(&t); wchar_t b[16]; swprintf(b, 16, L"%02d:%02d", t.wHour, t.wMinute); return b; }
 static std::wstring vFmt(double s) { bool neg = s < 0; long long v = (long long)std::floor(std::fabs(s) + (neg ? 0.0 : 0.999)); wchar_t b[32]; if (v >= 3600) swprintf(b, 32, L"%s%lld:%02lld:%02lld", neg ? L"+" : L"", v / 3600, (v / 60) % 60, v % 60); else swprintf(b, 32, L"%s%02lld:%02lld", neg ? L"+" : L"", v / 60, v % 60); return b; }
 
@@ -74,7 +82,7 @@ static bool viewPaint(View& V, int W, int H, double now) {
   const std::wstring T = V.tmVis && V.dur > 0 ? vFmt(left) : vClock(), now2 = V.title + (V.spk.empty() ? L"" : (V.title.empty() ? L"" : L" · ") + V.spk);
   std::vector<RECT> panels;   // bei „Programm + Redezeit“: nur diese Flächen sind sichtbar
   auto bar = [&](int x, int y, int w, int h) { double p = V.dur > 0 ? std::max(0.0, std::min(1.0, elp / V.dur)) : 0; vFill(dc, x, y, w, h, V.light ? RGB(215, 215, 220) : RGB(40, 40, 46)); vFill(dc, x, y, (int)(w * p), h, TC); };
-  auto msgBox = [&](int x, int y, int w, int h) { if (V.msg.empty()) return; vFill(dc, x, y, w, h, mfl ? RGB(20, 20, 20) : RGB(242, 155, 56)); vText(dc, V.msg, x + h / 4, y, w - h / 2, h, (int)(h * 0.52), FW_BOLD, mfl ? RGB(242, 155, 56) : RGB(26, 18, 6), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS); panels.push_back({x, y, x + w, y + h}); };
+  auto msgBox = [&](int x, int y, int w, int h) { if (V.msg.empty()) return; vFill(dc, x, y, w, h, mfl ? RGB(20, 20, 20) : RGB(242, 155, 56)); vText(dc, V.msg, x + h / 4, y, w - h / 2, h, (int)(h * 0.52), FW_BOLD, mfl ? RGB(242, 155, 56) : RGB(26, 18, 6), DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS); panels.push_back({x, y, x + w, y + h}); };
   if (V.kind == 3) { RECT a = {0, 0, W, H}; HBRUSH b = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &a, b); DeleteObject(b); }
   else vFill(dc, 0, 0, W, H, BG);
   if (V.kind == 1) {   // Bühne: Redezeit groß

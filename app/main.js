@@ -219,11 +219,11 @@ async function engsAuto() { let o = null; try { o = JSON.parse(fs.readFileSync(E
   for (const [k, v] of o.wins || []) ENGS.wins.set(k, v); for (const [k, v] of o.dls || []) ENGS.dls.set(k, v); ENGS.pgm = o.pgm; ENGS.pvw = o.pvw; for (const [k, v] of o.pl || []) ENGS.pl.set(k, v); ENGS.ovl = o.ovl || {}; if (o.gfx) GFX.cfg = o.gfx;
   log('Videomaschine lief beim Beenden – starte sie wieder'); try { await engStart(); await engRestore(); engEvent({ t: 'restart', n: 0, restored: true, auto: true }); } catch (e) { log('Videomaschine Autostart: ' + e.message); } }
 /* ---------- In-to-Out-Latenz der SDI-Ausgänge (wie Aximmetry): Bilder Vorlauf bei der Karte. Wird sie nicht gehalten, kommt eine Meldung mit Lösung. ---------- */
-const LAT = { prev: new Map(), lastMsg: new Map(), busy: false };
+const LAT = { prev: new Map(), lastMsg: new Map(), born: new Map(), busy: false };
 async function latApply() { if (ENG.sock && HWS.outLat) await engRaw({ c: 'outlat', lat: HWS.outLat }); }
 setInterval(async () => { if (!ENG.sock || LAT.busy) return; const r = await engRaw({ c: 'outs' }, 2500); if (!r || !r.ok) return; const now = Date.now();
-  for (const o of r.list || []) { if (o.kind !== 'sdi') continue; const bad = (o.latMiss || 0) + (o.late || 0) + (o.dropped || 0), p = LAT.prev.get(o.win); LAT.prev.set(o.win, bad);
-    if (p == null || bad <= p) continue; if (now - (LAT.lastMsg.get(o.win) || 0) < 15000) continue; LAT.lastMsg.set(o.win, now);
+  for (const o of r.list || []) { if (o.kind !== 'sdi') continue; const bad = (o.latMiss || 0) + (o.late || 0) + (o.dropped || 0), p = LAT.prev.get(o.win); LAT.prev.set(o.win, bad); if (!LAT.born.has(o.win)) LAT.born.set(o.win, now);
+    if (p == null || bad <= p || now - LAT.born.get(o.win) < 5000) continue;   // Anlaufbilder beim Anlegen/Umstellen zählen nicht if (now - (LAT.lastMsg.get(o.win) || 0) < 15000) continue; LAT.lastMsg.set(o.win, now);
     const msg = `SDI-Ausgang ${o.name || o.win}: In-to-Out-Latenz von ${o.lat} Bildern wird nicht gehalten (${bad - p} Bilder zu spät).`, hint = `Lösung: ⚙ Einstellungen → Hardware → In-to-Out-Latenz auf ${Math.min(8, (o.lat || 3) + 1)} stellen oder „Latenz automatisch ermitteln“.`;
     log(msg + ' ' + hint); engEvent({ t: 'latency', win: o.win, lat: o.lat, msg, hint }); } }, 2000);
 async function latAuto() {   // kleinsten Wert suchen, der sauber läuft (je Stufe 4 s messen)
@@ -307,7 +307,9 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c; if (
   else if (c === 'master') { const id = cmd._orig || cmd.id; for (const [k, w] of ENGS.wins) w.master = k === id; for (const [k, w] of ENGS.dls) w.master = k === id; }
   else if (c === 'lut') { if (cmd.file) ENGS.lut.set(cmd.i, { file: cmd.file, mix: cmd.mix }); else ENGS.lut.delete(cmd.i); }
   else if (c === 'open') ENGS.inputs.add(cmd.i); else if (c === 'close') ENGS.inputs.delete(cmd.i);
-  else if (c === 'win') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } for (const [k, w] of ENGS.wins) if (w.mon === cmd.mon) ENGS.wins.delete(k);   /* ein Monitor = ein Ausgang */ ENGS.wins.set(res.win, Object.assign({ mon: cmd.mon, which: cmd.which, master: !!cmd.master }, cmd.w ? { w: cmd.w, h: cmd.h, hz: cmd.hz } : {})); ENGS.map.set(res.win, res.win); }
+  else if (c === 'win') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } for (const [k, w] of ENGS.wins) if (w.mon === cmd.mon) ENGS.wins.delete(k);   /* ein Monitor = ein Ausgang */ ENGS.wins.set(res.win, Object.assign({ mon: cmd.mon, which: cmd.which, master: !!cmd.master }, cmd.w ? { w: cmd.w, h: cmd.h, hz: cmd.hz } : {})); ENGS.map.set(res.win, res.win);
+    if (!cmd.w) { const key = res.win; engRaw({ c: 'monitors' }).then(m => { const x = ((m && m.list) || []).find(z => z.i === cmd.mon), w = ENGS.wins.get(key);   /* ohne gewähltes Format: das gerade laufende merken (nach PC-Neustart stellt Windows sonst 60 Hz ein) */
+      if (x && w && !x.primary && x.pw && x.hz) { w.w = x.pw; w.h = x.ph; w.hz = x.hz; engsSave(); } }).catch(() => {}); } }
   else if (c === 'winclose') ENGS.wins.delete(cmd._orig || cmd.id);
   else if (c === 'map' && cmd.win != null) { const id = cmd._orig || cmd.win, w = ENGS.wins.get(id) || ENGS.dls.get(id); if (w) w.crop = { x: cmd.x, y: cmd.y, w: cmd.w, h: cmd.h, mode: cmd.mode | 0 }; }   // Feed-Mapping: Ausschnitt merken
   else if (c === 'state') { ENGS.pgm = res.program; ENGS.pvw = res.preview; }
@@ -326,6 +328,9 @@ async function atonDevs() {   // Ton-Geräte (ASIO, Mikrofone, Abhören) – auc
   const JN = ATON.jin; if (JN) { for (const [k, x] of Object.entries(JN.s || {})) if (x && x.file) { await engRaw({ c: 'jload', slot: +k, file: x.file, name: x.name || '' }); if (x.cfg) await engRaw(Object.assign({ c: 'jcfg', slot: +k }, x.cfg)); } if (JN.v && Object.keys(JN.v).length) await engRaw(Object.assign({ c: 'jvol' }, JN.v)); }
   const ND = ATON.ndi; if (ND) { for (const [k, x] of Object.entries(ND.in || {})) await engRaw({ c: 'ndiin', k: +k, src: x.src, name: x.name }); for (const [o, x] of Object.entries(ND.out || {})) await engRaw(Object.assign({ c: 'ndiout', out: +o }, x)); } }
 setInterval(async () => { if (!ENG.sock || !ENGS.pl.size) return; const r = await engRaw({ c: 'pllist' }, 1500); if (!r || !r.ok) return; const now = Date.now(); for (const x of r.list || []) ENGS.plpos.set(x.p, { pos: x.pos, state: x.state, t: now }); }, 1000);
+/* Format eines Monitors über „Monitore & Takt“ geändert: laufende Monitor-Ausgänge merken sich das jetzt laufende Format (für den Wiederanlauf) */
+ipcMain.on('fz-dsp-set', () => { setTimeout(() => { if (!ENG.sock) return; engRaw({ c: 'monitors' }).then(m => { const L = (m && m.list) || []; let ch = false;
+  for (const w of ENGS.wins.values()) { const x = L.find(z => z.i === w.mon); if (x && !x.primary && x.pw && x.hz && (w.w !== x.pw || w.h !== x.ph || w.hz !== x.hz)) { w.w = x.pw; w.h = x.ph; w.hz = x.hz; ch = true; } } if (ch) engsSave(); }).catch(() => {}); }, 600); });
 async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle letzten Zustand wieder her');
   await engRaw(Object.assign({ c: 'format' }, ENGS.fmt)); await latApply().catch(() => {}); for (const i of ENGS.inputs) { await engRaw({ c: 'open', i }); if (ENGS.indl.get(i)) await engRaw({ c: 'indelay', i, ms: ENGS.indl.get(i) }); atonApply(i); }
   for (const [i, x] of ENGS.lut) await engRaw({ c: 'lut', i, file: x.file, mix: x.mix });

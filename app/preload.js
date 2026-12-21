@@ -36,7 +36,7 @@ contextBridge.exposeInMainWorld('fzApp', {
   /* Monitor-Format aus Flitzi heraus (vorübergehend, beim Beenden zurück) */
   display: ENG ? {
     monitors: () => ENG.monitors(), modes: i => ENG.displayModes(i), current: i => ENG.displayCurrent(i),
-    set: (i, w, h, hz) => ENG.setDisplayMode(i, w, h, hz), reset: i => ENG.resetDisplayMode(i), resetAll: () => ENG.resetAllDisplayModes()
+    set: (i, w, h, hz) => { const r = ENG.setDisplayMode(i, w, h, hz); try { ipcRenderer.send('fz-dsp-set'); } catch (e) {} return r; }, reset: i => ENG.resetDisplayMode(i), resetAll: () => ENG.resetAllDisplayModes()
   } : null,
   engine: ENG ? {
     start: (w, h, fn, fd) => ENG.start(w, h, fn, fd), stop: () => ENG.stop(), running: () => ENG.running(),

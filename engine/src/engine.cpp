@@ -496,7 +496,7 @@ static const int AH_N = 256; static ABlk gAH[AH_N]; static int64_t gTick = 0; st
 static float gMpkL = 0, gMpkR = 0; static double gTonePh = 0; static std::mutex gAudM; static std::deque<std::vector<float>> gAudQ; static std::condition_variable gAudCv; static std::atomic<bool> gAudConn{false};
 static const ABlk* aBlk(int64_t tick);
 /* ---------- Notbetrieb: hängt die Takt-Schleife (Treiber, Grafikkarte), füttert ein eigener Faden die SDI-Ausgänge weiter – Standbild oder Notbild, Ton still ---------- */
-static std::atomic<double> gBeat{0}, gTickT{0};   // gTickT: Zeitpunkt des letzten Takts (Bildwechsel des Taktgebers)
+static std::atomic<double> gBeat{0}, gTickT{0}; static bool gClkFb = false; static int* gClkFail = nullptr;   // gTickT: Zeitpunkt des letzten Takts (Bildwechsel des Taktgebers)
 static std::atomic<double> gBeatDummy{0}; static std::atomic<bool> gNot{false}; static std::atomic<uint64_t> gNotN{0}, gNotFr{0}; static std::atomic<int> gNotMode{0};   // 0 Standbild, 1 Notbild, 2 Schwarz
 static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
 static Tex* srcTex(int which, int delay, DOut& dd) { if (which > SRC_VIEW0 && which <= SRC_VIEW0 + 8) return viewTex(which); if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
@@ -564,7 +564,7 @@ struct DlOut {
   std::mutex m; std::vector<IDeckLinkMutableVideoFrame*> free; HANDLE tick = nullptr; BMDTimeValue dur = 1000, next = 0; BMDTimeScale scale = 50000;
   std::atomic<uint64_t> late{0}, dropped{0}, done{0}; Tex uyvy; ID3D12Resource* rb[FRAMES] = {}; UINT pitch = 0; bool rbFull[FRAMES] = {}; int w = 0, h = 0; bool v210 = false; UINT rowB = 0; int texW = 0;
   std::mutex sm; std::vector<uint8_t> last; int lastN = 0;   // sm: Planen bei der Karte
-  std::deque<std::pair<RbFrame*, int64_t>> rq; int64_t aTick = 0; HANDLE feed = nullptr; std::thread fth; std::atomic<bool> fstop{false}; std::atomic<uint64_t> rep{0}, skip{0}, pushN{0};
+  std::deque<std::pair<RbFrame*, int64_t>> rq; int64_t aTick = 0; HANDLE feed = nullptr; std::thread fth; std::atomic<bool> fstop{false}; std::atomic<uint64_t> rep{0}, skip{0}, pushN{0}, aJump{0}; float aLastL = 0, aLastR = 0; int64_t aPrev = -1;
   IDeckLinkConfiguration* cfg = nullptr; bool ppmOk = false; std::atomic<int> ppm{0}; double wT = 0; uint64_t wC = 0, wP = 0, wQ = 0, wN = 0; double ppmAcc = 0, phU = 0, phLast = -1, sx = 0, sy = 0, sxx = 0, sxy = 0, lastErr = 0, lastDelta = 0; int ppmSign = 1;   // Takt-Feinregelung der Karte (Blackmagic: ±127 ppm)
   // Bildsynchronisierer: fertige Bilder warten in rq, die Karte holt im eigenen Takt
 };
@@ -632,7 +632,7 @@ static std::string dlOpen(DlOut* O) {
   O->zc = O->pitch == O->rowB; if (!O->zc) logf("SDI-Ausgang %d: Zeilenlänge passt nicht direkt (%u/%u) – Bild wird kopiert", O->id, O->pitch, O->rowB);
   dlPool(O, FRAMES + gOutLat + 3); O->prevLat = gOutLat;
   BSTR n = nullptr; gIn[O->dev]->dl->GetDisplayName(&n); O->name = bstr(n); O->mode = std::to_string(gH) + (gInter ? "i" : "p") + std::to_string((int)round((double)gFpsN / gFpsD * (gInter ? 2 : 1)));
-  O->rq.clear(); O->aTick = 0; O->wT = 0; O->phU = 0; O->phLast = -1; O->lastErr = 0; O->lastDelta = 0; O->ppmSign = 1; O->fstop = false; O->fth = std::thread(dlFeed, O);
+  O->rq.clear(); O->aTick = 0; O->aPrev = -1; O->aLastL = O->aLastR = 0; O->wT = 0; O->phU = 0; O->phLast = -1; O->lastErr = 0; O->lastDelta = 0; O->ppmSign = 1; O->fstop = false; O->fth = std::thread(dlFeed, O);
   logf("SDI-Ausgang %d auf %s (%s)%s", O->id, O->name.c_str(), O->mode.c_str(), O->master ? " – gibt den Takt vor" : ""); return "";
 }
 static void dlClose(DlOut* O) { if (O->fth.joinable()) { O->fstop = true; ReleaseSemaphore(O->feed, 1, nullptr); O->fth.join(); } O->rq.clear();   // erst den Zubringer anhalten
@@ -701,8 +701,15 @@ static std::string dlIdent(int secs) {
   return a + "]"; }
 static void dlSchedOne(DlOut* O, IDeckLinkVideoFrame* f, int64_t atick) {   // ein Bild (und den Ton dazu) an die Karte
   HRESULT hr = O->out->ScheduleVideoFrame(f, O->next, O->dur, O->scale);
-  if (O->aOn) { const ABlk* B = O->src == 3 ? nullptr : aBlk(atick - (O->src == 0 ? O->delay : 0)); unsigned n = B ? (unsigned)(B->s.size() / 2) : (unsigned)std::lround(48000.0 * O->dur / O->scale);
-    O->abuf.resize((size_t)n * 2); for (size_t k = 0; k < (size_t)n * 2; k++) O->abuf[k] = B ? (int32_t)std::lround(std::max(-1.f, std::min(1.f, B->s[k])) * 2147483520.0) : 0;
+  if (O->aOn) {   /* Ton gehört immer zu genau diesem Bild (gleiche Zeitmarke, gleicher Takt) → kein Versatz. Wird ein Bild wiederholt oder
+                    ausgelassen, passiert mit dem Ton dasselbe; der Übergang wird in 2 ms weich überblendet (kein Knacken). */
+    const ABlk* B = O->src == 3 || atick < 0 ? nullptr : aBlk(atick - (O->src == 0 ? O->delay : 0)); unsigned n = B ? (unsigned)(B->s.size() / 2) : (unsigned)std::lround(48000.0 * O->dur / O->scale);
+    const bool cont = atick >= 0 && atick == O->aPrev + 1; if (!cont && O->aPrev >= 0) O->aJump++; const unsigned xf = cont ? 0u : std::min(96u, n);
+    O->abuf.resize((size_t)n * 2);
+    for (unsigned k = 0; k < n; k++) { float L = B ? B->s[(size_t)k * 2] : 0.f, R = B ? B->s[(size_t)k * 2 + 1] : 0.f;
+      if (k < xf) { float w = (float)(k + 1) / (float)(xf + 1); L = O->aLastL * (1 - w) + L * w; R = O->aLastR * (1 - w) + R * w; }
+      O->abuf[(size_t)k * 2] = (int32_t)std::lround(std::max(-1.f, std::min(1.f, L)) * 2147483520.0); O->abuf[(size_t)k * 2 + 1] = (int32_t)std::lround(std::max(-1.f, std::min(1.f, R)) * 2147483520.0); }
+    if (n) { O->aLastL = B ? B->s[(size_t)(n - 1) * 2] : 0.f; O->aLastR = B ? B->s[(size_t)(n - 1) * 2 + 1] : 0.f; } O->aPrev = atick;
     unsigned wr = 0; O->out->ScheduleAudioSamples(O->abuf.data(), n, O->next, O->scale, &wr); }
   O->next += O->dur; (void)hr; }
 /* SDI als Bildsynchronisierer (wie ein Frame-Sync im Broadcast): Die Takt-Schleife legt fertige Bilder in eine kurze Warteschlange,
@@ -718,16 +725,16 @@ static void dlSend() {   // Takt-Schleife: fertige Bilder (Grafikkarte durch) in
       while (O->rq.size() > 2) { O->rq.pop_front(); O->skip++; } } }   // höchstens 2 wartend: Spielraum für Schwankungen, kaum Latenz   // Karte langsamer als der Takt: ältestes Bild fällt weg
 }
 static bool dlFeedOne(DlOut* O) {   // ein Bild an die Karte (sm hält der Aufrufer)
-  IDeckLinkVideoFrame* send = nullptr; int64_t ft = -1;
+  IDeckLinkVideoFrame* send = nullptr; int64_t ft = -1; bool rpt = false;
   auto cardFrame = [&]() -> IDeckLinkMutableVideoFrame* { std::lock_guard<std::mutex> l(O->m); if (O->free.empty()) return nullptr; auto* f = O->free.back(); O->free.pop_back(); return f; };
   if (gNot && gNotMode != 0) { auto* f = cardFrame(); if (!f) return false; void* d = nullptr; f->GetBytes(&d); notFill(O, (uint8_t*)d); send = f; }   // Notbetrieb: Notbild / Schwarz
   else { RbFrame* F = nullptr;
-    if (!O->rq.empty()) { F = O->rq.front().first; ft = O->rq.front().second; O->rq.pop_front(); } else { F = O->lastSent; if (F) O->rep++; }   // nichts Neues: letztes Bild wiederholen
+    if (!O->rq.empty()) { F = O->rq.front().first; ft = O->rq.front().second; O->rq.pop_front(); } else { F = O->lastSent; if (F) { O->rep++; rpt = true; } }   // nichts Neues: letztes Bild wiederholen
     if (!F) { auto* f = cardFrame(); if (!f) return false; void* d = nullptr; f->GetBytes(&d); if (O->v210) v210Black((uint8_t*)d, O->rowB, O->h); else for (size_t i = 0; i < (size_t)O->rowB * O->h; i += 2) { ((uint8_t*)d)[i] = 128; ((uint8_t*)d)[i + 1] = 16; } send = f; }
     else if (O->zc) { F->pend++; send = F; O->lastSent = F; }
     else { auto* f = cardFrame(); if (!f) { O->dropped++; return false; } void* d = nullptr; f->GetBytes(&d); for (int y = 0; y < O->h; y++) memcpy((uint8_t*)d + (size_t)y * O->rowB, F->p + (size_t)y * O->pitch, (size_t)O->rowB); send = f; O->lastSent = F; } }
   if (gNot) gNotFr++;
-  int64_t at = O->aTick + 1; if (ft >= 0 && (at < ft - 2 || at > ft + 2)) at = ft; O->aTick = at;   // Ton läuft lückenlos weiter, springt nur bei echter Abweichung
+  int64_t at = ft >= 0 ? ft : (rpt ? O->aTick : -1); O->aTick = at < 0 ? O->aTick : at;   // Ton = Ton genau dieses Bildes (Wiederholung: gleicher Ton, Notbild/Schwarz: Stille)
   dlSchedOne(O, send, at); return true; }
 /* Takt-Nachführung (Software-PLL, nur wenn die Karte frei läuft und nicht selbst Taktgeber ist):
    Bei jedem gezeigten Bild der Karte wird die Phase gegen den Takt der Maschine gemessen (Hochpräzisions-Uhr). Die Steigung der Phase
@@ -1127,12 +1134,25 @@ static void renderLoop() {
         if (wr.left != mr.left || wr.top != mr.top || wr.right != mr.right || wr.bottom != mr.bottom) { std::string e; flushGpu(); winClose(W); if (!winOpen(W, e)) { logf("Ausgang %d: Monitor %d nicht mehr da (%s)", W->id, W->monitor + 1, e.c_str()); W->dead = true; } else logf("Ausgang %d: Monitor %d hat sich geändert, neu angelegt (%dx%d)", W->id, W->monitor + 1, W->w, W->h); } } }
     // Takt: Monitor-Bildwechsel des Master-Ausgangs – sonst Präzisions-Uhr
     DlOut* D = dlMaster(); Win* M = D ? nullptr : master(); const double per = (double)gFpsD / gFpsN; bool fly = false;   // bei Halbbildern (1080i50) ist gFpsN = 25 Vollbilder
+    /* Taktgeber wie eingestellt. Fällt er aus (Karte liefert keine Takte mehr, Monitor weg), übernimmt bis zu seiner Rückkehr der Ersatz
+       in fester Reihenfolge: SDI mit Referenz → anderer SDI-Ausgang → Monitor-Ausgang → interne Präzisions-Uhr. */
+    { static int failN = 0; static bool inFb = false; static void* lastClk = nullptr; DlOut* setD = D; Win* setM = M;
+      bool setOk = setD ? (!setD->dead && setD->out) : setM ? (!setM->dead && setM->sc) : true;
+      if (inFb && setOk) { bool back = setD ? WaitForSingleObject(setD->tick, 0) == WAIT_OBJECT_0 : true;   // eingestellter Taktgeber liefert wieder Takte?
+        if (back) { inFb = false; failN = 0; logf("Taktgeber %s wieder da – Takt kommt wieder von dort", setD ? ("SDI " + std::to_string(setD->dev + 1)).c_str() : setM ? ("Monitor " + std::to_string(setM->monitor + 1)).c_str() : "Uhr"); } }
+      if (!setOk || failN >= 3) { if (!inFb) { inFb = true; } D = nullptr; M = nullptr;
+        for (auto& kv : gDl) { DlOut* x = kv.second; if (x != setD && !x->dead && x->out && dlRefLocked(x)) { D = x; break; } }
+        if (!D) for (auto& kv : gDl) { DlOut* x = kv.second; if (x != setD && !x->dead && x->out) { D = x; break; } }
+        if (!D) for (auto& kv : gWins) { Win* w = kv.second; if (w != setM && !w->dead && w->sc) { M = w; break; } } }
+      void* clk = D ? (void*)D : (void*)M; if (clk != lastClk) { if (D) while (WaitForSingleObject(D->tick, 0) == WAIT_OBJECT_0) {}   // aufgestaute Takte verwerfen (sonst kurzer Bildsturm)
+        if (inFb) logf("Taktgeber ausgefallen – Ersatz-Takt kommt jetzt von %s", D ? ("SDI " + std::to_string(D->dev + 1)).c_str() : M ? ("Monitor " + std::to_string(M->monitor + 1)).c_str() : "interner Uhr"); lastClk = clk; }
+      gClkFb = inFb; gClkFail = &failN; }
     if (D) {   // Takt = Ausgabe-Uhr der Karte (mit Referenz am Ref-In: genlocked)
-      if (WaitForSingleObject(D->tick, (DWORD)(per * 1500)) == WAIT_OBJECT_0) next = qnow();
-      else { fly = true; next += per; double w = next - qnow(); if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } else next = qnow(); } }
+      if (WaitForSingleObject(D->tick, (DWORD)(per * 1500)) == WAIT_OBJECT_0) { next = qnow(); if (!gClkFb) *gClkFail = 0; }
+      else { fly = true; if (!gClkFb) (*gClkFail)++; next += per; double w = next - qnow(); if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } else next = qnow(); } }
     else if (M) { if (!M->out) M->sc->GetContainingOutput(&M->out);
-      if (M->out && SUCCEEDED(M->out->WaitForVBlank())) { double t = qnow(); if (M->lastVb > 0 && M->period > 0) { double gap = t - M->lastVb; if (gap > M->period * 1.5) M->glitches += (uint64_t)(gap / M->period + 0.5) - 1; if (gap > M->period * 4) fly = true; } M->lastVb = t; next = t; }   // Takt = Bildwechsel genau dieses Monitors
-      else { fly = true; next += per; double w = next - qnow(); if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } else next = qnow(); } }   // Flywheel: Monitor weg → Uhr im letzten Takt
+      if (M->out && SUCCEEDED(M->out->WaitForVBlank())) { double t = qnow(); if (!gClkFb) *gClkFail = 0; if (M->lastVb > 0 && M->period > 0) { double gap = t - M->lastVb; if (gap > M->period * 1.5) M->glitches += (uint64_t)(gap / M->period + 0.5) - 1; if (gap > M->period * 4) fly = true; } M->lastVb = t; next = t; }   // Takt = Bildwechsel genau dieses Monitors
+      else { fly = true; if (!gClkFb) (*gClkFail)++; next += per; double w = next - qnow(); if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } else next = qnow(); } }   // Flywheel: Monitor weg → Uhr im letzten Takt
     else { next += per; double w = next - qnow(); if (w < -per) { late++; next = qnow(); } else if (w > 0) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(w * 1e7); SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE); WaitForSingleObject(timer, 1000); } }
     if (fly) flyN++; gTickT = next;
     double t0 = qnow(); double stT[16]; int stI = 0; auto st = [&] { stT[stI++] = qnow(); };   // Zeit je Stufe (zeigt bei langsamen Bildern, welche Stufe bremst)
@@ -1161,7 +1181,7 @@ static void renderLoop() {
       SYSTEM_INFO sinfo; GetSystemInfo(&sinfo); pk0 = pk; pu0 = pu; si0 = si; sk0 = sk; su0 = su;
       uint64_t gl = 0; for (auto& kv : gWins) gl += kv.second->glitches; for (auto& kv : gDl) gl += kv.second->late + kv.second->dropped;
       std::lock_guard<std::mutex> l(gSM); gS.fps = n / dt; gS.cpuMs = n ? sumC / n : 0; gS.cpuMsMax = mxC; gS.gpuMs = gN ? sumG / gN : 0; gS.gpuMsMax = mxG; gS.frames += n; gS.late += late; gS.glitches = gl;
-      gS.cpuProc = sysT > 0 ? proc / sysT * 100 : 0; gS.cpuSys = sysT > 0 ? (sysT - idle) / sysT * 100 : 0; gS.clock = D ? "SDI " + std::to_string(D->dev + 1) : M ? "Monitor " + std::to_string(M->monitor + 1) : "Uhr"; gS.free = flyN > 0; gS.ref = D ? (dlRefLocked(D) ? 1 : 0) : -1; flyN = 0;
+      gS.cpuProc = sysT > 0 ? proc / sysT * 100 : 0; gS.cpuSys = sysT > 0 ? (sysT - idle) / sysT * 100 : 0; gS.clock = (D ? "SDI " + std::to_string(D->dev + 1) : M ? "Monitor " + std::to_string(M->monitor + 1) : std::string("Uhr")) + (gClkFb ? " (Ersatz)" : ""); gS.free = flyN > 0; gS.ref = D ? (dlRefLocked(D) ? 1 : 0) : -1; flyN = 0;
       n = 0; sumC = mxC = sumG = mxG = 0; gN = 0; late = 0;
       std::lock_guard<std::mutex> l2(gInM); for (In* I : gIn) { uint64_t f = I->frames, dr = I->dropped; I->rate = (f - I->lf) / dt; I->dropRate = (dr - I->ld) / dt; I->lf = f; I->ld = dr; } }
   }
@@ -1293,7 +1313,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (nd >= 0) { std::lock_guard<std::mutex> l(gNdiOutM); auto n = gNdiOut.find(nd); if (n != gNdiOut.end()) n->second->crop = C; } });
     return r.done(); }
   if (c == "outs") { std::string a = "["; bool f = true; for (auto& kv : gWins) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "monitor").n("mon", kv.second->monitor).b("sync", kv.second->master).n("hz", kv.second->period > 0 ? 1 / kv.second->period : 0).n("dropped", (double)kv.second->glitches).n("delay", kv.second->delay).n("src", kv.second->which).n("w", kv.second->w).n("h", kv.second->h).k("crop").raw(cropJson(kv.second->crop)).done(); }
-    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("under", (double)kv.second->under).n("latMiss", (double)kv.second->latMiss).n("rep", (double)kv.second->rep).n("skip", (double)kv.second->skip).n("ppm", kv.second->ppm.load()).b("ppmOk", kv.second->ppmOk).n("lat", gOutLat).b("direct", kv.second->zc).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
+    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("under", (double)kv.second->under).n("latMiss", (double)kv.second->latMiss).n("rep", (double)kv.second->rep).n("skip", (double)kv.second->skip).n("aJump", (double)kv.second->aJump).n("ppm", kv.second->ppm.load()).b("ppmOk", kv.second->ppmOk).n("lat", gOutLat).b("direct", kv.second->zc).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
     for (auto& kv : gEnc) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "enc").b("conn", kv.second->conn).n("sent", (double)kv.second->sent).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).done(); }
     return r.k("list").raw(a + "]").done(); }
   if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }

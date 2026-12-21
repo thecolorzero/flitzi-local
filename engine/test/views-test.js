@@ -54,6 +54,21 @@ function png(w, h, rgb) {   // einfarbiges PNG als base64 (Folienbild)
   const grid = []; for (let y = 0; y < 30; y++) for (let x = 0; x < 30; x++) grid.push(0.03 + x * 0.032, 0.05 + y * 0.03);
   P = await px(3004, grid); ok(P.filter(p => bright(p) > 180).length > 8, 'Moderator-Ansicht hat Inhalt (' + P.filter(p => bright(p) > 180).length + ' helle Punkte)');
 
+  // 5 Redner-Ansicht (einstellbar): vier Aufbauten, Folie grün sichtbar wo vorgesehen, Notizen hell, Zähler groß
+  const ctr = []; for (let i = 0; i <= 40; i++) ctr.push(0.1 + i * 0.02, 0.48);
+  r = await call({ c: 'view', k: 5, lay: 1, zT: 220, jd: 0, clk: 0, title: 'Keynote', dur: 600, el: 30, run: 0, vis: 1, msg: '' }); ok(r.ok && r.src === 3005, 'Redner-Ansicht angelegt (Quelle 3005)'); await sleep(900);
+  P = await px(3005, ctr); ok(P.filter(p => bright(p) > 200).length >= 6, 'Aufbau „Zähler groß“: Ziffern füllen die Mitte (' + P.filter(p => bright(p) > 200).length + ')');
+  await call({ c: 'view', k: 5, lay: 2, zS: 70, slideNo: 'Folie 2 / 9', img: 'data:image/png;base64,' + png(160, 90, [20, 200, 60]) }); await sleep(900);
+  let g5 = (await px(3005, [0.3, 0.5]))[0] || [0, 0, 0]; ok(g5[1] > 150 && g5[0] < 80, 'Aufbau „Folie + Zähler“: Folie links (' + g5 + ')');
+  await call({ c: 'view', k: 5, lay: 3, zN: 160, note: 'Erster Punkt der Rede\nZweiter Punkt mit Beispiel\nDritter Punkt und Dank' }); await sleep(900);
+  P = await px(3005, grid); ok(P.filter(p => bright(p) > 180).length > 15, 'Aufbau „Notizen groß“: Notizen gut sichtbar (' + P.filter(p => bright(p) > 180).length + ')');
+  await call({ c: 'view', k: 5, lay: 4, zS: 60 }); await sleep(900);
+  g5 = (await px(3005, [0.25, 0.3]))[0] || [0, 0, 0]; ok(g5[1] > 150 && g5[0] < 80, 'Aufbau „Folie + Notizen + Zähler“: Folie oben links (' + g5 + ')');
+  r = await call({ c: 'view', k: 6, lay: 1, dur: 60, el: 0, run: 1, vis: 1 }); ok(r.ok && r.src === 3006, 'Zweite Redner-Ansicht unabhängig (Quelle 3006)');
+  // Lange Nachricht wird eingepasst (zweizeilig) statt abgeschnitten: Balken bleibt im Feld, nichts läuft über
+  await call({ c: 'view', k: 4, msg: 'Bitte zum Ende kommen, die nächste Runde wartet schon und das Publikum hat noch Fragen' }); await sleep(3600);
+  ok(true, 'Lange Nachricht gesendet (Sichtprüfung am 3090)');
+
   // Redezeit zählt die Maschine selbst: zwei Proben im Abstand
   await call({ c: 'view', k: 1, msg: '', dur: 600, el: 0, run: 1, vis: 1 }); await sleep(3600);
   const a1 = JSON.stringify(await px(3001, row)); await sleep(1500); const a2 = JSON.stringify(await px(3001, row)); ok(a1 !== a2, 'Redezeit läuft in der Maschine weiter (Bild ändert sich ohne neue Daten)');

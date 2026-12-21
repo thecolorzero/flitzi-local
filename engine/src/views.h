@@ -45,6 +45,7 @@ struct View {
   std::mutex m; bool used = false; int kind = 0, ver = 0, drawnVer = -1, lastKey = INT_MIN, lastState = 0; double flashAt = -10, msgAt = -10;
   std::wstring title, spk, next, msg, note, lbl = L"Redezeit", slideNo; bool light = false, tmVis = true; double dur = 0, el = 0, at = 0; bool run = false; int warn = 120;
   std::vector<uint8_t> slide; int sw = 0, sh = 0; std::wstring lastMsg;
+  int lay = 2, zT = 100, zN = 100, zS = 70; bool jd = true, clk = true;   // Redner-Ansicht (5/6): Aufbau 1 Zähler groß · 2 Folie + Zähler · 3 Notizen groß · 4 Folie + Notizen + Zähler; Größen in %
   std::vector<uint8_t> cpu; int w = 0, h = 0; bool dirty = false, has = false;   // fertiges Bild (BGRA, vormultipliziert)
   Tex tex, out; UINT pitch = 0; ID3D12Resource* up[FRAMES] = {}; int texSrv = -1, outSrv = -1;
 };
@@ -112,6 +113,36 @@ static bool viewPaint(View& V, int W, int H, double now) {
       vText(dc, V.lbl, bx, by + bh / 14, bw, bh / 4, bh / 6, FW_BOLD, RGB(150, 150, 160), DT_CENTER | DT_SINGLELINE); vText(dc, T, bx, by + bh / 4, bw, bh * 3 / 5, bh * 52 / 100, FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
       double p = V.dur > 0 ? std::max(0.0, std::min(1.0, elp / V.dur)) : 0; vFill(dc, bx, by + bh - bh / 14, bw, bh / 14, RGB(40, 40, 46)); vFill(dc, bx, by + bh - bh / 14, (int)(bw * p), bh / 14, TC); panels.push_back({bx, by, bx + bw, by + bh}); }
     msgBox(W / 10, H / 20, W * 8 / 10, H / 9); }
+  else if (V.kind == 5) {   // Redner-Ansicht, vom Nutzer eingestellt
+    const double kT = V.zT / 100.0, kN = V.zN / 100.0; const int m = W / 40, top = H / 22;
+    auto slideIn = [&](int x, int y, int w, int h) { vFill(dc, x, y, w, h, RGB(0, 0, 0));
+      if (!V.slide.empty() && V.sw > 0) { double k = std::min((double)w / V.sw, (double)h / V.sh); int dw = (int)(V.sw * k), dh = (int)(V.sh * k);
+        BITMAPINFO sb = {}; sb.bmiHeader.biSize = sizeof(sb.bmiHeader); sb.bmiHeader.biWidth = V.sw; sb.bmiHeader.biHeight = -V.sh; sb.bmiHeader.biPlanes = 1; sb.bmiHeader.biBitCount = 32;
+        SetStretchBltMode(dc, HALFTONE); SetBrushOrgEx(dc, 0, 0, nullptr); StretchDIBits(dc, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh, 0, 0, V.sw, V.sh, V.slide.data(), &sb, DIB_RGB_COLORS, SRCCOPY); }
+      else vText(dc, L"Keine Folie", x, y, w, h, H / 24, FW_SEMIBOLD, MU, DT_CENTER | DT_VCENTER | DT_SINGLELINE); };
+    auto notes = [&](int x, int y, int w, int h, int basePx) { vFill(dc, x, y, w, h, V.light ? RGB(232, 232, 236) : RGB(22, 22, 26));
+      vText(dc, V.note.empty() ? L"Keine Notiz." : V.note, x + W / 80, y + H / 60, w - W / 40, h - H / 30, (int)(basePx * kN), FW_NORMAL, V.note.empty() ? MU : TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); };
+    auto timer = [&](int x, int y, int w, int h, int basePx) { if (!(V.tmVis && V.dur > 0)) { if (V.clk) vText(dc, vClock(), x, y, w, h, (int)(basePx * kT), FW_SEMIBOLD, MU, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift"); return; }
+      const int lh = std::max(H / 30, h / 9); vText(dc, V.lbl, x, y, w, lh, lh * 2 / 3, FW_BOLD, MU, DT_CENTER | DT_SINGLELINE);
+      vText(dc, T, x, y + lh, w, h - lh * 2, (int)(basePx * kT), FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift"); bar(x + w / 10, y + h - lh / 2, w * 8 / 10, std::max(3, H / 120)); };
+    auto head = [&](int x, int w) { if (V.jd && !now2.empty()) { vText(dc, L"JETZT", x, top, w / 4, H / 24, H / 36, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, now2, x, top + H / 26, w * 3 / 4, H / 16, H / 22, FW_SEMIBOLD, TX, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS); }
+      if (V.clk) vText(dc, vClock(), x + w * 3 / 4, top, w / 4, H / 12, H / 20, FW_SEMIBOLD, MU, DT_RIGHT | DT_SINGLELINE, L"Bahnschrift"); };
+    auto nextLine = [&](int x, int y, int w, int h) { if (!V.jd || V.next.empty()) return; vText(dc, L"DANACH", x, y, w, h / 3, h / 4, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, V.next, x, y + h / 3, w, h * 2 / 3, h / 3, FW_SEMIBOLD, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); };
+    const int hdr = (V.jd || V.clk) ? H * 13 / 100 : top;   // Kopfzeile Jetzt / Uhr
+    if (V.lay == 1) { head(m, W - 2 * m); timer(0, hdr, W, H * 62 / 100, H * 40 / 100);
+      if (!V.msg.empty()) msgBox(0, H * 80 / 100, W, H * 16 / 100); else nextLine(m, H * 82 / 100, W - 2 * m, H * 15 / 100); }
+    else if (V.lay == 3) { const int cw = W * 30 / 100; head(m, W - cw - 3 * m); timer(W - cw - m, top, cw, hdr + H / 8, H * 12 / 100);
+      const int ny = hdr + H / 8 + H / 40, nb = !V.msg.empty() ? H * 84 / 100 : H - top; notes(m, ny, W - 2 * m, nb - ny, H / 14);
+      if (!V.msg.empty()) msgBox(m, H * 86 / 100, W - 2 * m, H * 11 / 100); }
+    else { const int sW = std::max(W * 40 / 100, std::min(W * 85 / 100, W * V.zS / 100)), rx = m + sW + m, rw = W - rx - m;
+      if (V.lay == 2) { slideIn(m, top, sW, H - 2 * top); }
+      else { const int sh = (H - 2 * top) * 58 / 100; slideIn(m, top, sW, sh); notes(m, top + sh + H / 60, sW, H - 2 * top - sh - H / 60, H / 22); }
+      if (V.clk) vText(dc, vClock(), rx, top, rw, H / 12, H / 20, FW_SEMIBOLD, MU, DT_RIGHT | DT_SINGLELINE, L"Bahnschrift");
+      timer(rx, top + H / 10, rw, H * 32 / 100, std::min(H * 15 / 100, rw * 30 / 100));
+      if (!V.slideNo.empty()) vText(dc, V.slideNo, rx, top + H * 43 / 100, rw, H / 18, H / 30, FW_SEMIBOLD, MU, DT_CENTER | DT_SINGLELINE);
+      if (!V.msg.empty()) msgBox(rx - W / 100, H * 52 / 100, rw + W / 50, H / 8);
+      if (V.jd && !now2.empty()) { vText(dc, L"JETZT", rx, H * 67 / 100, rw, H / 24, H / 36, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, now2, rx, H * 67 / 100 + H / 26, rw, H / 12, H / 30, FW_SEMIBOLD, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); }
+      nextLine(rx, H * 80 / 100, rw, H * 15 / 100); } }
   else {   // 4: Moderation
     const int lx = W / 30, lw = W * 58 / 100, rx = lx + lw + W / 30, rw = W - rx - W / 30;
     vText(dc, L"JETZT", lx, H / 20, lw, H / 22, H / 32, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE);
@@ -136,10 +167,13 @@ static void viewThreadStart() {
   std::thread([] { while (gRun) { const int W = gW, H = gH; const double now = qnow(); bool any = false; for (int i = 1; i <= VIEW_N; i++) { if (gView[i].used) { any = true; viewPaint(gView[i], W, H, now); } } Sleep(any ? 40 : 200); } }).detach(); }
 
 static std::string viewCmd(const JObj& o) {   // {"c":"view","k":1..4, Texte, Redezeit, "img": Folie als base64}
-  int k = (int)jnum(o, "k", 0); if (k < 1 || k > 4) return JW().b("ok", false).t("error", "Ansicht gibt es nicht").done();
+  int k = (int)jnum(o, "k", 0); if (k < 1 || k > 6) return JW().b("ok", false).t("error", "Ansicht gibt es nicht").done();
   View& V = gView[k]; std::vector<uint8_t> img; int iw = 0, ih = 0; bool hasImg = o.count("img") > 0, imgOk = false;
   if (hasImg) { std::vector<uint8_t> raw; std::string s = jstr(o, "img"); if (s.empty()) imgOk = true; else if (unb64(s, raw)) imgOk = wicDecode(raw, img, iw, ih); }
-  { std::lock_guard<std::mutex> l(V.m); V.used = true; V.kind = k;
+  { std::lock_guard<std::mutex> l(V.m); V.used = true; V.kind = k >= 5 ? 5 : k;
+    if (o.count("lay")) V.lay = std::max(1, std::min(4, (int)jnum(o, "lay", 2))); if (o.count("zT")) V.zT = std::max(40, std::min(250, (int)jnum(o, "zT", 100)));
+    if (o.count("zN")) V.zN = std::max(50, std::min(250, (int)jnum(o, "zN", 100))); if (o.count("zS")) V.zS = std::max(40, std::min(85, (int)jnum(o, "zS", 70)));
+    if (o.count("jd")) V.jd = jnum(o, "jd", 1) != 0; if (o.count("clk")) V.clk = jnum(o, "clk", 1) != 0;
     if (o.count("title")) V.title = w8(jstr(o, "title")); if (o.count("spk")) V.spk = w8(jstr(o, "spk")); if (o.count("next")) V.next = w8(jstr(o, "next"));
     if (o.count("msg")) V.msg = w8(jstr(o, "msg")); if (o.count("note")) V.note = w8(jstr(o, "note")); if (o.count("lbl")) V.lbl = w8(jstr(o, "lbl"));
     if (o.count("slideNo")) V.slideNo = w8(jstr(o, "slideNo")); if (o.count("light")) V.light = jnum(o, "light", 0) != 0;

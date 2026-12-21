@@ -201,7 +201,7 @@ static std::string viewCmd(const JObj& o) {   // {"c":"view","k":1..4, Texte, Re
 static std::string mvCmd(const JObj& o) {   // {"c":"mv","on":1,"l":[Quelle, …bis 8],"n0":"Kamera 1",…}
   View& V = gView[MV_K]; { std::lock_guard<std::mutex> l(V.m); V.used = jnum(o, "on", 1) != 0; V.kind = 7;
     auto it = o.find("l"); if (it != o.end()) { gMvC.n = std::min(8, (int)it->second.a.size()); for (int i = 0; i < gMvC.n; i++) gMvC.src[i] = (int)it->second.a[i]; }
-    for (int i = 0; i < 8; i++) { std::string kk = "n" + std::to_string(i); if (o.count(kk)) gMvC.nm[i] = w8(jstr(o, kk)); } V.ver++; }
+    for (int i = 0; i < 8; i++) { std::string kk = "n" + std::to_string(i); if (o.count(kk)) gMvC.nm[i] = w8(jstr(o, kk.c_str())); } V.ver++; }
   viewThreadStart(); return JW().b("ok", true).n("src", SRC_VIEW0 + MV_K).n("n", gMvC.n).done(); }
 
 static Tex* viewTex(int src) { int k = src - SRC_VIEW0; if (k < 1 || k > VIEW_N) return nullptr; View& V = gView[k]; return V.used && V.has && V.out.r ? &V.out : nullptr; }

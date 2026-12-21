@@ -51,7 +51,8 @@ function png(w, h, rgb) {   // einfarbiges PNG als base64 (Folienbild)
 
   // 4 Moderation
   r = await call({ c: 'view', k: 4, title: 'Panel', spk: 'Tom', note: 'Begrüßung\nDank an die Partner', dur: 900, el: 0, run: 1, vis: 1 }); ok(r.ok && r.src === 3004, 'Moderator-Ansicht angelegt'); await sleep(800);
-  P = await px(3004, row); ok(P.some(p => bright(p) > 180), 'Moderator-Ansicht hat Inhalt');
+  const grid = []; for (let y = 0; y < 30; y++) for (let x = 0; x < 30; x++) grid.push(0.03 + x * 0.032, 0.05 + y * 0.03);
+  P = await px(3004, grid); ok(P.filter(p => bright(p) > 180).length > 8, 'Moderator-Ansicht hat Inhalt (' + P.filter(p => bright(p) > 180).length + ' helle Punkte)');
 
   // Redezeit zählt die Maschine selbst: zwei Proben im Abstand
   await call({ c: 'view', k: 1, msg: '', dur: 600, el: 0, run: 1, vis: 1 }); await sleep(3600);

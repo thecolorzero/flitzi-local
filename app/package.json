@@ -1,7 +1,7 @@
 {
   "name": "flitzi-local",
   "productName": "Flitzi Local",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "description": "Flitzi Live als App – ohne Internet, mit DeckLink direkt",
   "main": "main.js",
   "private": true,

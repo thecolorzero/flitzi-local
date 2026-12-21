@@ -1,3 +1,11 @@
+Flitzi Local 2.7.1 – Regie Entwurf 15 und Korrekturen aus dem Hallentest
+
+- Neue Regie (Entwurf 15) jetzt fest in der App: Ausgänge „erst wohin, dann was“, DSK 1/2, Übergänge, Moderator- und Team-Tablets (Gästebetreuung, Backstage, Kunde), Plan/Ist, Moderationskarten
+- Ausgang hinzufügen: SDI-Ausgänge stehen auch da, wenn die Videomaschine noch aus ist – sie startet bei der Auswahl. Ein SDI mit Kamera-Eingang wird markiert
+- SDI verliert Bilder: Warnung direkt in der Ausgangszeile mit „In-to-Out-Latenz +1“. Dazu ein Diagnose-Eintrag im Protokoll
+- Regie neu laden: Programm, Vorschau, Programmpunkt und Ausgabe-Fenster bleiben
+- Publikum/Handys: der lokale Server reicht alle Event-Adressen durch; fehlt das Event, fragt die Regie nicht mehr jede Sekunde
+
 Flitzi Local 2.7.0 – Maschine auf Broadcast-Niveau
 
 Neue Regie (Live · Interaktiv · Ton · Bearbeiten)

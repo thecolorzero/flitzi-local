@@ -655,7 +655,10 @@ static void dlSend() {   // fertige Bilder (Grafikkarte durch) an die Karte – 
     for (int oi = 0; oi < FRAMES; oi++) { int k = ord[oi]; RbFrame* F = O->slotF[k]; if (!F || O->slotFv[k] > done) continue; O->slotF[k] = nullptr;
       std::lock_guard<std::mutex> sl(O->sm); const int lat = gOutLat;
       unsigned int buf = 0; O->out->GetBufferedVideoFrameCount(&buf);
-      if (buf == 0) { O->under++; O->latMiss++; BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp); O->next = hw + O->dur * lat; }   // Karte leergelaufen: Latenz nicht gehalten
+      if (buf == 0) { O->under++; O->latMiss++; BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp);
+        static thread_local ULONGLONG lastLog = 0; ULONGLONG nowMs = GetTickCount64(); if (nowMs - lastLog > 5000) { lastLog = nowMs;   // Diagnose für den 3090-Test: warum leert die Karte jedes Bild?
+          logf("SDI-Diagnose %s: Karte leer, hw=%lld next=%lld dur=%lld scale=%lld lat=%d speed=%.2f late=%llu dropped=%llu under=%llu direkt=%d sync=%d", O->name.c_str(), (long long)hw, (long long)O->next, (long long)O->dur, (long long)O->scale, lat, sp, (unsigned long long)O->late.load(), (unsigned long long)O->dropped.load(), (unsigned long long)O->under.load(), (int)O->zc, (int)O->master); }
+        O->next = hw + O->dur * lat; }   // Karte leergelaufen: Latenz nicht gehalten
       else if ((int)buf > lat + 1) { F->state = 0; O->adjust++; continue; }   // zu viel Vorlauf (Latenz verkleinert): dieses Bild auslassen
       IDeckLinkVideoFrame* send = F; IDeckLinkMutableVideoFrame* cp = nullptr;
       if (!O->zc) { { std::lock_guard<std::mutex> l(O->m); if (!O->free.empty()) { cp = O->free.back(); O->free.pop_back(); } }

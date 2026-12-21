@@ -250,7 +250,7 @@ const server = Bun.serve({
     const u = new URL(req.url), p = u.pathname;
     let w = p.match(/^\/ch\/([a-z0-9]{16,40})$/); if (w) return chUpgrade(req, u, w[1], server);
     w = p.match(/^\/relay\/(\d{6})$/); if (w) return relayUpgrade(req, u, w[1], server);
-    w = p.match(/^\/ev\/([a-z0-9]{24})\/ws$/); if (w) return server.upgrade(req, { data: { evp: UP.replace(/^http/, 'ws') + p + u.search, q: [] } }) ? undefined : new Response('WebSocket erwartet', { status: 426 });
+    w = p.match(/^\/ev\/([A-Za-z0-9]{16,40})\/ws$/); if (w) return server.upgrade(req, { data: { evp: UP.replace(/^http/, 'ws') + p + u.search, q: [] } }) ? undefined : new Response('WebSocket erwartet', { status: 426 });
     return handle(req, server, u, p);
   }
 });
@@ -263,7 +263,8 @@ async function handle(req, server, u, p) {
       if (p === '/fern' || p === '/fern/') return Response.redirect(u.origin + '/#fern', 302);
       if (p === '/kam' || p === '/kam/') return Response.redirect(u.origin + '/#mc', 302);
       let m = p.match(/^\/ch\/([a-z0-9]{16,40})\/(cmd|state)$/); if (m) return chHttp(req, u, m[1]);
-      if (/^\/ev\/[a-z0-9]{24}\/(pub|img\/[a-f0-9]{32}|api|up)$/.test(p)) return evProxy(req, u, p);
+      if (/^\/ev\/[A-Za-z0-9]{16,40}\/(pub|img\/[a-f0-9]{32}|api|up)$/.test(p)) return evProxy(req, u, p);
+      if (/^\/ev\//.test(p)) return Response.json({ ok: false, error: 'Unbekannte Event-Adresse' }, { status: 404, headers: { 'cache-control': 'no-store' } });
       m = p.match(/^\/hf\/((?:onnx-community|Xenova)\/[\w.-]+\/resolve\/[\w.-]+\/[\w./-]+)$/); if (m) return serveCached('huggingface.co', 'https://huggingface.co/' + m[1], '/' + m[1], '', { cdn: true });
       m = p.match(/^\/x\/([a-z0-9.-]+)(\/.*)$/); if (m) { if (!HOSTS.includes(m[1])) return new Response('Nicht erlaubt', { status: 403 }); return serveCached(m[1], 'https://' + m[1] + m[2] + u.search, m[2], u.search, { cdn: true }); }
       if (req.method !== 'GET' && req.method !== 'HEAD') return new Response('Nur GET', { status: 405 });

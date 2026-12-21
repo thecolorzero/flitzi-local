@@ -815,6 +815,7 @@ static Win* master() { for (auto& kv : gWins) if (kv.second->master && !kv.secon
 
 /* ---------- ein Bild rechnen ---------- */
 static void drawSrc(Tex& dst, int src, float alpha, float wipe) {
+  if (src > SRC_VIEW0 && src <= SRC_VIEW0 + 8) { Tex* T = viewTex(src); if (T) draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTexNoBlend, 0, 0, 1, 1, alpha, wipe, 0); return; }   // Ansicht der Maschine (views.h)
   if (src == SRC_BARS) { static uint64_t fc = 0; if (&dst == &pgm) fc++; if (&dst == &pgm) gPad = 1.0f + (float)((fc % 100) / 100.0); draw(rtv(dst.rtv), dst.w, dst.h, -1, psoBars, 0, 0, 1, 1, alpha, wipe, &dst == &pgm ? 1.0f + (float)((fc % 250) / 250.0) : 0); return; }
   if (plIsSrc(src)) { Tex* T = plTex(src); if (!T) return; float x, y, w, h; fit(T->w, T->h, dst.w, dst.h, x, y, w, h); draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, x, y, w, h, alpha, wipe, 0); return; }   // Medien-Player (mit Alpha)
   if (src < 0 || src >= (int)gIn.size()) return; In* I = gIn[src]; if (!I->hasImg) return; int d = I->delay; Tex* T = &I->rgb;
@@ -1256,7 +1257,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     return r.k("list").raw(a + "]").done(); }
   if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }
   if (c == "enc") {   // Encoder-Ausgang anlegen → Antwort: Pipe-Name, aus der ffmpeg das Bild liest (UYVY, Projektformat)
-    int sr0 = (int)jnum(o, "src", 0), sr = sr0 >= 100 && sr0 < 200 ? sr0 : std::max(0, std::min(3, sr0)); int id = ++gWinId; std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
+    int sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 8) ? sr0 : std::max(0, std::min(3, sr0)); int id = ++gWinId; std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
     bool w10 = jnum(o, "bits", 8) == 10; bool v10 = false;
     post([&] { EncOut* E = new EncOut(); E->id = id; E->src = sr == 1 ? 0 : sr; E->pipe = nm; E->want10 = w10; encOpen(E); v10 = E->v210; E->th = std::thread(encWriter, E); gEnc[id] = E; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; });

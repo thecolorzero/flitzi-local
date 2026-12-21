@@ -746,8 +746,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (m == WM_CLOSE) { for (auto& kv : gWins) if (kv.second->hwnd == h) kv.second->dead = true; return 0; }
   if (m == WM_SETCURSOR) { SetCursor(nullptr); return TRUE; } return DefWindowProcW(h, m, w, l);
 }
-struct MonInfo { int i; std::string name; RECT r; bool primary; };
-static BOOL CALLBACK monCb(HMONITOR hm, HDC, LPRECT, LPARAM p) { auto* L = (std::vector<MonInfo>*)p; MONITORINFOEXW mi = {}; mi.cbSize = sizeof(mi); GetMonitorInfoW(hm, &mi); L->push_back({(int)L->size(), narrow(mi.szDevice), mi.rcMonitor, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0}); return TRUE; }
+struct MonInfo { int i; std::string name; RECT r; bool primary; int hz = 0, pw = 0, ph = 0; };
+static BOOL CALLBACK monCb(HMONITOR hm, HDC, LPRECT, LPARAM p) { auto* L = (std::vector<MonInfo>*)p; MONITORINFOEXW mi = {}; mi.cbSize = sizeof(mi); GetMonitorInfoW(hm, &mi); MonInfo M{(int)L->size(), narrow(mi.szDevice), mi.rcMonitor, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0};
+  DEVMODEW dm = {}; dm.dmSize = sizeof(dm); if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) { M.hz = (int)dm.dmDisplayFrequency; M.pw = (int)dm.dmPelsWidth; M.ph = (int)dm.dmPelsHeight; }   // echter Modus der Grafikkarte (Pixel, Hz)
+  L->push_back(M); return TRUE; }
 static std::vector<MonInfo> monitors() { std::vector<MonInfo> L; EnumDisplayMonitors(nullptr, nullptr, monCb, (LPARAM)&L); return L; }
 static void winRtvs(Win* W) { for (int b = 0; b < 3; b++) { rel(W->bb[b]); W->sc->GetBuffer(b, __uuidof(ID3D12Resource), (void**)&W->bb[b]); dev->CreateRenderTargetView(W->bb[b], nullptr, rtv(RTV_WIN0 + W->slot * 4 + b)); { DXGI_SWAP_CHAIN_DESC1 sd = {}; W->sc->GetDesc1(&sd); if (RTV_WIN0 + W->slot * 4 + b < 256) gRtvFmt[RTV_WIN0 + W->slot * 4 + b] = sd.Format; } W->st[b] = D3D12_RESOURCE_STATE_PRESENT; } }
 static bool winOpen(Win* W, std::string& err) {
@@ -1168,8 +1170,8 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     std::string a = "["; { std::lock_guard<std::mutex> l(gOvlM); for (int q = 0; q < 2; q++) { if (q) a += ","; a += JW().n("layer", q).n("src", gOvl[q].src).b("on", gOvl[q].want > 0).b("top", gOvl[q].top).n("a", std::lround(gOvl[q].a * 100) / 100.0).done(); } }
     return r.k("list").raw(a + "]").done(); }
   if (c == "state") return r.n("program", gPgm).n("preview", gPvw).b("trans", tOn).n("plev", (double)gPlEv).done();
-  if (c == "monitors") { std::string a = "["; auto M = monitors(); for (size_t i = 0; i < M.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", M[i].name).n("x", M[i].r.left).n("y", M[i].r.top).n("w", M[i].r.right - M[i].r.left).n("h", M[i].r.bottom - M[i].r.top).b("primary", M[i].primary).done(); } return r.k("list").raw(a + "]").done(); }
-  if (c == "win") { int mon = (int)jnum(o, "mon", 0), which = (int)jnum(o, "which", 0); bool ms = jnum(o, "master", 0) != 0; int id = ++gWinId;
+  if (c == "monitors") { std::string a = "["; auto M = monitors(); for (size_t i = 0; i < M.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", M[i].name).n("x", M[i].r.left).n("y", M[i].r.top).n("w", M[i].r.right - M[i].r.left).n("h", M[i].r.bottom - M[i].r.top).b("primary", M[i].primary).n("hz", M[i].hz).n("pw", M[i].pw).n("ph", M[i].ph).done(); } return r.k("list").raw(a + "]").done(); }
+  if (c == "win") { int mon = (int)jnum(o, "mon", 0), which = (int)jnum(o, "which", 0); bool ms = jnum(o, "master", 0) != 0; int id = ++gWinId; { auto MM = monitors(); if (mon >= 0 && mon < (int)MM.size()) logf("Monitor-Ausgang %d: %s, Fenster %dx%d, Grafikkarte %dx%d @ %d Hz", mon + 1, MM[mon].name.c_str(), (int)(MM[mon].r.right - MM[mon].r.left), (int)(MM[mon].r.bottom - MM[mon].r.top), MM[mon].pw, MM[mon].ph, MM[mon].hz); }
     post([=] { Win* W = new Win(); W->id = id; W->monitor = mon; W->which = which; int slot = 0; for (bool f = true; f; ) { f = false; for (auto& kv : gWins) if (kv.second->slot == slot) { slot++; f = true; } } W->slot = slot;
       if (ms) { for (auto& kv : gWins) kv.second->master = false; for (auto& kv : gDl) kv.second->master = false; } W->master = ms; std::string e; if (!winOpen(W, e)) { logf("%s", e.c_str()); delete W; return; } gWins[id] = W; });
     return r.n("win", id).done(); }
@@ -1331,6 +1333,9 @@ static LONG WINAPI crashLog(EXCEPTION_POINTERS* ep) {
   for (int i = 0; i < 24; i++) { if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, pr, GetCurrentThread(), &f, &c, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr) || !f.AddrPC.Offset) break; one(f.AddrPC.Offset, i); }
   return EXCEPTION_CONTINUE_SEARCH; }
 int wmain(int argc, wchar_t** argv) {
+  // Echte Pixel wie vMix/Aximmetry: Windows-Skalierung (125 %, 150 % …) darf Monitor-Ausgänge nie verkleinern oder hochrechnen
+  { HMODULE u = GetModuleHandleW(L"user32.dll"); typedef BOOL(WINAPI* SDAC)(HANDLE); auto f = u ? (SDAC)GetProcAddress(u, "SetProcessDpiAwarenessContext") : nullptr;
+    if (!f || !f((HANDLE)-4 /* PER_MONITOR_AWARE_V2 */)) SetProcessDPIAware(); }
   SetUnhandledExceptionFilter(crashLog);
   AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* ep) -> LONG { if (gIQ && ep->ExceptionRecord->ExceptionCode == 0x87D) { logf("D3D12-Prüfschicht meldet:"); dbgDrain(); } return EXCEPTION_CONTINUE_SEARCH; });
   std::wstring pipe = L"\\\\.\\pipe\\flitzi-engine"; DWORD parent = 0; bool test = false, warp = false; std::wstring logPath;

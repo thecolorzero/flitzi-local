@@ -85,6 +85,20 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   await sleep(1500); SC = await call({ c: 'scstate' }); ok(SC.sec < 2.5, 'Schleife: nach dem Ende von vorn (' + SC.sec + ' s)');
   await call({ c: 'scplay', on: 0 }); ok((await call({ c: 'scdel', take: r1.take })).ok && !((await call({ c: 'scstate', list: 1 })).takes || []).some(t => t.name === r1.take), 'Aufnahme gelöscht');
 
+  // Reihenfolge der Bausteine: frei sortierbar, ungültige Listen werden verworfen
+  await call({ c: 'strip', src: 1000, order: [7, 5, 4, 0, 1, 2, 3, 6] }); S = await st(); ok(JSON.stringify(ch(S, 1000).fx.order) === '[7,5,4,0,1,2,3,6]', 'Reihenfolge der Effekte übernommen (' + JSON.stringify(ch(S, 1000).fx.order) + ')');
+  await call({ c: 'strip', src: 1000, order: [0, 0, 1, 2, 3, 4, 5, 6] }); S = await st(); ok(JSON.stringify(ch(S, 1000).fx.order) === '[7,5,4,0,1,2,3,6]', 'Ungültige Reihenfolge wird verworfen');
+  await call({ c: 'strip', src: 1000, order: [0, 1, 2, 3, 4, 5, 6, 7], comp: 1, lim: 1 }); await sleep(400); S = await st(); ok(ch(S, 1000).lvl > -60, 'Kanal läuft mit Kompressor und Limiter in Standard-Reihenfolge'); await call({ c: 'strip', src: 1000, comp: 0, lim: 0 });
+  // Effekt-Rückwege: Hall (9201) und Delay (9202) über Sends, nur Effektsignal auf die Summe, nie im N-1-Rückweg
+  await call({ c: 'audio', tone: true }); await call({ c: 'strip', src: 1000, fxs: [0, -90] }); await sleep(1200); S = await st(); let R = (S.fxr || []).find(x => x.id === 9201) || {};
+  ok(R.name === 'Hall' && R.lvl > -50, 'Hall-Rückweg hat Pegel über den Send (' + R.lvl + ' dBFS)');
+  await call({ c: 'bus', bus: 9201, mute: 1 }); await sleep(1500); S = await st(); R = (S.fxr || []).find(x => x.id === 9201) || {}; ok(R.lvl < -60, 'Hall-Rückweg stumm (' + R.lvl + ')'); await call({ c: 'bus', bus: 9201, mute: 0 });
+  await call({ c: 'strip', src: 1000, fxs: [-90, 0] }); await call({ c: 'bus', bus: 9202, time: 250, fb: 0.4, ping: 1 }); await sleep(1500); S = await st(); R = (S.fxr || []).find(x => x.id === 9202) || {};
+  ok(R.type === 1 && R.time === 250 && R.lvl > -50, 'Delay-Rückweg (250 ms, Ping-Pong) hat Pegel (' + R.lvl + ')');
+  await call({ c: 'bus', bus: 9202, time: 99999, fb: 5 }); S = await st(); R = (S.fxr || []).find(x => x.id === 9202) || {}; ok(R.time === 2000 && R.fb <= 0.92, 'Delay-Werte begrenzt (Zeit ' + R.time + ' ms, Rückkopplung ' + R.fb + ')');
+  ok(typeof S.master.mlat === 'number' && S.master.spf > 0 && (S.groups || []).every(g => typeof g.lat === 'number'), 'Latenz-Werte für die Tabelle (Summe ' + S.master.mlat + ' Samples, ' + S.master.spf + ' pro Bild)');
+  await call({ c: 'strip', src: 1000, fxs: [-90, -90] });
+
   // Effekte laufen ohne Absturz
   await call({ c: 'audio', tone: true }); for (const fx of [1, 2, 3, 4, 5, 6, 7]) { await call({ c: 'strip', src: 1000, fx, pitchSemi: 5, fxAmt: 0.6 }); await sleep(300); } S = await st(); ok(ch(S, 1000).lvl > -60, 'Stimmeffekte (Tonhöhe, Comic, Riese, Roboter, Telefon, Halle, Megafon) laufen');
   await call({ c: 'strip', src: 1000, fx: 0, duck: 0 });

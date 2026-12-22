@@ -4,6 +4,7 @@
 // Sonderfenster (Uhr, Redezeit, Als Nächstes, Pegel) sowie auf Wunsch Sicherheitsrahmen und Mittenkreuz.
 // Quelle für Ausgänge: SRC_VIEW0 + MV2K[m] (Multiview 1 = 3007 wie bisher, 2–4 = 3009–3011).
 #pragma once
+static void viewThreadStart();
 static const int MV2_N = 4, MV2_T = 16; static const int MV2K[MV2_N] = {7, 9, 10, 11};
 static const int MVS_PGM = -1, MVS_PVW = -2, MVS_UHR = -10, MVS_RZ = -11, MVS_NX = -12, MVS_PG = -13, MVS_LEER = -20;
 struct Mv2Cfg { int n = 0; float x[MV2_T] = {}, y[MV2_T] = {}, w[MV2_T] = {}, h[MV2_T] = {}; int src[MV2_T] = {}; std::wstring nm[MV2_T];

@@ -173,7 +173,9 @@ static bool viewPaint(View& V, int W, int H, double now) {
     auto fitsAt = [&](const std::wstring& t, int w, int h, int px) { HFONT f = CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); HGDIOBJ of = SelectObject(dc, f);
       RECT r = {0, 0, w, 0}; DrawTextW(dc, t.c_str(), -1, &r, DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX); SelectObject(dc, of); DeleteObject(f); return (r.bottom - r.top) <= h && (r.right - r.left) <= w; };
     auto bigNotes = [&](int x, int y, int w, int h) { vFill(dc, x, y, w, h, V.light ? RGB(232, 232, 236) : RGB(22, 22, 26));   // so groß wie möglich (vText verkleinert bis es passt)
-      vText(dc, V.note, x + W / 80, y + H / 60, w - W / 40, h - H / 30, (int)(H / 6 * kN), FW_NORMAL, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); };
+      const int tw = w - W / 40, th = h - H / 30; int lo = std::max(8, H / 40), hi = std::max(lo, (int)(H / 6 * kN));   // größte Schrift, bei der alles passt (A+/A− verschiebt nur die Obergrenze) – nie abschneiden
+      if (!fitsAt(V.note, tw, th, lo)) hi = lo; else while (hi - lo > 1) { const mid = (lo + hi) / 2; if (fitsAt(V.note, tw, th, mid)) lo = mid; else hi = mid; }
+      const px = fitsAt(V.note, tw, th, hi) ? hi : lo; vText(dc, V.note, x + W / 80, y + H / 60, tw, th, px, FW_NORMAL, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); };
     auto nextIn = [&](int x, int y, int w, int h) { if (!V.nx || V.nslide.empty() || V.nsw <= 0) return false; vFill(dc, x, y, w, h, RGB(0, 0, 0));
       double k = std::min((double)w / V.nsw, (double)(h - H / 26) / V.nsh); int dw = (int)(V.nsw * k), dh = (int)(V.nsh * k);
       BITMAPINFO sb = {}; sb.bmiHeader.biSize = sizeof(sb.bmiHeader); sb.bmiHeader.biWidth = V.nsw; sb.bmiHeader.biHeight = -V.nsh; sb.bmiHeader.biPlanes = 1; sb.bmiHeader.biBitCount = 32;

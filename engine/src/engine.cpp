@@ -497,6 +497,8 @@ static Tex gFill, gKey; static bool gFKUsed = false;   // nur gerechnet, wenn ei
 struct ABlk { int64_t tick = -1; std::vector<float> s; };
 static const int AH_N = 256; static ABlk gAH[AH_N]; static int64_t gTick = 0; static double gAacc = 0; static std::atomic<float> gAMaster{1}; static std::atomic<bool> gTone{true};
 static float gMpkL = 0, gMpkR = 0; static double gTonePh = 0; static std::mutex gAudM; static std::deque<std::vector<float>> gAudQ; static std::condition_variable gAudCv; static std::atomic<bool> gAudConn{false};
+/* Erkennungs-Ton (Untertitel/Prompter): eigene Pipe, Quelle wählbar – -1 Programm-Summe, sonst ein Eingang (Kamera-Mikro) vor dem Fader */
+static std::mutex gAsrM; static std::deque<std::vector<float>> gAsrQ; static std::condition_variable gAsrCv; static std::atomic<bool> gAsrConn{false}; static std::atomic<int> gAsrSrc{-1}; static std::vector<float> gAsrBlk;
 static const ABlk* aBlk(int64_t tick);
 /* ---------- Notbetrieb: hängt die Takt-Schleife (Treiber, Grafikkarte), füttert ein eigener Faden die SDI-Ausgänge weiter – Standbild oder Notbild, Ton still ---------- */
 static std::atomic<double> gBeat{0}, gTickT{0}; static bool gClkFb = false; static int* gClkFail = nullptr; static int gWantKind = 0, gWantDev = -1;   // gewählter Taktgeber (1 = SDI-Buchse gWantDev, 2 = Monitor gWantDev); bleibt, auch wenn der Ausgang kurz weg ist   // gTickT: Zeitpunkt des letzten Takts (Bildwechsel des Taktgebers)
@@ -1013,6 +1015,7 @@ static void amixTick() {
       for (size_t k = 0; k < tmp.size(); k++) { I->adl[I->adw] = tmp[k]; size_t rp = (I->adw + L - (ds & ~(size_t)1)) % L; tmp[k] = I->adl[rp]; I->adw = (I->adw + 1) % L; } } else if (!I->adl.empty()) std::vector<float>().swap(I->adl);
     float g = I->amute ? 0.f : I->again.load(), pl = 0, pr = 0; for (int k = 0; k < N; k++) { pl = std::max(pl, std::fabs(tmp[2 * k] * g)); pr = std::max(pr, std::fabs(tmp[2 * k + 1] * g)); }
     I->pkL = std::max(pl, I->pkL * 0.85f); I->pkR = std::max(pr, I->pkR * 0.85f);
+    if (gAsrConn && gAsrSrc.load() == I->idx) { gAsrBlk.resize((size_t)N * 2); for (size_t k = 0; k < gAsrBlk.size(); k++) gAsrBlk[k] = tmp[k] * (g > 0 ? g : 1.f); }   // Kamera-Mikro für die Erkennung: unabhängig von Programm und Ton-folgt-Bild
     float f = g * (I->afv ? afvGain(I->idx) : 1.f); busIn(I->idx, tmp.data(), N, f); }   // über den Kanalzug in den Mischer
   plMix(M, N);   // Medien-Player: gleicher Block, gleicher Takt
   ainMix(M, N, plVis);   // Mikrofone / USB / Line (WASAPI), an den Maschinen-Takt angeglichen
@@ -1026,6 +1029,8 @@ static void amixTick() {
   amonPush(gMon.data(), N); asioPush(M, gMon.data(), N); ndiAudio(M, N); for (int a = 0; a < MIX_A; a++) if (!gAuxOut[a].empty()) asioAux(a, gAuxOut[a].data(), N);   // Aux 1–4 / N-1 auf ihre ASIO-Kanäle   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
   // Abhören in der Regie: die Summe (wie auf SDI / Stream / Aufnahme) – oder bei Solo der gesolote Weg
   if (gAudConn) { std::lock_guard<std::mutex> l(gAudM); if (gAudQ.size() < 50) { gAudQ.push_back(gMon); gAudCv.notify_one(); } }   // Abhören folgt Solo
+  if (gAsrConn) { std::vector<float> b; if (gAsrSrc.load() < 0) b.assign(M, M + (size_t)N * 2); else if (gAsrBlk.size() == (size_t)N * 2) b = gAsrBlk; else b.assign((size_t)N * 2, 0.f); gAsrBlk.clear();
+    std::lock_guard<std::mutex> l(gAsrM); if (gAsrQ.size() < 100) { gAsrQ.push_back(std::move(b)); gAsrCv.notify_one(); } }
   gTick++;
 }
 static const ABlk* aBlk(int64_t tick) { if (tick < 0) return nullptr; const ABlk& b = gAH[tick % AH_N]; return b.tick == tick ? &b : nullptr; }
@@ -1277,6 +1282,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     std::string a = "["; for (size_t k = 0; k < gIn.size(); k++) { In* I = gIn[k]; if (k) a += ","; std::string pp = "["; for (int q = 0; q < std::min(8, I->ach / 2); q++) { if (q) pp += ","; pp += jn(std::lround(db(I->pairPk[q]))); } pp += "]";
       a += JW().n("i", (double)k).n("ch", I->ach).n("pair", I->apair).n("det", I->adet).n("gain", std::lround(db(I->again) * 10) / 10.0).b("mute", I->amute).b("afv", I->afv).n("delay", I->adelay).n("L", std::lround(db(I->pkL))).n("R", std::lround(db(I->pkR))).k("pairs").raw(pp).done(); }
     return r.k("list").raw(a + "]").n("master", std::lround(db(gAMaster) * 10) / 10.0).b("tone", gTone).n("L", std::lround(db(gMpkL))).n("R", std::lround(db(gMpkR))).b("pipe", gAudConn).done(); }
+  if (c == "asrsrc") { if (o.count("src")) gAsrSrc = std::max(-1, std::min(63, (int)jnum(o, "src", -1))); return r.n("src", gAsrSrc.load()).b("conn", gAsrConn).done(); }   // Erkennungs-Ton: -1 Programm, sonst Eingang
   if (c == "pvw") { gPvw = (int)jnum(o, "src", -1); return r.done(); }
   if (c == "cut") { int s = (int)jnum(o, "src", -1); post([=] { tOn = false; gPgm = s; }); return r.done(); }
   if (c == "take") { int tr = (int)jnum(o, "tr", 0); double sec = jnum(o, "sec", 0); post([=] { takeTo(gPvw, tr, sec); }); return r.done(); }
@@ -1405,6 +1411,17 @@ static void audPipe(std::wstring name) {   // Programm-Ton der Maschine als f32l
     gAudConn = false; logf("Ton-Pipe getrennt"); DisconnectNamedPipe(p); CloseHandle(p);
   }
 }
+static void asrPipe(std::wstring name) {   // Ton für die Spracherkennung (f32le Stereo 48 kHz), Quelle per Befehl „asrsrc“
+  while (gRun) {
+    HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 20, 1 << 12, 0, nullptr);
+    if (p == INVALID_HANDLE_VALUE) { Sleep(200); continue; }
+    if (!ConnectNamedPipe(p, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) { CloseHandle(p); Sleep(100); continue; }
+    { std::lock_guard<std::mutex> l(gAsrM); gAsrQ.clear(); } gAsrConn = true; logf("Erkennungs-Ton verbunden (Quelle %d)", gAsrSrc.load());
+    while (gRun) { std::vector<float> b; { std::unique_lock<std::mutex> l(gAsrM); gAsrCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gAsrQ.empty() || !gRun; }); if (gAsrQ.empty()) continue; b = std::move(gAsrQ.front()); gAsrQ.pop_front(); }
+      DWORD wr = 0; if (!WriteFile(p, b.data(), (DWORD)(b.size() * 4), &wr, nullptr)) break; }
+    gAsrConn = false; logf("Erkennungs-Ton getrennt"); DisconnectNamedPipe(p); CloseHandle(p);
+  }
+}
 static void gfxPipe(std::wstring name) {
   std::vector<uint8_t> buf;
   while (gRun) {
@@ -1491,7 +1508,7 @@ int wmain(int argc, wchar_t** argv) {
   if (test) { int r = selfTest(); printf(r == 0 ? "Selbsttest OK\n" : "Selbsttest FEHLER\n"); return r; }
   enumDeckLink();
   if (parent) std::thread([parent] { HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, parent); if (h) { WaitForSingleObject(h, INFINITE); CloseHandle(h); } logf("App beendet – Maschine geht aus"); gRun = false; }).detach();
-  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread notT(notThread); notT.detach();
+  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread asrT(asrPipe, pipe + L"-asr"); asrT.detach(); std::thread notT(notThread); notT.detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
   Sleep(400);   // ASIO-Faden gibt den Treiber frei (sonst bleibt er für andere Programme belegt)
   flushGpu(); for (auto& kv : gEnc) encClose(kv.second); for (auto& kv : gDl) dlClose(kv.second); for (size_t i = 0; i < gIn.size(); i++) closeInput((int)i, true);

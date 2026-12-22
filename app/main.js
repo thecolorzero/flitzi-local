@@ -444,14 +444,25 @@ function abPull(k, n, out) { let i = 0; const Q = AB.q[k]; while (i < n && Q.len
 ipcMain.on('fz-pcm', (e, f32) => { if (AB.cfg.regie && (AB.clients.size || Date.now() < AB.listenT)) abPush('regie', f32 instanceof Float32Array ? f32 : new Float32Array(f32)); });
 // Ton der Videomaschine (SDI-Eingänge, Ton folgt Bild) über deren Ton-Pipe holen – nur solange jemand zuhört
 /* Programm-Ton der Maschine für Untertitel und Prompter-Erkennung (Kamera-Mikro kommt so über die Maschine – die Karte ist dort schon belegt) */
-const ATAP = new Set();
-ipcMain.on('fz-atap', (e, on) => { const wc = e.sender; if (on) { ATAP.add(wc); wc.once('destroyed', () => { ATAP.delete(wc); abEng(); }); } else ATAP.delete(wc); abEng(); });
-function abEng() { const want = !!ENG.sock && ((!!AB.cfg.eng && (AB.clients.size > 0 || Date.now() < AB.listenT)) || ATAP.size > 0);
+const ATAP = new Map();   // Fenster → Quelle (-1 Programm, sonst Eingang/Kamera)
+ipcMain.on('fz-atap', (e, on) => { const wc = e.sender; if (on || on === 0) { const src = typeof on === 'object' ? (on.src | 0) : -1; if (!ATAP.has(wc)) wc.once('destroyed', () => { ATAP.delete(wc); asrTap(); }); ATAP.set(wc, src); } else ATAP.delete(wc); asrTap(); });
+/* Erkennungs-Ton kommt über eine eigene Pipe der Maschine (-asr) – unabhängig vom Ton-Bus für Stream/Aufnahme */
+const ASRT = { sock: null, src: null };
+function asrTap() { const want = !!ENG.sock && ATAP.size > 0;
+  if (!want) { if (ASRT.sock) { try { ASRT.sock.destroy(); } catch (e) {} ASRT.sock = null; } ASRT.src = null; return; }
+  const src = [...ATAP.values()].pop(); if (ASRT.src !== src) { ASRT.src = src; engRaw({ c: 'asrsrc', src }, 1500).catch(() => {}); }
+  if (ASRT.sock) return; const net = require('net'); const s = net.connect('\\\\.\\pipe\\' + ENG_PIPE + '-asr'); ASRT.sock = s; let rest = null;
+  s.on('data', d => { if (rest) { d = Buffer.concat([rest, d]); rest = null; } const n = d.length & ~3; if (n < d.length) rest = Buffer.from(d.subarray(n)); if (!n) return;
+    const f = new Float32Array(n / 4); Buffer.from(d.subarray(0, n)).copy(Buffer.from(f.buffer)); const m = new Float32Array(f.length >> 1); for (let i = 0; i < m.length; i++) m[i] = (f[2 * i] + f[2 * i + 1]) * 0.5;
+    for (const wc of ATAP.keys()) { try { if (!wc.isDestroyed()) wc.send('fz-atap', m); } catch (e) {} } });
+  const end = () => { if (ASRT.sock === s) { ASRT.sock = null; ASRT.src = null; } }; s.on('error', end); s.on('close', end); }
+setInterval(asrTap, 1000);
+function abEng() { const want = !!ENG.sock && !!AB.cfg.eng && (AB.clients.size > 0 || Date.now() < AB.listenT);
   if (!want) { if (AB.engSock) { try { AB.engSock.destroy(); } catch (e) {} AB.engSock = null; } return; } if (AB.engSock) return;
   const net = require('net'); const s = net.connect('\\\\.\\pipe\\' + ENG_PIPE + '-aud'); AB.engSock = s; let rest = null;
   s.on('data', d => { if (rest) { d = Buffer.concat([rest, d]); rest = null; } const n = d.length & ~3; if (n < d.length) rest = Buffer.from(d.subarray(n)); if (!n) return;
     const f = new Float32Array(n / 4); Buffer.from(d.subarray(0, n)).copy(Buffer.from(f.buffer)); if (AB.cfg.eng) abPush('eng', f);
-    if (ATAP.size) { const m = new Float32Array(f.length >> 1); for (let i = 0; i < m.length; i++) m[i] = (f[2 * i] + f[2 * i + 1]) * 0.5; for (const wc of ATAP) { try { if (!wc.isDestroyed()) wc.send('fz-atap', m); } catch (e) {} } } });
+ });
   const end = () => { if (AB.engSock === s) AB.engSock = null; }; s.on('error', end); s.on('close', end); }
 setInterval(abEng, 1000);
 function abDev() { const want = !!AB.cfg.dev && (AB.clients.size > 0 || Date.now() < AB.listenT); const exe = ffExe();

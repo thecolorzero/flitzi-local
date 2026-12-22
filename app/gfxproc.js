@@ -54,6 +54,22 @@ exports.run = function () {
     w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     w.webContents.on('console-message', (e, l0, m0) => { const m = String(e && e.message != null ? e.message : m0 || ''); if (/^FZ-/.test(m)) { try { process.stdout.write(new Date().toISOString() + ' ' + m.slice(0, 300) + '\n'); } catch (x) {} } });   // Diagnosezeilen der Grafik-Seite ins Protokoll grafik-prozess.log
     w.loadURL(URL_).catch(() => {}); out('gfxmode', MODE); out('gfxsize', W + 'x' + H);
+    /* Vorschau-Grafik für den Multiview (Runde 7): zweite Seite (#out=….em.pvw) zeigt, wie das Programm nach TAKE aussähe.
+       Nur über die Grafikkarte, mit 25 Bildern/s; die Maschine legt sie ausschließlich über die PVW-Kacheln. */
+    if (MODE === 'gpu' && /#out=[a-z0-9]{16,40}\.em$/.test(URL_)) {
+      const P = { busy: false, ok: 0, fail: 0, drop: 0, err: '' };
+      const pv = new BrowserWindow({ show: false, width: W, height: H, useContentSize: true, frame: false, transparent: true, backgroundColor: '#00000000',
+        webPreferences: { offscreen: { useSharedTexture: true }, backgroundThrottling: false, contextIsolation: true, sandbox: true } });
+      pv.webContents.setFrameRate(25); pv.webContents.setAudioMuted(true); pv.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      pv.webContents.on('paint', (e) => { const tex = e && e.texture; if (!tex) return; if (P.busy) { P.drop++; try { tex.release(); } catch (x) {} return; }
+        const inf = tex.textureInfo || {}; let hd = 0; try { const hb = (inf.handle && inf.handle.ntHandle) || inf.sharedTextureHandle; hd = Buffer.isBuffer(hb) ? Number(hb.length >= 8 ? hb.readBigUInt64LE(0) : hb.readUInt32LE(0)) : Number(hb || 0); } catch (x) {}
+        const vr = inf.visibleRect || inf.contentRect || { x: 0, y: 0, width: (inf.codedSize || {}).width || W, height: (inf.codedSize || {}).height || H };
+        P.busy = true; ctl({ c: 'gfxtex', layer: 1, hd, pid: process.pid, x: vr.x | 0, y: vr.y | 0, cw: vr.width | 0, ch: vr.height | 0 }).then(r => { try { tex.release(); } catch (x) {} P.busy = false;
+          if (r && r.ok) { P.ok++; return; } P.fail++; if (!P.err) { P.err = (r && r.error) || '?'; out('gfxerr', 'Vorschau-Grafik (Multiview): ' + P.err); } }); });
+      pv.webContents.on('render-process-gone', () => { setTimeout(() => { if (!pv.isDestroyed()) pv.webContents.reload(); }, 800); });
+      pv.webContents.on('did-fail-load', () => { setTimeout(() => { if (!pv.isDestroyed()) pv.loadURL(URL_ + '.pvw').catch(() => {}); }, 2000); });
+      pv.loadURL(URL_ + '.pvw').catch(() => {}); out('gfxpvw', 'an');
+      setInterval(() => { out('gfxpvwok', P.ok); out('gfxpvwfail', P.fail); }, 5000); }
     setInterval(() => { out('gfxsent', S.sent); out('gfxok', S.ok); out('gfxfail', S.fail); out('gfxdrop', S.drop); out('gfxskip', S.skip); out('gfxmem', Math.round(process.memoryUsage().rss / 1048576)); }, 2000);
   });
   app.on('window-all-closed', () => {});

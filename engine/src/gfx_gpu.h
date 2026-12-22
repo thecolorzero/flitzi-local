@@ -9,11 +9,11 @@ static std::atomic<DWORD> gParentPid{0}; static std::atomic<bool> gDetached{fals
 struct GGpu { bool init = false, failed = false; std::string err; ID3D12CommandQueue* q = nullptr; ID3D12CommandAllocator* al = nullptr; ID3D12GraphicsCommandList* cl = nullptr;
   ID3D12Fence* f = nullptr; HANDLE ev = nullptr; UINT64 fv = 0; HANDLE parent = nullptr;
   Tex mid[4]; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; int w = 0, h = 0; std::atomic<UINT64> used[4] = {}; std::mutex m; int latest = -1, drawn = -1; uint64_t frames = 0, fails = 0; double copyMs = 0;
-  std::atomic<bool> on{false}; };
-static GGpu gGG;
+  std::atomic<bool> on{false}; int srvB[4] = {-1, -1, -1, -1}; };
+static GGpu gGG, gGG2;   // gGG2: Vorschau-Grafik für die PVW-Kachel im Multiview (Runde 7)
 static const int SRV_GG0 = 220, RTV_GFX = 62;   // SRV 220–223: Zwischenpuffer
 
-static bool ggInit() {
+static bool ggInit(GGpu& gGG = ::gGG) {
   if (gGG.init) return !gGG.failed; gGG.init = true;
   D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
   if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&gGG.q)) || FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, __uuidof(ID3D12CommandAllocator), (void**)&gGG.al))
@@ -21,31 +21,32 @@ static bool ggInit() {
     gGG.failed = true; gGG.err = "Kopier-Warteschlange nicht verfügbar"; return false; }
   gGG.cl->Close(); gGG.ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   if (gParentPid) gGG.parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, gParentPid);
-  logf("Grafik-Ebene: GPU-Weg bereit"); return true; }
+  logf(&gGG == &::gGG2 ? "Vorschau-Grafik (Multiview): GPU-Weg bereit" : "Grafik-Ebene: GPU-Weg bereit"); return true; }
 
-static bool ggMid(DXGI_FORMAT fmt, int w, int h) {   // Zwischenpuffer im Format der Chromium-Textur (Kopieren braucht gleiches Format)
+static bool ggMid(DXGI_FORMAT fmt, int w, int h, GGpu& gGG = ::gGG) {   // Zwischenpuffer im Format der Chromium-Textur (Kopieren braucht gleiches Format)
   if (gGG.fmt == fmt && gGG.w == w && gGG.h == h && gGG.mid[0].r) return true;
   for (int k = 0; k < 4; k++) { relLater(gGG.mid[k].r); gGG.mid[k] = Tex(); gGG.used[k] = 0; }
   for (int k = 0; k < 4; k++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = (UINT64)w; d.Height = (UINT)h; d.DepthOrArraySize = 1; d.MipLevels = 1; d.Format = fmt; d.SampleDesc.Count = 1;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void**)&gGG.mid[k].r))) return false;
-    gGG.mid[k].w = w; gGG.mid[k].h = h; gGG.mid[k].st = D3D12_RESOURCE_STATE_COMMON; gGG.mid[k].srv = SRV_GG0 + k;
+    gGG.mid[k].w = w; gGG.mid[k].h = h; gGG.mid[k].st = D3D12_RESOURCE_STATE_COMMON; int sv0 = SRV_GG0 + k; if (&gGG != &::gGG) { if (gGG.srvB[k] < 0) gGG.srvB[k] = srvAlloc(); if (gGG.srvB[k] < 0) return false; sv0 = gGG.srvB[k]; } gGG.mid[k].srv = sv0;
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {}; sv.Format = fmt; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
-    dev->CreateShaderResourceView(gGG.mid[k].r, &sv, srvCpu(SRV_GG0 + k)); }
-  gGG.fmt = fmt; gGG.w = w; gGG.h = h; gGG.latest = gGG.drawn = -1; logf("Grafik-Ebene (GPU): %dx%d, Format %d", w, h, (int)fmt); return true; }
+    dev->CreateShaderResourceView(gGG.mid[k].r, &sv, srvCpu(sv0)); }
+  gGG.fmt = fmt; gGG.w = w; gGG.h = h; gGG.latest = gGG.drawn = -1; logf("%s (GPU): %dx%d, Format %d", &gGG == &::gGG ? "Grafik-Ebene" : "Vorschau-Grafik", w, h, (int)fmt); return true; }
 
 // aus dem Steuerkanal: Handle übernehmen, kopieren, fertig melden
 // Grafik als eigener Prozess (Architektur B): der Handle kommt aus dem Grafik-Prozess, nicht aus der App – Prozess-Handle je pid merken
 static std::mutex gGGpM; static DWORD gGGpPid = 0; static HANDLE gGGpH = nullptr;
 static HANDLE ggSrcProc(DWORD pid) { if (!pid) return gGG.parent; std::lock_guard<std::mutex> l(gGGpM); if (pid == gGGpPid && gGGpH) return gGGpH;
   if (gGGpH) CloseHandle(gGGpH); gGGpH = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid); gGGpPid = gGGpH ? pid : 0; if (gGGpH) logf("Grafik-Ebene: Grafik-Prozess %lu angebunden", (unsigned long)pid); return gGGpH; }
-static std::string ggFrame(double hv, int cx, int cy, int cw, int ch, DWORD srcPid = 0) {
-  if (!ggInit()) return JW().b("ok", false).t("error", gGG.err).b("fallback", true).done();
+static std::string ggFrame(double hv, int cx, int cy, int cw, int ch, DWORD srcPid = 0, int layer = 0) {
+  GGpu& gGG = layer == 1 ? ::gGG2 : ::gGG;
+  if (!ggInit(gGG)) return JW().b("ok", false).t("error", gGG.err).b("fallback", true).done();
   double t0 = qnow(); HANDLE mine = nullptr; HANDLE from = ggSrcProc(srcPid); if (!from) return JW().b("ok", false).t("error", "Grafik-Prozess nicht erreichbar").b("fallback", true).done();
   if (!DuplicateHandle(from, (HANDLE)(uintptr_t)(uint64_t)hv, GetCurrentProcess(), &mine, 0, FALSE, DUPLICATE_SAME_ACCESS)) { gGG.fails++; return JW().b("ok", false).t("error", "Handle nicht übernehmbar").b("fallback", gGG.frames == 0).done(); }
   ID3D12Resource* sh = nullptr; HRESULT hr = dev->OpenSharedHandle(mine, __uuidof(ID3D12Resource), (void**)&sh); CloseHandle(mine);
   if (FAILED(hr) || !sh) { gGG.fails++; return JW().b("ok", false).t("error", "geteilte Textur lässt sich nicht öffnen (andere Grafikkarte?)").b("fallback", gGG.frames == 0).done(); }
   D3D12_RESOURCE_DESC sd = sh->GetDesc(); int W = ENGS_W(), H = ENGS_H();
-  if (!ggMid(sd.Format, W, H)) { sh->Release(); return JW().b("ok", false).t("error", "Zwischenpuffer").b("fallback", true).done(); }
+  if (!ggMid(sd.Format, W, H, gGG)) { sh->Release(); return JW().b("ok", false).t("error", "Zwischenpuffer").b("fallback", true).done(); }
   int slot = -1; { std::lock_guard<std::mutex> l(gGG.m); for (int k = 0; k < 4; k++) if (k != gGG.latest && fence->GetCompletedValue() >= gGG.used[k]) { slot = k; break; } }
   if (slot < 0) { sh->Release(); return JW().b("ok", true).b("skipped", true).done(); }   // alle Puffer gerade in Arbeit: Bild auslassen (der Takt nimmt das vorige)
   gGG.al->Reset(); gGG.cl->Reset(gGG.al, nullptr);
@@ -68,3 +69,18 @@ static bool ggTick() {
   barrier(gG.tex.r, gG.tex.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(M.r, M.st, D3D12_RESOURCE_STATE_COMMON);
   gGG.used[idx] = fenceVal + 1;   // dieses Bild bekommt beim Absenden fenceVal+1
   gGG.drawn = idx; gG.has = true; return true; }
+
+// ===== Vorschau-Grafik (Ebene 1) für die PVW-Kachel im Multiview (Runde 7) =====
+// Zweite Grafik-Seite im Grafik-Prozess zeigt, wie das Programm nach TAKE aussähe (Vorschau-Grafik fertig eingeblendet).
+// Sie wirkt nur auf die PVW-Kacheln der Multiviews – Programm, SDI, Clean Feed und Aufnahme bleiben unberührt.
+struct PvGfx { Tex tex; int srv = -1; bool has = false; int drawn = -1; double last = 0; };
+static PvGfx gPG; static const int RTV_PVG = 440;
+static bool ggTickPv() {
+  if (!gGG2.on) return false; int idx; { std::lock_guard<std::mutex> l(gGG2.m); idx = gGG2.latest; } if (idx < 0) return false;
+  if (gPG.srv < 0) gPG.srv = srvAlloc(); if (gPG.srv < 0) return false;
+  if (gPG.tex.w != gGG2.w || gPG.tex.h != gGG2.h || !gPG.tex.r) { if (!mkTex(gPG.tex, gGG2.w, gGG2.h, gPG.srv, RTV_PVG, D3D12_RESOURCE_STATE_RENDER_TARGET)) return false; gPG.drawn = -1; }
+  if (idx == gPG.drawn) return gPG.has;
+  Tex& M = gGG2.mid[idx]; barrier(M.r, M.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(gPG.tex.r, gPG.tex.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  draw(rtv(RTV_PVG), gGG2.w, gGG2.h, M.srv, psoSwz, 0, 0, 1, 1, 1, -1, 0);
+  barrier(gPG.tex.r, gPG.tex.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(M.r, M.st, D3D12_RESOURCE_STATE_COMMON);
+  gGG2.used[idx] = fenceVal + 1; gPG.drawn = idx; gPG.has = true; gPG.last = qnow(); return true; }

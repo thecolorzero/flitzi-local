@@ -1185,7 +1185,7 @@ static void renderLoop() {
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
     // Ton zuerst: Block gTick-1 gehört zu diesem Bild
-    uploadInputs(); inHist(); st(); gfxUpload(); st(); plTick(); k3Tick(); if (gDbg) dbgDrain(); st(); ndiTick(); st(); amixTick(); st(); compose(); lutProgram(); fillKey(); viewsRecord(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); pvRecord(); readbackRecord(); if (gDbg) dbgDrain(); st();
+    uploadInputs(); inHist(); st(); gfxUpload(); ggTickPv(); st(); plTick(); k3Tick(); if (gDbg) dbgDrain(); st(); ndiTick(); st(); amixTick(); st(); compose(); lutProgram(); fillKey(); viewsRecord(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); pvRecord(); readbackRecord(); if (gDbg) dbgDrain(); st();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);
@@ -1376,9 +1376,10 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "gfx") {   // Grafik-Ebene an/aus, Deckkraft; Antwort: Name der Grafik-Pipe
     if (o.count("on")) gG.on = jnum(o, "on", 0) != 0; if (o.count("alpha")) gG.alpha = (float)std::max(0.0, std::min(1.0, jnum(o, "alpha", 1)));
     if (o.count("clear")) { gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true); gGG.on = false; std::lock_guard<std::mutex> l(gGG.m); gGG.latest = gGG.drawn = -1; }
+    if ((o.count("on") && !jnum(o, "on", 0)) || o.count("clear")) { gGG2.on = false; { std::lock_guard<std::mutex> l(gGG2.m); gGG2.latest = -1; } gPG.has = false; gPG.drawn = -1; }   // Vorschau-Grafik mit der Grafik-Ebene zurücksetzen
     if (o.count("gpu") && !jnum(o, "gpu", 1)) gGG.on = false;
     return r.b("on", gG.on).n("alpha", gG.alpha).t("pipe", narrow(gGfxPipe.c_str())).n("frames", (double)gG.frames).b("has", gG.has).t("mode", gGG.on ? "gpu" : "cpu").n("gpuFrames", (double)gGG.frames).n("gpuFails", (double)gGG.fails).n("copyMs", std::lround(gGG.copyMs * 100) / 100.0).t("gpuError", gGG.err).done(); }
-  if (c == "gfxtex") return ggFrame(jnum(o, "hd", 0), (int)jnum(o, "x", 0), (int)jnum(o, "y", 0), (int)jnum(o, "cw", 0), (int)jnum(o, "ch", 0), (DWORD)jnum(o, "pid", 0));   // GPU-Weg: Chromium-Textur übernehmen
+  if (c == "gfxtex") return ggFrame(jnum(o, "hd", 0), (int)jnum(o, "x", 0), (int)jnum(o, "y", 0), (int)jnum(o, "cw", 0), (int)jnum(o, "ch", 0), (DWORD)jnum(o, "pid", 0), (int)jnum(o, "layer", 0));   /* layer 1 = Vorschau-Grafik für den Multiview */   // GPU-Weg: Chromium-Textur übernehmen
   if (c == "delay") {   // Verzögerung je Ausgang in ms → ganze Bilder (Bildtakt des Projekts)
     int id = (int)jnum(o, "out", jnum(o, "id", 0)); double ms = jnum(o, "ms", 0); double per = 1000.0 * gFpsD / gFpsN; int fr = (int)std::lround(std::max(0.0, ms) / per); if (fr > dlyMaxFrames()) fr = dlyMaxFrames();
     post([=] { if (gWins.count(id)) gWins[id]->delay = fr; if (gDl.count(id)) gDl[id]->delay = fr; if (gEnc.count(id)) gEnc[id]->delay = fr; });

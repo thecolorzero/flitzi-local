@@ -322,14 +322,16 @@ static void viewsRecord() {   // im Bildtakt: neues Bild hochladen, dann in Proj
         const int s = s0 == MVS_PVW ? C.pv : s0; Tex* T = s0 == MVS_PGM ? &pgm : (s0 == MVS_PVW && C.pv < 0) ? &pvw : (s > SRC_VIEW0 && s <= SRC_VIEW0 + VIEW_N && !(gView[s - SRC_VIEW0].kind == 8 || s - SRC_VIEW0 == MV_K)) ? viewTex(s) : (s >= 0 && plIsSrc(s)) ? plTex(s) : nullptr;
         if (!T && s >= 0 && s < (int)gIn.size()) { In* I = gIn[s]; if (I->open && I->hasImg) T = I->delay > 0 ? (I->dout.ok ? &I->dout.t : nullptr) : &I->rgb; }
         if (!T || T->w <= 0 || !T->r) continue; float fx, fy, fw, fh; fit(T->w, T->h, (int)(w * V.out.w), (int)(h * V.out.h), fx, fy, fw, fh);
-        draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, T->srv, psoTexNoBlend, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0); } }
+        draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, T->srv, psoTexNoBlend, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0);
+        if (s0 == MVS_PVW && gPG.has && gPG.tex.r) draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, gPG.tex.srv, psoGfx, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0); } }   // vorbereitete Grafik über der Vorschau-Kachel
     if (V.kind == 7) { int S[10]; int nS = 2; { std::lock_guard<std::mutex> l(V.m); S[0] = gMvC.pv; S[1] = -1; for (int i = 0; i < gMvC.n && i < mvSlots(gMvC.lay); i++) S[nS++] = gMvC.src[i]; }
       for (int i = 0; i < nS; i++) { float x, y, w, h; if (!mvRect(i, x, y, w, h)) continue; const int s = S[i];   // Feld 0 = Vorschau-Quelle der Regie (leer = schwarz), Feld 1 = fertiges Programm
         if (s == SRC_BARS) { draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, -1, psoBars, x, y, w, h, 1, -1, 0); continue; }
         Tex* T = s == -1 && i == 1 ? &pgm : s == -1 && i == 0 ? &pvw : (s > SRC_VIEW0 && s <= SRC_VIEW0 + VIEW_N && s != SRC_VIEW0 + MV_K && gView[s - SRC_VIEW0].kind != 8) ? viewTex(s) : (s >= 0 && plIsSrc(s)) ? plTex(s) : nullptr;
         if (!T && s >= 0 && s < (int)gIn.size()) { In* I = gIn[s]; if (I->open && I->hasImg) T = I->delay > 0 ? (I->dout.ok ? &I->dout.t : nullptr) : &I->rgb; }
         if (!T || T->w <= 0 || !T->r) continue; float fx, fy, fw, fh; fit(T->w, T->h, (int)(w * V.out.w), (int)(h * V.out.h), fx, fy, fw, fh);
-        draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, T->srv, psoTexNoBlend, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0); } }
+        draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, T->srv, psoTexNoBlend, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0);
+        if (i == 0 && gPG.has && gPG.tex.r) draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, gPG.tex.srv, psoGfx, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0); } }   // alter Multiview: Feld 0 = Vorschau
     draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, V.tex.srv, psoGfx, 0, 0, 1, 1, 1, -1, 0);
     barrier(V.out.r, V.out.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
 }

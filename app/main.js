@@ -507,7 +507,9 @@ function strArgs(S, e, enc) {
   /* Ton kommt immer vom Ton-Bus (Regie + Audio-Eingang, gemischt und verzögert in der App) über eine lokale TCP-Verbindung */
   /* Ton im Kern (Architektur B): Programm-Summe direkt aus der Maschine über die Encoder-Ton-Pipe. Nur wenn im Ton-Bus ein
      zusätzliches Windows-Audiogerät gewählt ist, kommt der Ton noch über den alten Weg aus der App. */
-  a.push('-f', 'f32le', '-ar', '48000', '-ac', '2', '-use_wallclock_as_timestamps', '1', '-i', e.apipe && !S.viaApp ? e.apipe : `tcp://127.0.0.1:${AB.port}`, '-map', '0:v', '-map', '1:a', '-af', 'aresample=async=1000', '-ac', '2', '-fps_mode', 'cfr', '-r', String(fps));
+  a.push('-f', 'f32le', '-ar', '48000', '-ac', '2', '-use_wallclock_as_timestamps', '1', '-i', e.apipe && !S.viaApp ? e.apipe : `tcp://127.0.0.1:${AB.port}`, '-map', '0:v', '-map', '1:a', '-copyts', '-vf', 'setpts=PTS-%FZ_T0%/TB', '-af', 'aresample=async=1000,asetpts=PTS-%FZ_T0%/TB', '-ac', '2', '-fps_mode', 'cfr', '-r', String(fps));
+  /* Bild und Ton tragen die Uhrzeit des Lesens (wallclock). %FZ_T0% setzt die Maschine beim Start von ffmpeg ein: gemeinsamer Nullpunkt, Abstand Bild↔Ton bleibt erhalten.
+     Vorher: ffmpeg 8 rechnete nur das Bild auf 0, der Ton blieb auf der absoluten Uhrzeit → Aufnahme scheinbar ohne Ton, Dateiende kaputt (Runde 7, nachgestellt: Blitz/Klick jetzt 6 ms auseinander). */
   const cod = C.kind === 'file' ? (C.codec || 'h264') : 'h264';
   if (cod === 'prores') a.push('-c:v', 'prores_ks', '-profile:v', '3', '-vendor', 'apl0', '-pix_fmt', e.v210 ? 'yuv422p10le' : 'yuv422p10le');   // ProRes 422 HQ, immer 10 Bit (Profi-Schnitt)
   else if (cod === 'hevc10' && enc === 'nvenc') a.push('-c:v', 'hevc_nvenc', ...nvGpu(), '-preset', 'p5', '-tune', 'hq', '-rc', 'cbr', '-b:v', vb + 'k', '-maxrate', vb + 'k', '-bufsize', vb * 2 + 'k', '-g', g, '-profile:v', 'main10', '-pix_fmt', 'p010le');

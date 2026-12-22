@@ -46,7 +46,11 @@ static bool svcLaunch(const std::shared_ptr<Svc>& S, std::string& err) {
   if (S->wantIn) { CreatePipe(&iR, &iW, &sa, 0); SetHandleInformation(iW, HANDLE_FLAG_INHERIT, 0); }
   else iR = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
   STARTUPINFOW si = {}; si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE; si.hStdInput = iR; si.hStdOutput = oW; si.hStdError = eW;
-  PROCESS_INFORMATION pi = {}; std::wstring cl = L"\"" + S->exe + L"\" " + S->cmd; std::vector<wchar_t> clb(cl.begin(), cl.end()); clb.push_back(0);
+  PROCESS_INFORMATION pi = {}; std::wstring cl = L"\"" + S->exe + L"\" " + S->cmd;
+  /* %FZ_T0%: Uhrzeit dieses Starts (Unix-Sekunden). Stream/Aufnahme ziehen sie von Bild- und Ton-Zeitstempeln ab – gemeinsamer Nullpunkt
+     für beide Spuren (ffmpeg 8 ließ den Ton sonst auf der absoluten Uhrzeit: Datei „ohne Ton“, Ende nicht abspielbar, Runde 7). Bei jedem Neustart frisch. */
+  for (size_t q; (q = cl.find(L"%FZ_T0%")) != std::wstring::npos;) { FILETIME ft; GetSystemTimePreciseAsFileTime(&ft); ULONGLONG t = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    wchar_t b[32]; swprintf(b, 32, L"%.3f", (double)(t - 116444736000000000ull) / 1e7); cl.replace(q, 7, b); } std::vector<wchar_t> clb(cl.begin(), cl.end()); clb.push_back(0);
   // Umgebung: die der Maschine plus die gewünschten Einträge (Zeilen „NAME=Wert“)
   std::wstring envB; { wchar_t* e = GetEnvironmentStringsW(); std::map<std::wstring, std::wstring, std::less<>> M;
     for (wchar_t* p = e; p && *p; p += wcslen(p) + 1) { std::wstring s = p; size_t q = s.find(L'=', 1); if (q != std::wstring::npos) M[s.substr(0, q)] = s.substr(q + 1); } FreeEnvironmentStringsW(e);

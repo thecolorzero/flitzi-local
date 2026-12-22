@@ -32,7 +32,8 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   const file = path.join(TMP, 'app-rec.mkv'); const S = { cfg: { kind: 'file', vb: 3000, src: 0 }, file };
   const args = strArgs(S, e, 'mf'); const ci = args.indexOf('-c:v'); args.splice(ci, args.indexOf('-c:a') - ci, '-c:v', 'mpeg4', '-q:v', '5');   // Runner hat kein NVENC/MF – nur der Video-Encoder wird getauscht
   console.log('ffmpeg', args.join(' '));
-  const p = spawn(FF, args, { stdio: ['pipe', 'pipe', 'pipe'] }); let err = ''; p.stderr.on('data', d => { err += d; }); p.stdout.on('data', () => {});
+  const T0 = () => (Date.now() / 1000).toFixed(3); const fix = A => A.map(x => String(x).split('%FZ_T0%').join(T0()));   // %FZ_T0% setzt sonst die Maschine (svc) beim Start ein
+  const p = spawn(FF, fix(args), { stdio: ['pipe', 'pipe', 'pipe'] }); let err = ''; p.stderr.on('data', d => { err += d; }); p.stdout.on('data', () => {});
   await sleep(4000); try { p.stdin.write('q'); } catch (x) {} await new Promise(r => { p.on('exit', r); setTimeout(r, 5000); });
   console.log('ffmpeg stderr:', err.slice(-1500)); const sz = fs.existsSync(file) ? fs.statSync(file).size : 0; ok(sz > 20000, 'Aufnahme-Datei ' + sz + ' Byte');
   // 2b) Runde 7: Aufnahme mit Ton aus dem Kern (Encoder-Ton-Pipe, wie im echten Betrieb) – Ton muss in der Datei sein, Stopp mit „q“ muss die Datei sauber abschließen
@@ -41,15 +42,15 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   const file2 = path.join(TMP, 'app-rec-kern.mkv'); const S2 = { cfg: { kind: 'file', vb: 3000, src: 0 }, file: file2 };
   const args2 = strArgs(S2, e2, 'mf'); const ci2 = args2.indexOf('-c:v'); args2.splice(ci2, args2.indexOf('-c:a') - ci2, '-c:v', 'mpeg4', '-q:v', '5');
   ok(args2.includes(e2.apipe), 'ffmpeg liest den Ton aus der Kern-Pipe');
-  const p2 = spawn(FF, args2, { stdio: ['pipe', 'pipe', 'pipe'] }); let err2 = ''; p2.stderr.on('data', d => { err2 += d; }); p2.stdout.on('data', () => {});
-  await sleep(5000); const ea = await call({ c: 'encaud', id: e2.win }); console.log('encaud', JSON.stringify(ea)); ok(ea.ok && ea.sent > 48000 * 3, 'Kern hat Ton an den Encoder geschickt (' + (ea.sent || 0) + ' Samples)');
+  const p2 = spawn(FF, fix(args2), { stdio: ['pipe', 'pipe', 'pipe'] }); let err2 = ''; p2.stderr.on('data', d => { err2 += d; }); p2.stdout.on('data', () => {});
+  await sleep(5000); const ea = await call({ c: 'encaud', id: e2.win }); console.log('encaud', JSON.stringify(ea)); ok(ea.ok && ea.sent > 48000 && ea.peakDb > -60, 'Kern hat Ton an den Encoder geschickt (' + (ea.sent || 0) + ' Samples, Spitze ' + ea.peakDb + ' dB)');
   const tq = Date.now(); try { p2.stdin.write('q'); } catch (x) {} const code2 = await new Promise(r => { p2.on('exit', c => r(c)); setTimeout(() => r('timeout'), 15000); });
   console.log('ffmpeg (Kern-Ton) Ende', code2, 'nach', Date.now() - tq, 'ms; stderr:', err2.slice(-800));
   ok(code2 === 0, 'ffmpeg beendet sich nach „q“ von selbst (' + code2 + ', ' + (Date.now() - tq) + ' ms)'); if (code2 === 'timeout') try { p2.kill(); } catch (x) {}
   await call({ c: 'encclose', id: e2.win });
   const probe = await new Promise(r => { const q = spawn(FF, ['-hide_banner', '-i', file2, '-map', '0:a:0', '-af', 'volumedetect', '-f', 'null', '-'], { stdio: ['ignore', 'ignore', 'pipe'] }); let t = ''; q.stderr.on('data', d => { t += d; }); q.on('exit', () => r(t)); setTimeout(() => r(t), 20000); });
   const dur = /Duration: (\d+):(\d+):([\d.]+)/.exec(probe), mv = /mean_volume: (-?[\d.]+) dB/.exec(probe); console.log('Datei-Prüfung', dur && dur[0], mv && mv[0]);
-  ok(dur && (+dur[1] * 3600 + +dur[2] * 60 + +dur[3]) > 3, 'Datei hat eine Länge (sauber abgeschlossen): ' + (dur ? dur[0] : 'keine'));
+  { const L = dur ? +dur[1] * 3600 + +dur[2] * 60 + +dur[3] : 0; ok(L > 3 && L < 60, 'Datei hat die richtige Länge (sauber abgeschlossen, Ton nicht auf absoluter Uhrzeit): ' + (dur ? dur[0] : 'keine')); }
   ok(mv && +mv[1] > -45, 'Ton in der Datei (Testton, mittlerer Pegel ' + (mv ? mv[1] : '?') + ' dB)');
   await call({ c: 'audio', tone: false });
   // 3) Ton-Pipe wie abEng

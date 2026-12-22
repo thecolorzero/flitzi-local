@@ -271,6 +271,7 @@ async function handle(req, server, u, p) {
           const buf = new Uint8Array(await req.arrayBuffer()); if (buf.length > 8 * 1024 * 1024) return new Response('Zu groß', { status: 413 }); BLOBS.set(k, { type: req.headers.get('content-type') || 'image/jpeg', buf }); return Response.json({ ok: true }); }
         const b = BLOBS.get(k); if (!b) return new Response('', { status: 404, headers: { 'cache-control': 'no-store' } }); return new Response(b.buf, { headers: { 'content-type': b.type, 'cache-control': 'no-store', ...CORS } }); }
       if (/^\/ev\/[A-Za-z0-9]{16,40}\/(pub|img\/[a-f0-9]{32}|api|up)$/.test(p)) return evProxy(req, u, p);
+      if (/^\/ev\/[\w-]+\.(js|css|html|svg|png|woff2)$/.test(p)) return serveCached('_origin', UP + p, p, '', { fresh: NOCACHE.test(p), nocache: NOCACHE.test(p) });   // Seiten-Dateien der Publikums-Verwaltung (portal.js, event.css …) – fehlten, Fenster blieb schwarz (Runde 5)
       if (/^\/ev\//.test(p)) return Response.json({ ok: false, error: 'Unbekannte Event-Adresse' }, { status: 404, headers: { 'cache-control': 'no-store' } });
       m = p.match(/^\/hf\/((?:onnx-community|Xenova)\/[\w.-]+\/resolve\/[\w.-]+\/[\w./-]+)$/); if (m) return serveCached('huggingface.co', 'https://huggingface.co/' + m[1], '/' + m[1], '', { cdn: true });
       m = p.match(/^\/x\/([a-z0-9.-]+)(\/.*)$/); if (m) { if (!HOSTS.includes(m[1])) return new Response('Nicht erlaubt', { status: 403 }); return serveCached(m[1], 'https://' + m[1] + m[2] + u.search, m[2], u.search, { cdn: true }); }

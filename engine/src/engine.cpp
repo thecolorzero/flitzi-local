@@ -1091,7 +1091,7 @@ static void compose() {
   if (!tOn) drawSrc(pgm, gPgm.load(), 1, -1);
   pipDraw(pgm);
   if (gCleanUsed) {   // Clean Feed: Programm mit Bild-im-Bild, aber ohne Grafik und ohne Overlay-Ebenen
-    if (gClean.w != pgm.w || gClean.h != pgm.h || !gClean.r) { mkTex(gClean, pgm.w, pgm.h, 6, 63, D3D12_RESOURCE_STATE_RENDER_TARGET, gMixFmt); }
+    if (gClean.w != pgm.w || gClean.h != pgm.h || !gClean.r) { static int cleanSrv = -1; if (cleanSrv < 0) cleanSrv = srvAlloc(); if (cleanSrv >= 0) mkTex(gClean, pgm.w, pgm.h, cleanSrv, 63, D3D12_RESOURCE_STATE_RENDER_TARGET, gMixFmt); }   /* eigener SRV-Platz (Runde 6: Platz 6 gehörte den Vorschaubildern → SDI flackerte zwischen zwei Standbildern) */
     if (gClean.r) { barrier(pgm.r, pgm.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(gClean.r, gClean.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
       draw(rtv(gClean.rtv), gClean.w, gClean.h, pgm.srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0); barrier(gClean.r, gClean.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(pgm.r, pgm.st, D3D12_RESOURCE_STATE_RENDER_TARGET); } }
   ovlDraw(pgm, false);   // Overlay-Ebenen (Clips mit Alpha, z. B. Bauchbinden-Animationen) über Bild-im-Bild, unter der Grafik
@@ -1372,7 +1372,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "luts") { std::string a = "["; for (int k = 0; k < LUT_N; k++) { const Lut& L = gLut[k]; if (!L.on && L.err.empty()) continue; if (a.size() > 1) a += ","; a += JW().n("i", k == LUT_PGM ? -1 : k).t("file", L.file).n("size", L.n).n("mix", L.mix).t("error", L.err).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "indelay") { int i = (int)jnum(o, "i", -1); double ms = jnum(o, "ms", 0), per = 1000.0 * gFpsD / gFpsN; int fr = std::max(0, std::min(dlyMaxFrames(), (int)std::lround(ms / per)));
     if (i < 0 || i >= (int)gIn.size() || i > 15) return JW().b("ok", false).t("error", "Eingang gibt es nicht").done(); gIn[i]->delay = fr; return r.n("frames", fr).n("ms", fr * per).n("max", dlyMaxFrames() * per).done(); }
-  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(4, sr0)); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
+  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(4, sr0)); logf("Ausgang %d zeigt jetzt Quelle %d", id, sr); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
   if (c == "gfx") {   // Grafik-Ebene an/aus, Deckkraft; Antwort: Name der Grafik-Pipe
     if (o.count("on")) gG.on = jnum(o, "on", 0) != 0; if (o.count("alpha")) gG.alpha = (float)std::max(0.0, std::min(1.0, jnum(o, "alpha", 1)));
     if (o.count("clear")) { gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true); gGG.on = false; std::lock_guard<std::mutex> l(gGG.m); gGG.latest = gGG.drawn = -1; }

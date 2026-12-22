@@ -367,10 +367,10 @@ static std::string plHandle(const std::string& c, const JObj& o, std::function<v
     return ""; }
   if (k < 0 || k >= PL_N || !gPl[k]) return JW().b("ok", false).t("error", "Player nicht geladen").done();
   Player* P = gPl[k];
-  if (c == "plplay") { int st = P->state; if (st == 5) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->cv.notify_all(); } if (st >= 2 && st <= 5) P->state = 3; return r.done(); }
+  if (c == "plplay") { int st = P->state; if (st == 5) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->decEnd = false; P->seekTo = P->in; P->cv.notify_all(); } if (st >= 2 && st <= 5) P->state = 3; return r.done(); }
   if (c == "plpause") { if (P->state == 3) P->state = 4; return r.done(); }
   if (c == "plcue") { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->seekTo = -1; if (P->state != 6) P->state = 2; P->cv.notify_all(); return r.done(); }
-  if (c == "plseek") { double t = std::max(0.0, jnum(o, "t", 0)); std::lock_guard<std::mutex> l(P->m); double L = plSegLen(P); if (L > 0) t = std::min(t, L); P->seekTo = P->in + t; P->ph = t; P->gen++; if (P->state == 5) P->state = 4; P->cv.notify_all(); return r.done(); }
+  if (c == "plseek") { double t = std::max(0.0, jnum(o, "t", 0)); std::lock_guard<std::mutex> l(P->m); double L = plSegLen(P); if (L > 0) t = std::min(t, L); P->seekTo = P->in + t; P->ph = t; P->gen++; P->decEnd = false;   /* sonst sieht der Takt noch das alte Dateiende und meldet sofort wieder „Ende“ (Runde 6: „Von vorn“ blieb bei 0,04 s stehen) */ if (P->state == 5) P->state = 4; P->cv.notify_all(); return r.done(); }
   if (c == "plset") { std::lock_guard<std::mutex> l(P->m); bool reseek = o.count("in") || o.count("out"); plApply(P, o); if (reseek && P->state == 2) { P->gen++; P->ph = 0; } P->cv.notify_all(); return r.done(); }
   if (c == "plclose") { plLock.unlock(); plClose(k); return r.done(); }
   return JW().b("ok", false).t("error", "unbekannter Player-Befehl").done();

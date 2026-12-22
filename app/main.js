@@ -244,7 +244,7 @@ function engStart() {
      try { const o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); if (o && o.gfx) { GFX.cfg = o.gfx; setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 500); } } catch (e) {}
      setTimeout(() => strAdopt().catch(() => {}), 800); engEvent({ t: 'adopt' }); ok(); }, () => {
     ENG.idle = !ENGS.fmt;
-    const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : []), { windowsHide: true, stdio: 'ignore' }); ENG.fatal = '';
+    const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : []), { windowsHide: true, stdio: 'ignore', detached: true }); ENG.fatal = '';   /* detached: sonst hängt Node (libuv) die Maschine an einen Job, der sie beim Beenden der App mitreißt – „Ausgänge weiterlaufen lassen“ ging deshalb nie (Runde 6) */
     ENG.proc = p; log('Videomaschine gestartet (pid ' + p.pid + ')'); setTimeout(() => { try { showProf().engineStarted(); } catch (e) {} }, 500);
     p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
       if (code === 3) { ENG.fatal = 'Die eingestellte Grafikkarte (' + (HWS.adapterName || HWS.adapter) + ') ist nicht da. Einstellungen → Grafikkarte.'; log(ENG.fatal); engEvent({ t: 'fatal', error: ENG.fatal }); return; }   // kein stilles Ausweichen

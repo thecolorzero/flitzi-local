@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <share.h>
 #include <d3d12.h>
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
@@ -43,7 +44,7 @@ static FILE* gLog = nullptr; static std::wstring gLogPath; static std::mutex gLo
 /* Protokoll: eine Zeile pro Ereignis, aus allen Fäden; ab 20 MB wird umgeschaltet (eine alte Datei bleibt) – 10 Tage Betrieb füllen keine Platte */
 static void logf(const char* fmt, ...) { std::lock_guard<std::mutex> l(gLogM); if (!gLog) return; va_list a; va_start(a, fmt); SYSTEMTIME st; GetLocalTime(&st);
   fprintf(gLog, "%04d-%02d-%02d %02d:%02d:%02d.%03d %.3f ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, qnow()); vfprintf(gLog, fmt, a); fprintf(gLog, "\n"); fflush(gLog); va_end(a);
-  if (++gLogN % 200 == 0 && !gLogPath.empty() && _ftelli64(gLog) > (20ll << 20)) { fclose(gLog); std::wstring old = gLogPath + L".1"; _wremove(old.c_str()); _wrename(gLogPath.c_str(), old.c_str()); gLog = _wfopen(gLogPath.c_str(), L"a"); } }
+  if (++gLogN % 200 == 0 && !gLogPath.empty() && _ftelli64(gLog) > (20ll << 20)) { fclose(gLog); std::wstring old = gLogPath + L".1"; _wremove(old.c_str()); _wrename(gLogPath.c_str(), old.c_str()); gLog = _wfsopen(gLogPath.c_str(), L"a", _SH_DENYNO); } }
 
 static const int SRC_BLACK = -1, SRC_BARS = 1000, SRC_VIEW0 = 3000;   // 3001–3008: Ansichten der Maschine (views.h)
 struct Tex; static Tex* viewTex(int src); static void viewsRecord(); static void pvRecord(); static void pvCheck(); static void pvAfterSignal(unsigned long long v); static Tex* ndiTex(int src); static void ndiMix(int N, float (*vis)(int)); static void ndiAudio(const float* M, int N); static Tex* plTex(int src); static Tex* k3Tex(int src); static bool isK3(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
@@ -1496,7 +1497,7 @@ int wmain(int argc, wchar_t** argv) {
   for (int i = 1; i < argc; i++) { std::wstring a = argv[i]; if (a == L"--pipe" && i + 1 < argc) pipe = L"\\\\.\\pipe\\" + std::wstring(argv[++i]); else if (a == L"--parent" && i + 1 < argc) { parent = _wtoi(argv[++i]); gParentPid = parent; }
     else if (a == L"--adapter" && i + 1 < argc) { long hi = 0; unsigned long lo = 0; if (swscanf(argv[++i], L"%ld,%lu", &hi, &lo) == 2) { gAdWant = true; gAdLuid.HighPart = hi; gAdLuid.LowPart = lo; } }
     else if (a == L"--test") test = true; else if (a == L"--warp") warp = true; else if (a == L"--log" && i + 1 < argc) logPath = argv[++i]; }
-  if (!logPath.empty()) { gLogPath = logPath; gLog = _wfopen(logPath.c_str(), L"a"); } logf("Flitzi Videomaschine %s startet", FZ_VERSION);
+  if (!logPath.empty()) { gLogPath = logPath; gLog = _wfsopen(logPath.c_str(), L"a", _SH_DENYNO); if (!gLog) { gLogPath = logPath + L"." + std::to_wstring(GetCurrentProcessId()) + L".log"; gLog = _wfsopen(gLogPath.c_str(), L"a", _SH_DENYNO); } }   // Datei noch von der alten Maschine belegt: eigene Datei statt gar kein Log logf("Flitzi Videomaschine %s startet", FZ_VERSION);
   SetConsoleOutputCP(CP_UTF8); CoInitializeEx(nullptr, COINIT_MULTITHREADED); timeBeginPeriod(1);
   SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
   SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);   // kein Standby, kein Bildschirm-Aus, solange die Maschine läuft

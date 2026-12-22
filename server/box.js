@@ -265,7 +265,7 @@ async function handle(req, server, u, p) {
       if (p === '/kam' || p === '/kam/') return Response.redirect(u.origin + '/#mc', 302);
       let m = p.match(/^\/ch\/([a-z0-9]{16,40})\/(cmd|state)$/); if (m) return chHttp(req, u, m[1]);
       if (p === '/zeit') return Response.json({ t: Date.now() }, { headers: { 'cache-control': 'no-store', ...CORS } });   // Uhr der Regie für die Geräte (gleicher Rechner)
-      m = p.match(/^\/ch\/([a-z0-9]{16,40})\/blob\/(slide)$/); if (m) {   // aktuelles Folienbild für die kleine Geräteseite: schreiben nur vom Regie-Rechner, lesen im WLAN
+      m = p.match(/^\/ch\/([a-z0-9]{16,40})\/blob\/(slide|prompter)$/); if (m) {   // aktuelles Folienbild bzw. Prompter-Text für die kleine Geräteseite: schreiben nur vom Regie-Rechner, lesen im WLAN
         const k = m[1] + '/' + m[2];
         if (req.method === 'POST') { const isLocal = /^(127\.|::1|::ffff:127\.)/.test((server.requestIP(req) || {}).address || ''); if (!isLocal) return new Response('Nur vom Regie-Rechner', { status: 403 });
           const buf = new Uint8Array(await req.arrayBuffer()); if (buf.length > 8 * 1024 * 1024) return new Response('Zu groß', { status: 413 }); BLOBS.set(k, { type: req.headers.get('content-type') || 'image/jpeg', buf }); return Response.json({ ok: true }); }

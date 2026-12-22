@@ -224,7 +224,10 @@ const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), d
 /* Zustand auch über einen App-Neustart: lief die Maschine beim Beenden, startet sie beim nächsten Start von selbst wieder
    (Format, Eingänge, Monitor-/SDI-Ausgänge, LUTs, Player, Grafik-Ebene, Programm). „Stoppen“ in der Regie löscht das. */
 const ENGS_FILE = () => path.join(app.getPath('userData'), 'maschine-zustand.json'); let engsT = null;
-function engsSave() { clearTimeout(engsT); engsT = setTimeout(() => { try {
+/* gewählten Taktgeber aus der Maschine übernehmen (er kann auch automatisch zurückkommen, z. B. SDI 5 neu angelegt) – Ersatz-Takt wird nie gespeichert */
+async function engsWant() { if (!ENG.sock) return; try { const r = await engRaw({ c: 'outs' }, 1500); if (!r || !r.ok || r.wantKind == null) return; const K = r.wantKind | 0, D = r.wantDev | 0;
+  for (const w of ENGS.wins.values()) w.master = K === 2 && w.mon === D; for (const d of ENGS.dls.values()) d.master = K === 1 && d.dev === D; } catch (e) {} }
+function engsSave() { clearTimeout(engsT); engsT = setTimeout(async () => { await engsWant(); try {
   const o = ENGS.fmt ? { fmt: ENGS.fmt, inputs: [...ENGS.inputs], indl: [...ENGS.indl], lut: [...ENGS.lut], wins: [...ENGS.wins], dls: [...ENGS.dls], pgm: ENGS.pgm, pvw: ENGS.pvw, pl: [...ENGS.pl], ovl: ENGS.ovl, gfx: GFX.cfg || null } : { fmt: null };
   fs.writeFileSync(ENGS_FILE(), JSON.stringify(o)); } catch (e) {} }, 400); }
 async function engsAuto() { let o = null; try { o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); } catch (e) { return; } if (!o || !o.fmt || ENG.sock || ENG.starting || !engExe()) return;
@@ -722,3 +725,4 @@ let SP = null; function showProf() { if (!SP) SP = require('./showprof').create(
 app.whenReady().then(() => { Menu.setApplicationMenu(menu); gpuPref(); createMain(); setTimeout(gpuCheck, 2500); setTimeout(() => engsAuto().catch(() => {}), 1500); });
 app.on('before-quit', () => { quitting = true; if (server) try { server.kill(); } catch (e) {} });
 app.on('window-all-closed', () => app.quit());
+setInterval(() => { if (ENG.sock && ENGS.fmt) engsSave(); }, 60000);   // Taktgeber-Wahl der Maschine regelmäßig sichern

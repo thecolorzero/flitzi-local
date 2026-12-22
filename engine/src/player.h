@@ -47,6 +47,7 @@ struct Player {
   int k = 0;
   // ---- Einstellungen (vom Steuerkanal, unter m) ----
   std::string file; double in = 0, out = 0; int endMode = 0; int nextSrc = SRC_BLACK, nextTr = 1; double nextSec = 0.5;   // endMode: 0 HOLD, 1 LOOP, 2 NEXT, 3 STOP (Schwarz)
+  int loops = 0, loopsDone = 0, loopGen = -1, afterMode = 0;   // Schleife n-mal (0 = endlos), danach afterMode (0 HOLD, 2 NEXT, 3 STOP)
   bool autoPlay = true; int offAir = 2;   // offAir: 0 weiterlaufen, 1 Pause, 2 zurück auf IN (gecued)
   std::atomic<float> vol{1}; std::atomic<bool> mute{false}, afv{true}, hw{true}, d12{true};
   // ---- Zustand ----
@@ -190,7 +191,7 @@ static void plDecode(Player* P) {
     bool segDone = flushing || ((!vc || vEnd) && (!ac || aEnd)) || (vEnd && !ac) || (aEnd && !vc);
     if (segDone && !isStill) {
       double segLen = (std::min(segOut, fdur > 0 ? fdur : segOut) - segIn); if (segLen <= 0 || segLen > 1e17) segLen = std::max(aNext, P->q.empty() ? 0.0 : P->q.back()->t + 1.0 / std::max(1.0, vfps)) - tlBase;
-      bool loop; { std::lock_guard<std::mutex> l(P->m); loop = P->endMode == 1 && P->gen == myGen; }
+      bool loop; { std::lock_guard<std::mutex> l(P->m); loop = P->endMode == 1 && P->gen == myGen; if (P->loopGen != myGen) { P->loopGen = myGen; P->loopsDone = 0; } if (loop && P->loops > 0) { if (P->loopsDone + 1 >= P->loops) loop = false; else P->loopsDone++; } }   // n-mal: nach dem letzten Durchlauf endet der Clip (danach wie eingestellt)
       if (loop && segLen > 0.04) {   // nahtlos: gleich wieder vom IN-Punkt dekodieren, Zeitleiste läuft weiter
         { std::lock_guard<std::mutex> l(P->m); if (ac) { double want = tlBase + segLen; long miss = std::lround((want - aNext) * 48000); if (miss > 0 && miss < 48000) for (long s = 0; s < miss * 2; s++) P->aq.push_back(0.f); } }
         tlBase += segLen; aNext = tlBase; base = segIn; needSeek = true; eof = false; continue; }
@@ -274,11 +275,12 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
       while (!P->q.empty() && P->q.front()->t <= P->ph + eps) { if (pick) { if (P->pool.size() < 8) { pick->drop(); P->pool.push_back(pick); } else delete pick; } pick = P->q.front(); P->q.pop_front(); }
       if (P->still && pick) { /* Standbild: bleibt */ }
       if (st == 3 && !P->still) { double L = plSegLen(P); bool noMore = P->decEnd && P->q.empty() && !pick;
-        if (P->endMode != 1 && ((L > 0 && P->ph >= L - eps) || noMore)) ended = true;
+        bool nLoop = P->endMode == 1 && P->loops > 0; double Lend = nLoop ? L * P->loops : L;
+        if ((P->endMode != 1 || nLoop) && ((L > 0 && P->ph >= Lend - eps) || noMore)) ended = true;
         else if (!pick && P->q.empty() && !P->decEnd) P->under++; }
       P->cv.notify_all(); }
     if (pick) { if (P->show) plFreeFrame(P, P->show); P->show = pick; }
-    if (ended) { P->state = 5; gPlEv++; int em = P->endMode, nx = P->nextSrc, tr = P->nextTr; double sec = P->nextSec; logf("Player %d: Ende (%s)", k + 1, em == 2 ? "NEXT" : em == 3 ? "STOP" : "HOLD");
+    if (ended) { P->state = 5; gPlEv++; int em = P->endMode == 1 ? P->afterMode : P->endMode, nx = P->nextSrc, tr = P->nextTr; double sec = P->nextSec; logf("Player %d: Ende (%s)", k + 1, em == 2 ? "NEXT" : em == 3 ? "STOP" : "HOLD");
       if (em == 2 && nx != SRC_BLACK && nx != src && afvGain(src) > 0) takeTo(nx, tr, sec);
       else if (em == 3 && gPgm.load() == src) takeTo(SRC_BLACK, tr, sec); }
     // ---- Bild auf die GPU (nur wenn ein neues da ist) ----
@@ -340,6 +342,7 @@ static void plApply(Player* P, const JObj& o) {   // Einstellungen übernehmen (
   if (o.count("in")) P->in = std::max(0.0, jnum(o, "in", 0)); if (o.count("out")) P->out = std::max(0.0, jnum(o, "out", 0));
   std::string e = jstr(o, "end"); if (!e.empty()) P->endMode = e == "loop" ? 1 : e == "next" ? 2 : e == "stop" ? 3 : 0;
   if (o.count("loop") && jnum(o, "loop", 0)) P->endMode = 1;
+  if (o.count("loops")) { P->loops = std::max(0, std::min(999, (int)jnum(o, "loops", 0))); P->loopsDone = 0; } if (o.count("after")) { int a = (int)jnum(o, "after", 0); P->afterMode = a == 2 || a == 3 ? a : 0; }
   if (o.count("next")) P->nextSrc = (int)jnum(o, "next", SRC_BLACK); if (o.count("tr")) P->nextTr = (int)jnum(o, "tr", 1); if (o.count("sec")) P->nextSec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.5)));
   if (o.count("vol")) P->vol = (float)std::pow(10.0, std::max(-90.0, std::min(12.0, jnum(o, "vol", 0))) / 20); if (o.count("mute")) P->mute = jnum(o, "mute", 0) != 0; if (o.count("afv")) P->afv = jnum(o, "afv", 1) != 0;
   if (o.count("auto")) P->autoPlay = jnum(o, "auto", 1) != 0; if (o.count("offair")) P->offAir = std::max(0, std::min(2, (int)jnum(o, "offair", 2))); if (o.count("hw")) P->hw = jnum(o, "hw", 1) != 0; if (o.count("d12")) P->d12 = jnum(o, "d12", 1) != 0; }

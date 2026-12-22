@@ -12,7 +12,7 @@
 #include <wincodec.h>
 #pragma comment(lib, "windowscodecs.lib")
 
-static const int VIEW_N = 8, RTV_VIEW0 = 384, PV_N = 24, RTV_PV0 = 400;
+static const int VIEW_N = 12, RTV_VIEW0 = 384, PV_N = 24, RTV_PV0 = 400;
 
 static std::wstring w8(const std::string& s) { if (s.empty()) return L""; int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0); std::wstring w(n > 0 ? n : 0, 0); if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n); return w; }
 
@@ -84,6 +84,7 @@ static void vText(HDC dc, const std::wstring& t, int x, int y, int w, int h, int
 static std::wstring vClock() { SYSTEMTIME t; GetLocalTime(&t); wchar_t b[16]; swprintf(b, 16, L"%02d:%02d", t.wHour, t.wMinute); return b; }
 static std::wstring vFmt(double s) { bool neg = s < 0; long long v = (long long)std::floor(std::fabs(s) + (neg ? 0.0 : 0.999)); wchar_t b[32]; if (v >= 3600) swprintf(b, 32, L"%s%lld:%02lld:%02lld", neg ? L"+" : L"", v / 3600, (v / 60) % 60, v % 60); else swprintf(b, 32, L"%s%02lld:%02lld", neg ? L"+" : L"", v / 60, v % 60); return b; }
 
+#include "mv2.h"
 // Bild einer Ansicht rechnen (im eigenen Faden). Rückgabe: true, wenn sich etwas geändert hat.
 static bool viewPaint(View& V, int W, int H, double now) {
   std::lock_guard<std::mutex> l(V.m); if (!V.used || W < 64 || H < 36) return false;
@@ -91,7 +92,8 @@ static bool viewPaint(View& V, int W, int H, double now) {
   if (state != V.lastState) { if (state > V.lastState) V.flashAt = now; V.lastState = state; }
   if (V.msg != V.lastMsg) { if (!V.msg.empty()) V.msgAt = now; V.lastMsg = V.msg; }
   const bool fl = now - V.flashAt < 3.0 && (int)((now - V.flashAt) * 2) % 2 == 0, mfl = now - V.msgAt < 3.0 && (int)((now - V.msgAt) * 2) % 2 == 0;
-  SYSTEMTIME st; GetLocalTime(&st); const int key = V.kind == 7 ? (int)(gPgm * 7919 + gPvw * 104729 + st.wSecond + st.wMinute * 60) : (int)std::floor(elp) * 8 + (fl ? 1 : 0) + (mfl ? 2 : 0) + (V.run ? 4 : 0) + st.wMinute * 100000;
+  SYSTEMTIME st; GetLocalTime(&st); const int mvm = V.kind == 8 ? mv2Of((int)(&V - gView)) : -1; const bool pegel = mvm >= 0 && mv2Has(gMv2[mvm], MVS_PG);
+  const int key = V.kind == 8 ? (int)(gPgm * 7919 + gMv2[std::max(0, mvm)].pv * 104729 + st.wSecond + st.wMinute * 60 + (pegel ? (int)((gMpkL + gMpkR) * 40) * 977 + (int)(now * 12) : 0)) : V.kind == 7 ? (int)(gPgm * 7919 + gPvw * 104729 + st.wSecond + st.wMinute * 60) : (int)std::floor(elp) * 8 + (fl ? 1 : 0) + (mfl ? 2 : 0) + (V.run ? 4 : 0) + st.wMinute * 100000;
   const double prP = V.prPos + (V.prRun && V.prSpd > 0 ? (now - V.prAt) * V.prSpd : 0); const int key2 = V.lay == 6 && V.kind == 5 ? key * 31 + (int)std::floor(prP * 48) : key;
   if (V.drawnVer == V.ver && key2 == V.lastKey && V.w == W && V.h == H) return false; V.drawnVer = V.ver; V.lastKey = key2;
   HDC dc = CreateCompatibleDC(nullptr); BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
@@ -102,7 +104,8 @@ static bool viewPaint(View& V, int W, int H, double now) {
   std::vector<RECT> panels;   // bei „Programm + Redezeit“: nur diese Flächen sind sichtbar
   auto bar = [&](int x, int y, int w, int h) { double p = V.dur > 0 ? std::max(0.0, std::min(1.0, elp / V.dur)) : 0; vFill(dc, x, y, w, h, V.light ? RGB(215, 215, 220) : RGB(40, 40, 46)); vFill(dc, x, y, (int)(w * p), h, TC); };
   auto msgBox = [&](int x, int y, int w, int h) { if (V.msg.empty()) return; vFill(dc, x, y, w, h, mfl ? RGB(20, 20, 20) : RGB(242, 155, 56)); vText(dc, V.msg, x + h / 4, y, w - h / 2, h, (int)(h * 0.52), FW_BOLD, mfl ? RGB(242, 155, 56) : RGB(26, 18, 6), DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS); panels.push_back({x, y, x + w, y + h}); };
-  if (V.kind == 3 || V.kind == 7) { RECT a = {0, 0, W, H}; HBRUSH b = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &a, b); DeleteObject(b); }
+  std::vector<RECT> glyphs;   // Multiview 2: Schrift mit Schatten
+  if (V.kind == 3 || V.kind == 7 || V.kind == 8) { RECT a = {0, 0, W, H}; HBRUSH b = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &a, b); DeleteObject(b); }
   else vFill(dc, 0, 0, W, H, BG);
   if (V.kind == 1) {   // Bühne: Redezeit groß
     vText(dc, now2.empty() ? L"" : L"JETZT", W / 30, H / 30, W / 4, H / 20, H / 32, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE);
@@ -131,6 +134,7 @@ static bool viewPaint(View& V, int W, int H, double now) {
       vText(dc, V.lbl, bx, by + bh / 14, bw, bh / 4, bh / 6, FW_BOLD, RGB(150, 150, 160), DT_CENTER | DT_SINGLELINE); vText(dc, T, bx, by + bh / 4, bw, bh * 3 / 5, bh * 52 / 100, FW_SEMIBOLD, TCF, DT_CENTER | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
       double p = V.dur > 0 ? std::max(0.0, std::min(1.0, elp / V.dur)) : 0; vFill(dc, bx, by + bh - bh / 14, bw, bh / 14, RGB(40, 40, 46)); vFill(dc, bx, by + bh - bh / 14, (int)(bw * p), bh / 14, TC); panels.push_back({bx, by, bx + bw, by + bh}); }
     msgBox(W / 10, H / 20, W * 8 / 10, H / 9); }
+  else if (V.kind == 8) { if (mvm >= 0) mv2Paint(V, mvm, dc, W, H, panels, glyphs); }
   else if (V.kind == 7) {   // Multiview: Rahmen, Namen, Tally, Kopfzeile – die Bilder setzt die Grafikkarte darunter
     const int pg = gPgm, pv = gMvC.pv; const COLORREF RED = RGB(230, 40, 34), GRN = RGB(46, 190, 90), OFF = RGB(60, 60, 66);
     const COLORREF labBg = gMvC.look == 1 ? RGB(255, 107, 44) : RGB(12, 12, 14), labTx = gMvC.look == 1 ? RGB(17, 17, 17) : RGB(250, 250, 250); const wchar_t* face = gMvC.look == 2 ? L"Arial" : L"Segoe UI";
@@ -246,7 +250,8 @@ static bool viewPaint(View& V, int W, int H, double now) {
   GdiFlush();
   if (V.kind == 5 && V.lay == 6 && V.prMir) { uint32_t* q = (uint32_t*)px; for (int y = 0; y < H; y++) std::reverse(q + (size_t)y * W, q + (size_t)y * W + W); }   // Spiegeln für Prompter-Glas
   uint8_t* p = (uint8_t*)px; const size_t n = (size_t)W * H;   // Deckkraft: GDI schreibt kein Alpha
-  if (V.kind == 3 || V.kind == 7) { for (size_t i = 0; i < n; i++) p[i * 4 + 3] = 0; for (const RECT& r : panels) for (int y = std::max(0, (int)r.top); y < std::min(H, (int)r.bottom); y++) for (int x = std::max(0, (int)r.left); x < std::min(W, (int)r.right); x++) p[((size_t)y * W + x) * 4 + 3] = 255;
+  if (V.kind == 3 || V.kind == 7 || V.kind == 8) { for (size_t i = 0; i < n; i++) p[i * 4 + 3] = 0; for (const RECT& r : panels) for (int y = std::max(0, (int)r.top); y < std::min(H, (int)r.bottom); y++) for (int x = std::max(0, (int)r.left); x < std::min(W, (int)r.right); x++) p[((size_t)y * W + x) * 4 + 3] = 255;
+    if (V.kind == 8 && mvm >= 0) mv2Alpha(p, W, H, glyphs, gMv2[mvm].shadow);
     for (size_t i = 0; i < n; i++) if (!p[i * 4 + 3]) { p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = 0; } }
   else for (size_t i = 0; i < n; i++) p[i * 4 + 3] = 255;
   V.cpu.assign(p, p + n * 4); V.w = W; V.h = H; V.dirty = true;
@@ -257,7 +262,7 @@ static void viewThreadStart() {
   std::thread([] { while (gRun) { const int W = gW, H = gH; const double now = qnow(); bool any = false; for (int i = 1; i <= VIEW_N; i++) { if (gView[i].used) { any = true; viewPaint(gView[i], W, H, now); } } bool fast = false; for (int i = 1; i <= VIEW_N; i++) if (gView[i].used && gView[i].lay == 6 && gView[i].prRun && gView[i].prSpd > 0) fast = true; Sleep(fast ? 15 : any ? 40 : 200); } }).detach(); }
 
 static std::string viewCmd(const JObj& o) {   // {"c":"view","k":1..4, Texte, Redezeit, "img": Folie als base64}
-  int k = (int)jnum(o, "k", 0); if (k < 1 || k > 8 || k == 7) return JW().b("ok", false).t("error", "Ansicht gibt es nicht").done();
+  int k = (int)jnum(o, "k", 0); if (k < 1 || k > 8 || k == 7 || mv2Of(k) >= 0) return JW().b("ok", false).t("error", "Ansicht gibt es nicht").done();
   View& V = gView[k]; if (jnum(o, "off", 0) != 0) { std::lock_guard<std::mutex> l(V.m); V.used = false; return JW().b("ok", true).n("src", SRC_VIEW0 + k).b("off", true).done(); }   // von keinem Ausgang gezeigt: nicht mehr rechnen
   std::vector<uint8_t> img; int iw = 0, ih = 0; bool hasImg = o.count("img") > 0, imgOk = false;
   if (hasImg) { std::vector<uint8_t> raw; std::string s = jstr(o, "img"); if (s.empty()) imgOk = true; else if (unb64(s, raw)) imgOk = wicDecode(raw, img, iw, ih); }
@@ -310,10 +315,18 @@ static void viewsRecord() {   // im Bildtakt: neues Bild hochladen, dann in Proj
     if (V.out.w != pgm.w || V.out.h != pgm.h || !V.out.r) { if (V.outSrv < 0) V.outSrv = srvAlloc(); if (V.outSrv < 0) continue; if (!mkTex(V.out, pgm.w, pgm.h, V.outSrv, RTV_VIEW0 + k - 1, D3D12_RESOURCE_STATE_RENDER_TARGET)) continue; }
     barrier(V.out.r, V.out.st, D3D12_RESOURCE_STATE_RENDER_TARGET); cl->ClearRenderTargetView(rtv(RTV_VIEW0 + k - 1), black, 0, nullptr);
     if (V.kind == 3) draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, pgm.srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0);
+    if (V.kind == 8) { const int m = mv2Of(k); Mv2Cfg C; if (m >= 0) { std::lock_guard<std::mutex> l(V.m); C = gMv2[m]; }
+      const float gp = 1.0f / 720;   // kleiner Abstand zwischen den Fenstern
+      for (int i = 0; m >= 0 && i < C.n; i++) { const int s0 = C.src[i]; const float x = C.x[i] + gp / 2, y = C.y[i] + gp / 2, w = C.w[i] - gp, h = C.h[i] - gp; if (w <= 0 || h <= 0) continue;
+        if (s0 <= MVS_UHR) continue; if (s0 == SRC_BARS) { draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, -1, psoBars, x, y, w, h, 1, -1, 0); continue; }
+        const int s = s0 == MVS_PVW ? C.pv : s0; Tex* T = s0 == MVS_PGM ? &pgm : (s0 == MVS_PVW && C.pv < 0) ? &pvw : (s > SRC_VIEW0 && s <= SRC_VIEW0 + VIEW_N && !(gView[s - SRC_VIEW0].kind == 8 || s - SRC_VIEW0 == MV_K)) ? viewTex(s) : (s >= 0 && plIsSrc(s)) ? plTex(s) : nullptr;
+        if (!T && s >= 0 && s < (int)gIn.size()) { In* I = gIn[s]; if (I->open && I->hasImg) T = I->delay > 0 ? (I->dout.ok ? &I->dout.t : nullptr) : &I->rgb; }
+        if (!T || T->w <= 0 || !T->r) continue; float fx, fy, fw, fh; fit(T->w, T->h, (int)(w * V.out.w), (int)(h * V.out.h), fx, fy, fw, fh);
+        draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, T->srv, psoTexNoBlend, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0); } }
     if (V.kind == 7) { int S[10]; int nS = 2; { std::lock_guard<std::mutex> l(V.m); S[0] = gMvC.pv; S[1] = -1; for (int i = 0; i < gMvC.n && i < mvSlots(gMvC.lay); i++) S[nS++] = gMvC.src[i]; }
       for (int i = 0; i < nS; i++) { float x, y, w, h; if (!mvRect(i, x, y, w, h)) continue; const int s = S[i];   // Feld 0 = Vorschau-Quelle der Regie (leer = schwarz), Feld 1 = fertiges Programm
         if (s == SRC_BARS) { draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, -1, psoBars, x, y, w, h, 1, -1, 0); continue; }
-        Tex* T = s == -1 && i == 1 ? &pgm : s == -1 && i == 0 ? &pvw : (s > SRC_VIEW0 && s <= SRC_VIEW0 + 8 && s != SRC_VIEW0 + MV_K) ? viewTex(s) : (s >= 0 && plIsSrc(s)) ? plTex(s) : nullptr;
+        Tex* T = s == -1 && i == 1 ? &pgm : s == -1 && i == 0 ? &pvw : (s > SRC_VIEW0 && s <= SRC_VIEW0 + VIEW_N && s != SRC_VIEW0 + MV_K && gView[s - SRC_VIEW0].kind != 8) ? viewTex(s) : (s >= 0 && plIsSrc(s)) ? plTex(s) : nullptr;
         if (!T && s >= 0 && s < (int)gIn.size()) { In* I = gIn[s]; if (I->open && I->hasImg) T = I->delay > 0 ? (I->dout.ok ? &I->dout.t : nullptr) : &I->rgb; }
         if (!T || T->w <= 0 || !T->r) continue; float fx, fy, fw, fh; fit(T->w, T->h, (int)(w * V.out.w), (int)(h * V.out.h), fx, fy, fw, fh);
         draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, T->srv, psoTexNoBlend, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0); } }

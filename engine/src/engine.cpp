@@ -46,7 +46,7 @@ static void logf(const char* fmt, ...) { std::lock_guard<std::mutex> l(gLogM); i
   fprintf(gLog, "%04d-%02d-%02d %02d:%02d:%02d.%03d %.3f ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, qnow()); vfprintf(gLog, fmt, a); fprintf(gLog, "\n"); fflush(gLog); va_end(a);
   if (++gLogN % 200 == 0 && !gLogPath.empty() && _ftelli64(gLog) > (20ll << 20)) { fclose(gLog); std::wstring old = gLogPath + L".1"; _wremove(old.c_str()); _wrename(gLogPath.c_str(), old.c_str()); gLog = _wfsopen(gLogPath.c_str(), L"a", _SH_DENYNO); } }
 
-static const int SRC_BLACK = -1, SRC_BARS = 1000, SRC_VIEW0 = 3000;   // 3001–3008: Ansichten der Maschine (views.h)
+static const int SRC_BLACK = -1, SRC_BARS = 1000, SRC_VIEW0 = 3000;   // 3001–3012: Ansichten der Maschine (views.h), 3007/3009–3011 Multiviews
 struct Tex; static Tex* viewTex(int src); static void viewsRecord(); static void pvRecord(); static void pvCheck(); static void pvAfterSignal(unsigned long long v); static Tex* ndiTex(int src); static void ndiMix(int N, float (*vis)(int)); static void ndiAudio(const float* M, int N); static Tex* plTex(int src); static Tex* k3Tex(int src); static bool isK3(int src); static void plMix(float* M, int N); static void plTick(); static bool plIsSrc(int src); static float plVis(int src);
 static void jinMix(int N); static void scTick(int N); static void ainMix(float* M, int N, float (*vis)(int)); static void amonPush(const float* M, int N); static void asioPush(const float* M, const float* Mon, int N); static void asioAux(int a, const float* X, int N);
 static const int FRAMES = 2;  // Bilder gleichzeitig in Arbeit
@@ -505,7 +505,7 @@ static const ABlk* aBlk(int64_t tick);
 static std::atomic<double> gBeat{0}, gTickT{0}; static bool gClkFb = false; static int* gClkFail = nullptr; static int gWantKind = 0, gWantDev = -1;   // gewählter Taktgeber (1 = SDI-Buchse gWantDev, 2 = Monitor gWantDev); bleibt, auch wenn der Ausgang kurz weg ist   // gTickT: Zeitpunkt des letzten Takts (Bildwechsel des Taktgebers)
 static std::atomic<double> gBeatDummy{0}; static std::atomic<bool> gNot{false}; static std::atomic<uint64_t> gNotN{0}, gNotFr{0}; static std::atomic<int> gNotMode{0};   // 0 Standbild, 1 Notbild, 2 Schwarz
 static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
-static Tex* srcTex(int which, int delay, DOut& dd) { if (which > SRC_VIEW0 && which <= SRC_VIEW0 + 8) return viewTex(which); if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
+static Tex* srcTex(int which, int delay, DOut& dd) { if (which > SRC_VIEW0 && which <= SRC_VIEW0 + 12) return viewTex(which); if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
   if (plIsSrc(which)) return plTex(which);   // 2000+k: Medien-Player direkt
   if (which == 1) return &pvw; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay + gCompF <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
 
@@ -872,7 +872,7 @@ static Win* master() { for (auto& kv : gWins) if (kv.second->master && !kv.secon
 
 /* ---------- ein Bild rechnen ---------- */
 static void drawSrc(Tex& dst, int src, float alpha, float wipe) {
-  if (src > SRC_VIEW0 && src <= SRC_VIEW0 + 8) { Tex* T = viewTex(src); if (T) draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTexNoBlend, 0, 0, 1, 1, alpha, wipe, 0); return; }   // Ansicht der Maschine (views.h)
+  if (src > SRC_VIEW0 && src <= SRC_VIEW0 + 12) { Tex* T = viewTex(src); if (T) draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTexNoBlend, 0, 0, 1, 1, alpha, wipe, 0); return; }   // Ansicht der Maschine (views.h)
   if (src == SRC_BARS) { static uint64_t fc = 0; if (&dst == &pgm) fc++; if (&dst == &pgm) gPad = 1.0f + (float)((fc % 100) / 100.0); draw(rtv(dst.rtv), dst.w, dst.h, -1, psoBars, 0, 0, 1, 1, alpha, wipe, &dst == &pgm ? 1.0f + (float)((fc % 250) / 250.0) : 0); return; }
   if (plIsSrc(src)) { Tex* T = plTex(src); if (!T) return; float x, y, w, h; fit(T->w, T->h, dst.w, dst.h, x, y, w, h); draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, x, y, w, h, alpha, wipe, 0); return; }   // Medien-Player (mit Alpha)
   if (src < 0 || src >= (int)gIn.size()) return; In* I = gIn[src]; if (!I->hasImg) return; int d = I->delay; Tex* T = &I->rgb;
@@ -1322,11 +1322,12 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "outlat") { if (o.count("lat")) { int v = (int)jnum(o, "lat", 3); gOutLat = std::max(1, std::min(8, v)); logf("In-to-Out-Latenz SDI: %d Bilder", (int)gOutLat); } return r.n("lat", gOutLat).done(); }
   if (c == "view") return viewCmd(o);
   if (c == "mv") return mvCmd(o);
+  if (c == "mv2") return mv2Cmd(o);
   if (c == "pvset") return pvSet(o);
   if (c == "pv") return pvGet(o);
   if (c == "dlident") { int sec = std::max(3, std::min(60, (int)jnum(o, "sec", 15))); return r.k("list").raw(dlIdent(sec)).done(); }
   if (c == "dlouts") { std::string a = "["; bool f = true; for (size_t i = 0; i < gIn.size(); i++) { IDeckLinkOutput* o = nullptr; if (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) == S_OK && o) { o->Release(); if (!f) a += ","; f = false; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("busyIn", gIn[i]->open).done(); } } return r.k("list").raw(a + "]").done(); }
-  if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = (int)jnum(o, "src", 0); sr = sr > SRC_VIEW0 && sr <= SRC_VIEW0 + 8 ? sr : std::max(0, std::min(3, sr)); bool ms = jnum(o, "master", 0) != 0; int id = wantId(o); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
+  if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = (int)jnum(o, "src", 0); sr = sr > SRC_VIEW0 && sr <= SRC_VIEW0 + 12 ? sr : std::max(0, std::min(3, sr)); bool ms = jnum(o, "master", 0) != 0; int id = wantId(o); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
     post([&] { bool ms2 = ms || (gWantKind == 1 && gWantDev == dv && !dlMaster() && !master()); DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms2; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms2) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; gWantKind = 1; gWantDev = dv; /* Meldung kommt einmal aus der Takt-Schleife („Taktgeber … wieder da“) */ } gDl[id] = O; } else delete O; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; }); if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.n("win", id).done(); }
   if (c == "dlclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gDl.find(id); if (it != gDl.end()) { dlClose(it->second); delete it->second; gDl.erase(it); } }); return r.done(); }
@@ -1343,7 +1344,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     return r.n("wantKind", gWantKind).n("wantDev", gWantDev).k("list").raw(a + "]").done(); }
   if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }
   if (c == "enc") {   // Encoder-Ausgang anlegen → Antwort: Pipe-Name, aus der ffmpeg das Bild liest (UYVY, Projektformat)
-    int sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 8) ? sr0 : std::max(0, std::min(3, sr0)); int id = wantId(o); std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
+    int sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(3, sr0)); int id = wantId(o); std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
     bool w10 = jnum(o, "bits", 8) == 10; bool v10 = false;
     post([&] { EncOut* E = new EncOut(); E->id = id; E->src = sr == 1 ? 0 : sr; E->pipe = nm; E->want10 = w10; encOpen(E); v10 = E->v210; E->th = std::thread(encWriter, E); gEnc[id] = E; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; });
@@ -1367,7 +1368,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "luts") { std::string a = "["; for (int k = 0; k < LUT_N; k++) { const Lut& L = gLut[k]; if (!L.on && L.err.empty()) continue; if (a.size() > 1) a += ","; a += JW().n("i", k == LUT_PGM ? -1 : k).t("file", L.file).n("size", L.n).n("mix", L.mix).t("error", L.err).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "indelay") { int i = (int)jnum(o, "i", -1); double ms = jnum(o, "ms", 0), per = 1000.0 * gFpsD / gFpsN; int fr = std::max(0, std::min(dlyMaxFrames(), (int)std::lround(ms / per)));
     if (i < 0 || i >= (int)gIn.size() || i > 15) return JW().b("ok", false).t("error", "Eingang gibt es nicht").done(); gIn[i]->delay = fr; return r.n("frames", fr).n("ms", fr * per).n("max", dlyMaxFrames() * per).done(); }
-  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 8) ? sr0 : std::max(0, std::min(3, sr0)); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
+  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(3, sr0)); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
   if (c == "gfx") {   // Grafik-Ebene an/aus, Deckkraft; Antwort: Name der Grafik-Pipe
     if (o.count("on")) gG.on = jnum(o, "on", 0) != 0; if (o.count("alpha")) gG.alpha = (float)std::max(0.0, std::min(1.0, jnum(o, "alpha", 1)));
     if (o.count("clear")) { gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true); gGG.on = false; std::lock_guard<std::mutex> l(gGG.m); gGG.latest = gGG.drawn = -1; }

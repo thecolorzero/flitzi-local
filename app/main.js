@@ -280,7 +280,7 @@ function engStart() {
        const op = h && h.pid; try { ENG.sock.destroy(); } catch (e) {} ENG.sock = null; const t0 = Date.now(); while (Date.now() - t0 < 16000 && (op ? pAlive(op) : await pipeUp(ENG_PIPE))) await pSleep(300);
        if (op && pAlive(op)) try { process.kill(op); } catch (e) {} ENG.starting = null; return engStart().then(ok, no); }
      ENG.pid = h.pid; ENG.adopted = true; ENG.idle = true; try { const z = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); ENG.idle = !(z && z.fmt); } catch (e) {} log('Videomaschine lief nach einem Absturz der Oberfläche weiter – übernommen'); try { await engRaw({ c: 'parent', pid: process.pid }); } catch (e) {}
-     try { const o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); if (o && o.gfx) { GFX.cfg = o.gfx; setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 500); } } catch (e) {}
+     try { const o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); if (o && o.gfx) { GFX.cfg = o.gfx; setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 500); } else if (o && o.fmt) log('Grafik-Ebene fehlt im gespeicherten Zustand – die Oberfläche legt sie beim Start neu an'); } catch (e) {}
      setTimeout(() => strAdopt().catch(() => {}), 800); engEvent({ t: 'adopt' }); ok(); }, () => {
     ENG.idle = !ENGS.fmt;
     const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : []), { windowsHide: true, stdio: 'ignore', detached: true }); ENG.fatal = '';   /* detached: sonst hängt Node (libuv) die Maschine an einen Job, der sie beim Beenden der App mitreißt – „Ausgänge weiterlaufen lassen“ ging deshalb nie (Runde 6) */
@@ -305,7 +305,7 @@ function engsSave() { clearTimeout(engsT); engsT = setTimeout(async () => { awai
 async function engsAuto() { let o = null; try { o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); } catch (e) { return; } if (!o || !o.fmt || !engExe() || (ENG.sock && !ENG.idle)) return;
   ENGS.fmt = o.fmt; for (const i of o.inputs || []) ENGS.inputs.add(i); for (const [k, v] of o.indl || []) ENGS.indl.set(k, v); for (const [k, v] of o.lut || []) ENGS.lut.set(k, v);
   for (const [k, v] of o.wins || []) ENGS.wins.set(k, v); for (const [k, v] of o.dls || []) ENGS.dls.set(k, v); ENGS.pgm = o.pgm; ENGS.pvw = o.pvw; for (const [k, v] of o.pl || []) ENGS.pl.set(k, v); ENGS.ovl = o.ovl || {}; if (o.gfx) GFX.cfg = o.gfx;
-  log('Videomaschine lief beim Beenden – starte sie wieder'); try { await engStart(); ENG.idle = false; if (!ENG.adopted) await engRestore(); engEvent({ t: 'restart', n: 0, restored: true, auto: true }); } catch (e) { log('Videomaschine Autostart: ' + e.message); } }
+  log('Start: Einrichtung der Videomaschine wird wiederhergestellt (Format, Eingänge, Ausgänge)'); try { await engStart(); ENG.idle = false; if (!ENG.adopted) await engRestore(); engEvent({ t: 'restart', n: 0, restored: true, auto: true }); } catch (e) { log('Videomaschine Autostart: ' + e.message); } }
 /* ---------- In-to-Out-Latenz der SDI-Ausgänge (wie Aximmetry): Bilder Vorlauf bei der Karte. Wird sie nicht gehalten, kommt eine Meldung mit Lösung. ---------- */
 const LAT = { prev: new Map(), lastMsg: new Map(), born: new Map(), busy: false };
 async function latApply() { if (ENG.sock && HWS.outLat) await engRaw({ c: 'outlat', lat: HWS.outLat }); }

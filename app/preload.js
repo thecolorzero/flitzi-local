@@ -60,6 +60,7 @@ contextBridge.exposeInMainWorld('fzApp', {
   /* Sicherungen der Einrichtung (Ablauf, Ausgänge, Multiviews, Maschinen-Eingänge) als Dateien – eine ältere Version kann sie nicht wegräumen */
   setup: { save: (data, why) => ipcRenderer.invoke('fz-setup', { c: 'save', data: String(data || ''), why: String(why || '') }), list: () => ipcRenderer.invoke('fz-setup', { c: 'list' }), read: f => ipcRenderer.invoke('fz-setup', { c: 'read', f: String(f || '') }), engRestore: f => ipcRenderer.invoke('fz-setup', { c: 'eng', f: String(f || '') }) },
   info: () => ipcRenderer.invoke('fz-info'),
+  log: t => ipcRenderer.send('fz-log', String(t || '').slice(0, 2000)),   // Zeile ins flitzi-local.log
   ident: L => ipcRenderer.invoke('fz-ident', L),
   pptx: file => ipcRenderer.invoke('fz-pptx', { file: String(file || '') }),
   /* Updates: info/check/download/install/versions; check({v:'2.2.0'}) = auf diese Version zurück */

@@ -114,7 +114,7 @@ static void plDecode(Player* P) {
   { std::lock_guard<std::mutex> l(P->m); P->dur = isStill ? 0 : fdur; P->fps = vfps; P->w = vc ? vc->width : vs ? vs->codecpar->width : 0; P->h = vc ? vc->height : vs ? vs->codecpar->height : 0; P->hasA = ac != nullptr; P->still = isStill; P->hwUsed = hwOn; P->hw12 = hw12;
     P->alpha = (pd && (pd->flags & AV_PIX_FMT_FLAG_ALPHA)) || (vs && vs->codecpar->codec_id == AV_CODEC_ID_HAP && vs->codecpar->codec_tag != MKTAG('H', 'a', 'p', '1') && vs->codecpar->codec_tag != MKTAG('H', 'a', 'p', 'Y')); P->codec = vc ? avcodec_get_name(vc->codec_id) : vs ? avcodec_get_name(vs->codecpar->codec_id) : (ac ? avcodec_get_name(ac->codec_id) : ""); }
   AVPacket* pk = av_packet_alloc(); AVFrame* fr = av_frame_alloc(); AVFrame* sw = av_frame_alloc(); AVFrame* af = av_frame_alloc();
-  int myGen = -1; double base = 0, tlBase = 0, aNext = 0; bool needSeek = true, firstDone = false, eof = false, readSome = false;   // readSome: Datei wurde schon gelesen → jeder Neustart muss wirklich springen double segIn = 0, segOut = 0;
+  int myGen = -1; double base = 0, tlBase = 0, aNext = 0; bool needSeek = true, firstDone = false, eof = false, readSome = false;   /* readSome: Datei wurde schon gelesen → jeder Neustart muss wirklich springen */ double segIn = 0, segOut = 0;
   for (;;) {
     P->where = 1; { std::unique_lock<std::mutex> l(P->m);
       // genug Vorrat → warten (bei Standbild: ein Bild reicht)

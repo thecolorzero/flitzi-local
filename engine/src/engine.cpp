@@ -1005,6 +1005,7 @@ static void fillKey() {
 static float afvGain(int src) {   // Ton folgt Bild: hörbar, wenn der Eingang auf Program ist; im Übergang überblendet
   if (tOn) { double p = tDur > 0 ? std::min(1.0, (qnow() - tT0) / tDur) : 1; return (float)((tTo == src ? p : 0) + (tFrom == src ? 1 - p : 0)); } return gPgm.load() == src ? 1.f : 0.f; }
 #include "amix.h"
+#include "encaud.h"
 static void amixTick() {
   double exact = 48000.0 * gFpsD / gFpsN + gAacc; int N = (int)exact; gAacc = exact - N; ABlk& B = gAH[gTick % AH_N]; B.tick = gTick; B.s.assign((size_t)N * 2, 0.f); float* M = B.s.data();
   std::vector<float> tmp((size_t)N * 2);
@@ -1028,6 +1029,7 @@ static void amixTick() {
   float pl = 0, pr = 0; for (int k = 0; k < N; k++) { float a = std::max(-1.f, std::min(1.f, M[2 * k])), b = std::max(-1.f, std::min(1.f, M[2 * k + 1])); M[2 * k] = a; M[2 * k + 1] = b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
   gMpkL = std::max(pl, gMpkL * 0.85f); gMpkR = std::max(pr, gMpkR * 0.85f);
   amonPush(gMon.data(), N); asioPush(M, gMon.data(), N); ndiAudio(M, N); for (int a = 0; a < MIX_A; a++) if (!gAuxOut[a].empty()) asioAux(a, gAuxOut[a].data(), N);   // Aux 1–4 / N-1 auf ihre ASIO-Kanäle   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
+  eaPush(M, N);   // Stream/Aufnahme: Programm-Summe direkt aus dem Kern
   // Abhören in der Regie: die Summe (wie auf SDI / Stream / Aufnahme) – oder bei Solo der gesolote Weg
   if (gAudConn) { std::lock_guard<std::mutex> l(gAudM); if (gAudQ.size() < 50) { gAudQ.push_back(gMon); gAudCv.notify_one(); } }   // Abhören folgt Solo
   if (gAsrConn) { std::vector<float> b; if (gAsrSrc.load() < 0) b.assign(M, M + (size_t)N * 2); else if (gAsrBlk.size() == (size_t)N * 2) b = gAsrBlk; else b.assign((size_t)N * 2, 0.f); gAsrBlk.clear();
@@ -1218,6 +1220,7 @@ static void b64(const uint8_t* p, size_t n, std::string& o) { static const char*
   for (size_t i = 0; i < n; i += 3) { uint32_t v = p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0); o += T[v >> 18 & 63]; o += T[v >> 12 & 63]; o += i + 1 < n ? T[v >> 6 & 63] : '='; o += i + 2 < n ? T[v & 63] : '='; } }
 #include <climits>
 #include "views.h"
+#include "svc.h"
 static std::string handle(const JObj& o, std::function<void(std::string)> reply) {
   std::string c = jstr(o, "c"); JW r; r.b("ok", true);
   if (c == "hello") { r.t("version", FZ_VERSION).b("player", ffAvailable()).t("gpu", gGpuName).b("warp", gWarp).n("inputs", (double)gIn.size()).t("luid", std::to_string((long)gLuid.HighPart) + "," + std::to_string((unsigned long)gLuid.LowPart)).n("vendor", gGpuVen).n("device", gGpuDev).n("vramMB", gVramTotalMB); return r.done(); }
@@ -1283,6 +1286,9 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     std::string a = "["; for (size_t k = 0; k < gIn.size(); k++) { In* I = gIn[k]; if (k) a += ","; std::string pp = "["; for (int q = 0; q < std::min(8, I->ach / 2); q++) { if (q) pp += ","; pp += jn(std::lround(db(I->pairPk[q]))); } pp += "]";
       a += JW().n("i", (double)k).n("ch", I->ach).n("pair", I->apair).n("det", I->adet).n("gain", std::lround(db(I->again) * 10) / 10.0).b("mute", I->amute).b("afv", I->afv).n("delay", I->adelay).n("L", std::lround(db(I->pkL))).n("R", std::lround(db(I->pkR))).k("pairs").raw(pp).done(); }
     return r.k("list").raw(a + "]").n("master", std::lround(db(gAMaster) * 10) / 10.0).b("tone", gTone).n("L", std::lround(db(gMpkL))).n("R", std::lround(db(gMpkR))).b("pipe", gAudConn).done(); }
+  if (c == "encaud") { int id = (int)jnum(o, "id", 0); std::lock_guard<std::mutex> l(gEaM); auto it = gEa.find(id); if (it == gEa.end()) return JW().b("ok", false).t("error", "kein Encoder-Ton").done();
+    if (o.count("adelay")) it->second->delayMs = std::max(0, std::min(20000, (int)jnum(o, "adelay", 0))); return r.n("adelay", it->second->delayMs.load()).b("conn", it->second->conn).n("dropped", (double)it->second->dropped).done(); }
+  if (c == "svcstart" || c == "svcstop" || c == "svcin" || c == "svclist") return svcHandle(c, o);
   if (c == "asrsrc") { if (o.count("src")) gAsrSrc = std::max(-1, std::min(63, (int)jnum(o, "src", -1))); return r.n("src", gAsrSrc.load()).b("conn", gAsrConn).done(); }   // Erkennungs-Ton: -1 Programm, sonst Eingang
   if (c == "pvw") { gPvw = (int)jnum(o, "src", -1); return r.done(); }
   if (c == "cut") { int s = (int)jnum(o, "src", -1); post([=] { tOn = false; gPgm = s; }); return r.done(); }
@@ -1341,8 +1347,9 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     bool w10 = jnum(o, "bits", 8) == 10; bool v10 = false;
     post([&] { EncOut* E = new EncOut(); E->id = id; E->src = sr == 1 ? 0 : sr; E->pipe = nm; E->want10 = w10; encOpen(E); v10 = E->v210; E->th = std::thread(encWriter, E); gEnc[id] = E; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; });
-    return r.n("win", id).t("pipe", narrow(nm.c_str())).n("w", gW).n("h", gH).n("fps", (double)gFpsN / gFpsD).b("inter", gInter).b("v210", v10).n("bits", v10 ? 10 : 8).done(); }
-  if (c == "encclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0));   // Takt-Faden gibt nur die GPU-Teile frei; auf den Schreib-Faden wartet ein eigener Faden (ein hängendes ffmpeg hält nie das Bild an)
+    bool aud = jnum(o, "aud", 0) != 0; if (aud) eaOpen(id, nm, (int)jnum(o, "adelay", 0));
+    return r.n("win", id).t("pipe", narrow(nm.c_str())).t("apipe", aud ? narrow((nm + L"-a").c_str()) : std::string()).n("w", gW).n("h", gH).n("fps", (double)gFpsN / gFpsD).b("inter", gInter).b("v210", v10).n("bits", v10 ? 10 : 8).done(); }
+  if (c == "encclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); eaClose(id);   // Takt-Faden gibt nur die GPU-Teile frei; auf den Schreib-Faden wartet ein eigener Faden (ein hängendes ffmpeg hält nie das Bild an)
     post([=] { auto it = gEnc.find(id); if (it == gEnc.end()) return; EncOut* E = it->second; gEnc.erase(it); E->run = false; E->cv.notify_all(); encFreeGpu(E);
       std::thread([E] { { HANDLE h = CreateFileW(E->pipe.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); } if (E->th.joinable()) E->th.join();
         { std::lock_guard<std::mutex> l(E->m); for (auto* b : E->pool) delete b; for (auto* b : E->q) delete b; E->pool.clear(); E->q.clear(); } delete E; }).detach(); }); return r.done(); }
@@ -1366,7 +1373,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     if (o.count("clear")) { gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true); gGG.on = false; std::lock_guard<std::mutex> l(gGG.m); gGG.latest = gGG.drawn = -1; }
     if (o.count("gpu") && !jnum(o, "gpu", 1)) gGG.on = false;
     return r.b("on", gG.on).n("alpha", gG.alpha).t("pipe", narrow(gGfxPipe.c_str())).n("frames", (double)gG.frames).b("has", gG.has).t("mode", gGG.on ? "gpu" : "cpu").n("gpuFrames", (double)gGG.frames).n("gpuFails", (double)gGG.fails).n("copyMs", std::lround(gGG.copyMs * 100) / 100.0).t("gpuError", gGG.err).done(); }
-  if (c == "gfxtex") return ggFrame(jnum(o, "hd", 0), (int)jnum(o, "x", 0), (int)jnum(o, "y", 0), (int)jnum(o, "cw", 0), (int)jnum(o, "ch", 0));   // GPU-Weg: Chromium-Textur übernehmen
+  if (c == "gfxtex") return ggFrame(jnum(o, "hd", 0), (int)jnum(o, "x", 0), (int)jnum(o, "y", 0), (int)jnum(o, "cw", 0), (int)jnum(o, "ch", 0), (DWORD)jnum(o, "pid", 0));   // GPU-Weg: Chromium-Textur übernehmen
   if (c == "delay") {   // Verzögerung je Ausgang in ms → ganze Bilder (Bildtakt des Projekts)
     int id = (int)jnum(o, "out", jnum(o, "id", 0)); double ms = jnum(o, "ms", 0); double per = 1000.0 * gFpsD / gFpsN; int fr = (int)std::lround(std::max(0.0, ms) / per); if (fr > dlyMaxFrames()) fr = dlyMaxFrames();
     post([=] { if (gWins.count(id)) gWins[id]->delay = fr; if (gDl.count(id)) gDl[id]->delay = fr; if (gEnc.count(id)) gEnc[id]->delay = fr; });
@@ -1394,7 +1401,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     return ""; }  // Antwort kommt später
   if (c == "detach") { gDetached = true; logf("Beim Beenden der App läuft die Maschine weiter"); return r.done(); }
   if (c == "parent") { DWORD pid = (DWORD)jnum(o, "pid", 0); if (pid) { gDetached = false; post([pid] { if (gGG.parent) { CloseHandle(gGG.parent); gGG.parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid); } }); gParentPid = pid; logf("App verbunden (pid %lu) – Maschine gehört wieder zur App", (unsigned long)pid); } return r.done(); }
-  if (c == "quit") { scStopAll(); k3Shutdown(); gRun = false; std::thread([] { Sleep(4000); logf("Beenden dauert zu lange – harter Ausstieg"); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return r.done(); }
+  if (c == "quit") { svcStopAll(); scStopAll(); k3Shutdown(); gRun = false; std::thread([] { Sleep(4000); logf("Beenden dauert zu lange – harter Ausstieg"); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return r.done(); }
   if (c == "crash") { logf("Absturztest auf Wunsch"); std::thread([] { Sleep(200); TerminateProcess(GetCurrentProcess(), 99); }).detach(); return r.done(); }
   return JW().b("ok", false).t("error", "unbekannt: " + c).done();
 }
@@ -1440,6 +1447,19 @@ static void gfxPipe(std::wstring name) {
     logf("Grafik-Pipe getrennt"); CancelIo(p); DisconnectNamedPipe(p); CloseHandle(ov.hEvent); CloseHandle(p);
   }
 }
+/* Eigener Steuerkanal für den Grafik-Prozess (Architektur B): Grafik-Bilder blockieren nie die Befehle der Bedienung.
+   Nur Grafik-Befehle sind hier erlaubt. */
+static void gfxCtlServer(std::wstring name) {
+  while (gRun) {
+    HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, nullptr);
+    if (p == INVALID_HANDLE_VALUE) { Sleep(200); continue; }
+    if (!ConnectNamedPipe(p, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) { CloseHandle(p); Sleep(100); continue; }
+    logf("Grafik-Steuerkanal verbunden"); std::string buf; char tmp[8192];
+    while (gRun) { DWORD rd = 0; if (!ReadFile(p, tmp, sizeof tmp, &rd, nullptr) || rd == 0) break; buf.append(tmp, rd); size_t nl;
+      while ((nl = buf.find('\n')) != std::string::npos) { std::string line = buf.substr(0, nl); buf.erase(0, nl + 1); JObj o; if (!jparse(line, o)) continue; std::string c = jstr(o, "c"); double id = jnum(o, "id", 0);
+        std::string res = (c == "gfxtex" || c == "gfx" || c == "hello") ? handle(o, nullptr) : JW().b("ok", false).t("error", "nur Grafik").done();
+        if (res.size() > 1 && res[0] == '{') res = "{\"id\":" + jn(id) + "," + res.substr(1); res += "\n"; DWORD wr = 0; if (!WriteFile(p, res.data(), (DWORD)res.size(), &wr, nullptr)) break; } }
+    logf("Grafik-Steuerkanal getrennt"); DisconnectNamedPipe(p); CloseHandle(p); } }
 static void pipeServer(std::wstring name) {
   while (gRun) {
     HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 20, 1 << 16, 0, nullptr);
@@ -1518,7 +1538,7 @@ int wmain(int argc, wchar_t** argv) {
       if (!gDetached) { logf("App beendet – Maschine geht aus"); gRun = false; return; }
       logf("App beendet – Maschine läuft weiter (Ausgänge bleiben an), wartet auf die App"); gParentPid = 0;
       while (gRun && gParentPid == 0) Sleep(300); if (!gRun) return; } }).detach();
-  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread asrT(asrPipe, pipe + L"-asr"); asrT.detach(); std::thread notT(notThread); notT.detach();
+  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread asrT(asrPipe, pipe + L"-asr"); asrT.detach(); std::thread notT(notThread); notT.detach(); std::thread gctT(gfxCtlServer, pipe + L"-gfxctl"); gctT.detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
   Sleep(400);   // ASIO-Faden gibt den Treiber frei (sonst bleibt er für andere Programme belegt)
   flushGpu(); for (auto& kv : gEnc) encClose(kv.second); for (auto& kv : gDl) dlClose(kv.second); for (size_t i = 0; i < gIn.size(); i++) closeInput((int)i, true);

@@ -21,7 +21,6 @@ static bool ggInit() {
     gGG.failed = true; gGG.err = "Kopier-Warteschlange nicht verfügbar"; return false; }
   gGG.cl->Close(); gGG.ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   if (gParentPid) gGG.parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, gParentPid);
-  if (!gGG.parent) { gGG.failed = true; gGG.err = "App-Prozess nicht erreichbar (DuplicateHandle)"; return false; }
   logf("Grafik-Ebene: GPU-Weg bereit"); return true; }
 
 static bool ggMid(DXGI_FORMAT fmt, int w, int h) {   // Zwischenpuffer im Format der Chromium-Textur (Kopieren braucht gleiches Format)
@@ -35,10 +34,14 @@ static bool ggMid(DXGI_FORMAT fmt, int w, int h) {   // Zwischenpuffer im Format
   gGG.fmt = fmt; gGG.w = w; gGG.h = h; gGG.latest = gGG.drawn = -1; logf("Grafik-Ebene (GPU): %dx%d, Format %d", w, h, (int)fmt); return true; }
 
 // aus dem Steuerkanal: Handle übernehmen, kopieren, fertig melden
-static std::string ggFrame(double hv, int cx, int cy, int cw, int ch) {
+// Grafik als eigener Prozess (Architektur B): der Handle kommt aus dem Grafik-Prozess, nicht aus der App – Prozess-Handle je pid merken
+static std::mutex gGGpM; static DWORD gGGpPid = 0; static HANDLE gGGpH = nullptr;
+static HANDLE ggSrcProc(DWORD pid) { if (!pid) return gGG.parent; std::lock_guard<std::mutex> l(gGGpM); if (pid == gGGpPid && gGGpH) return gGGpH;
+  if (gGGpH) CloseHandle(gGGpH); gGGpH = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid); gGGpPid = gGGpH ? pid : 0; if (gGGpH) logf("Grafik-Ebene: Grafik-Prozess %lu angebunden", (unsigned long)pid); return gGGpH; }
+static std::string ggFrame(double hv, int cx, int cy, int cw, int ch, DWORD srcPid = 0) {
   if (!ggInit()) return JW().b("ok", false).t("error", gGG.err).b("fallback", true).done();
-  double t0 = qnow(); HANDLE mine = nullptr;
-  if (!DuplicateHandle(gGG.parent, (HANDLE)(uintptr_t)(uint64_t)hv, GetCurrentProcess(), &mine, 0, FALSE, DUPLICATE_SAME_ACCESS)) { gGG.fails++; return JW().b("ok", false).t("error", "Handle nicht übernehmbar").b("fallback", gGG.frames == 0).done(); }
+  double t0 = qnow(); HANDLE mine = nullptr; HANDLE from = ggSrcProc(srcPid); if (!from) return JW().b("ok", false).t("error", "Grafik-Prozess nicht erreichbar").b("fallback", true).done();
+  if (!DuplicateHandle(from, (HANDLE)(uintptr_t)(uint64_t)hv, GetCurrentProcess(), &mine, 0, FALSE, DUPLICATE_SAME_ACCESS)) { gGG.fails++; return JW().b("ok", false).t("error", "Handle nicht übernehmbar").b("fallback", gGG.frames == 0).done(); }
   ID3D12Resource* sh = nullptr; HRESULT hr = dev->OpenSharedHandle(mine, __uuidof(ID3D12Resource), (void**)&sh); CloseHandle(mine);
   if (FAILED(hr) || !sh) { gGG.fails++; return JW().b("ok", false).t("error", "geteilte Textur lässt sich nicht öffnen (andere Grafikkarte?)").b("fallback", gGG.frames == 0).done(); }
   D3D12_RESOURCE_DESC sd = sh->GetDesc(); int W = ENGS_W(), H = ENGS_H();

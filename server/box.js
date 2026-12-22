@@ -276,6 +276,7 @@ async function handle(req, server, u, p) {
       m = p.match(/^\/x\/([a-z0-9.-]+)(\/.*)$/); if (m) { if (!HOSTS.includes(m[1])) return new Response('Nicht erlaubt', { status: 403 }); return serveCached(m[1], 'https://' + m[1] + m[2] + u.search, m[2], u.search, { cdn: true }); }
       if (req.method !== 'GET' && req.method !== 'HEAD') return new Response('Nur GET', { status: 405 });
       const isIdx = p === '/' || p === '/index.html';
+      if (/^\/p\/[A-Za-z0-9]{16,40}$/.test(p)) return serveCached('_origin', UP + '/portal.html', '/portal.html', '', { fresh: true, nocache: true, index: true });   // Publikums-Verwaltung lokal (Daten über /ev/ → Cloud), Links zeigen weiter auf die Cloud
       return serveCached('_origin', UP + (isIdx ? '/' : p), isIdx ? '/index.html' : p, '', { fresh: NOCACHE.test(p), nocache: NOCACHE.test(p), index: isIdx });
     } catch (e) { return new Response('Fehler: ' + (e && e.message || e), { status: 500 }); }
 }

@@ -46,6 +46,7 @@ contextBridge.exposeInMainWorld('fzApp', {
     thumb: (which, w, h) => ENG.thumb(which, w, h), stats: () => ENG.stats(), error: () => ENG.error(), BARS: ENG.SRC_BARS, BLACK: ENG.SRC_BLACK
   } : null,
   /* Videomaschine als eigener Prozess (Direct3D 12): call({c:'…', …}) → Antwort; on(cb) für 'restart' */
+  atap: cb => { const f = (e, x) => cb(x); ipcRenderer.on('fz-atap', f); ipcRenderer.send('fz-atap', true); return () => { ipcRenderer.removeListener('fz-atap', f); ipcRenderer.send('fz-atap', false); }; },   // Programm-Ton der Maschine, mono 48 kHz
   eng: { pcm: f32 => { if (f32 && f32.length && f32.length <= 48000) ipcRenderer.send('fz-pcm', f32); }, call: cmd => ipcRenderer.invoke('fz-eng', cmd), has: () => ipcRenderer.invoke('fz-eng-has'), up: () => ipcRenderer.invoke('fz-eng-up'), on: cb => { const f = (e, ev) => cb(ev); ipcRenderer.on('fz-eng-event', f); return () => ipcRenderer.removeListener('fz-eng-event', f); } },
   /* Medien-Dateien für die Maschine: echter Pfad einer gewählten Datei, sonst einmal speichern */
   file: { path: f => { try { return webUtils.getPathForFile(f) || ''; } catch (e) { return ''; } }, save: (name, data) => ipcRenderer.invoke('fz-media-save', { name: String(name || ''), data }), exists: f => ipcRenderer.invoke('fz-media-exists', String(f || '')), read: f => ipcRenderer.invoke('fz-media-read', String(f || '')), del: f => ipcRenderer.invoke('fz-media-del', String(f || '')) },

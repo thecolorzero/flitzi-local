@@ -311,7 +311,7 @@ static void viewsRecord() {   // im Bildtakt: neues Bild hochladen, dann in Proj
     if (V.kind == 7) { int S[10]; int nS = 2; { std::lock_guard<std::mutex> l(V.m); S[0] = gMvC.pv; S[1] = -1; for (int i = 0; i < gMvC.n && i < mvSlots(gMvC.lay); i++) S[nS++] = gMvC.src[i]; }
       for (int i = 0; i < nS; i++) { float x, y, w, h; if (!mvRect(i, x, y, w, h)) continue; const int s = S[i];   // Feld 0 = Vorschau-Quelle der Regie (leer = schwarz), Feld 1 = fertiges Programm
         if (s == SRC_BARS) { draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, -1, psoBars, x, y, w, h, 1, -1, 0); continue; }
-        Tex* T = s == -1 && i == 1 ? &pgm : (s > SRC_VIEW0 && s <= SRC_VIEW0 + 8 && s != SRC_VIEW0 + MV_K) ? viewTex(s) : (s >= 0 && plIsSrc(s)) ? plTex(s) : nullptr;
+        Tex* T = s == -1 && i == 1 ? &pgm : s == -1 && i == 0 ? &pvw : (s > SRC_VIEW0 && s <= SRC_VIEW0 + 8 && s != SRC_VIEW0 + MV_K) ? viewTex(s) : (s >= 0 && plIsSrc(s)) ? plTex(s) : nullptr;
         if (!T && s >= 0 && s < (int)gIn.size()) { In* I = gIn[s]; if (I->open && I->hasImg) T = I->delay > 0 ? (I->dout.ok ? &I->dout.t : nullptr) : &I->rgb; }
         if (!T || T->w <= 0 || !T->r) continue; float fx, fy, fw, fh; fit(T->w, T->h, (int)(w * V.out.w), (int)(h * V.out.h), fx, fy, fw, fh);
         draw(rtv(RTV_VIEW0 + k - 1), V.out.w, V.out.h, T->srv, psoTexNoBlend, x + fx * w, y + fy * h, fw * w, fh * h, 1, -1, 0); } }

@@ -443,11 +443,15 @@ function abPush(k, f32) { AB.q[k].push(f32); AB.qn[k] += f32.length; while (AB.q
 function abPull(k, n, out) { let i = 0; const Q = AB.q[k]; while (i < n && Q.length) { const x = Q[0]; const m = Math.min(n - i, x.length); for (let j = 0; j < m; j++) out[i + j] += x[j] * AB.cfg.gain; if (m === x.length) Q.shift(); else Q[0] = x.subarray(m); AB.qn[k] -= m; i += m; } return i; }
 ipcMain.on('fz-pcm', (e, f32) => { if (AB.cfg.regie && (AB.clients.size || Date.now() < AB.listenT)) abPush('regie', f32 instanceof Float32Array ? f32 : new Float32Array(f32)); });
 // Ton der Videomaschine (SDI-Eingänge, Ton folgt Bild) über deren Ton-Pipe holen – nur solange jemand zuhört
-function abEng() { const want = !!AB.cfg.eng && !!ENG.sock && (AB.clients.size > 0 || Date.now() < AB.listenT);
+/* Programm-Ton der Maschine für Untertitel und Prompter-Erkennung (Kamera-Mikro kommt so über die Maschine – die Karte ist dort schon belegt) */
+const ATAP = new Set();
+ipcMain.on('fz-atap', (e, on) => { const wc = e.sender; if (on) { ATAP.add(wc); wc.once('destroyed', () => { ATAP.delete(wc); abEng(); }); } else ATAP.delete(wc); abEng(); });
+function abEng() { const want = !!ENG.sock && ((!!AB.cfg.eng && (AB.clients.size > 0 || Date.now() < AB.listenT)) || ATAP.size > 0);
   if (!want) { if (AB.engSock) { try { AB.engSock.destroy(); } catch (e) {} AB.engSock = null; } return; } if (AB.engSock) return;
   const net = require('net'); const s = net.connect('\\\\.\\pipe\\' + ENG_PIPE + '-aud'); AB.engSock = s; let rest = null;
   s.on('data', d => { if (rest) { d = Buffer.concat([rest, d]); rest = null; } const n = d.length & ~3; if (n < d.length) rest = Buffer.from(d.subarray(n)); if (!n) return;
-    const f = new Float32Array(n / 4); Buffer.from(d.subarray(0, n)).copy(Buffer.from(f.buffer)); abPush('eng', f); });
+    const f = new Float32Array(n / 4); Buffer.from(d.subarray(0, n)).copy(Buffer.from(f.buffer)); if (AB.cfg.eng) abPush('eng', f);
+    if (ATAP.size) { const m = new Float32Array(f.length >> 1); for (let i = 0; i < m.length; i++) m[i] = (f[2 * i] + f[2 * i + 1]) * 0.5; for (const wc of ATAP) { try { if (!wc.isDestroyed()) wc.send('fz-atap', m); } catch (e) {} } } });
   const end = () => { if (AB.engSock === s) AB.engSock = null; }; s.on('error', end); s.on('close', end); }
 setInterval(abEng, 1000);
 function abDev() { const want = !!AB.cfg.dev && (AB.clients.size > 0 || Date.now() < AB.listenT); const exe = ffExe();
@@ -521,7 +525,9 @@ async function memTick() { try {
     const S = ENG.sock ? await engRaw({ c: 'stats' }, 2500) : null; const now = Date.now();
     const row = { t: now, app: Math.round(ui), eng: S && S.ok ? S.ramProc : null, h: S && S.ok ? S.handles : null, vram: S && S.ok ? S.vramProc : null, sys: S && S.ok ? S.ramSys : null };
     MEMW.hist.push(row); while (MEMW.hist.length > 60 * 48) MEMW.hist.shift();   // 48 Stunden Verlauf
-    if (now - MEMW.lastLog > 3600000) { MEMW.lastLog = now; log('Speicher: App', row.app, 'MB · Maschine', row.eng, 'MB · Handles', row.h, '· VRAM', row.vram, 'MB · System', row.sys, '%'); }
+    if (now - MEMW.lastLog > 300000) { MEMW.lastLog = now;   // alle 5 min, mit Aufteilung je Prozess (für die Lecksuche)
+      const parts = M.map(p => { let n = p.type; try { const w = BrowserWindow.getAllWindows().find(x => x.webContents.getOSProcessId() === p.pid); if (w) n = (w.getTitle() || 'Fenster').slice(0, 24); } catch (e) {} return n + ' ' + Math.round(kb(p) / 1024); }).join(' · ');
+      const mu = process.memoryUsage(); log('Speicher: App', row.app, 'MB · Maschine', row.eng, 'MB · Handles', row.h, '· VRAM', row.vram, 'MB · System', row.sys, '% · Main-JS', Math.round(mu.heapUsed / 1048576), 'MB · Buffer', Math.round(mu.arrayBuffers / 1048576), 'MB ·', parts); }
     const med = a => { const b = a.filter(x => x != null).sort((x, y) => x - y); return b.length ? b[b.length >> 1] : null; };
     const win = (from, to) => MEMW.hist.filter(r => r.t >= now - from && r.t < now - to);
     if (MEMW.hist.length > 60 * 6) for (const [k, lim, nm] of [['app', 400, 'Oberfläche'], ['eng', 300, 'Videomaschine'], ['vram', 400, 'Grafikspeicher'], ['h', 500, 'Handles']]) {   // jetzt vs. vor 6 Stunden

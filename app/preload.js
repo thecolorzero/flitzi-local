@@ -46,6 +46,9 @@ contextBridge.exposeInMainWorld('fzApp', {
     thumb: (which, w, h) => ENG.thumb(which, w, h), stats: () => ENG.stats(), error: () => ENG.error(), BARS: ENG.SRC_BARS, BLACK: ENG.SRC_BLACK
   } : null,
   /* Videomaschine als eigener Prozess (Direct3D 12): call({c:'…', …}) → Antwort; on(cb) für 'restart' */
+  /* Spracherkennung auf der Grafikkarte (Dienst unter dem Kern): Text kommt fertig an, kein Modell im Fenster */
+  asrg: c => ipcRenderer.invoke('fz-asrg', c || {}),
+  onAsrText: cb => { const f = (e, x) => cb(x); ipcRenderer.on('fz-asrtext', f); return () => ipcRenderer.removeListener('fz-asrtext', f); },
   atap: (cb, src) => { const f = (e, x) => cb(x); ipcRenderer.on('fz-atap', f); ipcRenderer.send('fz-atap', { src: src == null ? -1 : src | 0 }); return () => { ipcRenderer.removeListener('fz-atap', f); ipcRenderer.send('fz-atap', false); }; },   // Erkennungs-Ton der Maschine (Programm oder ein Eingang), mono 48 kHz
   eng: { pcm: f32 => { if (f32 && f32.length && f32.length <= 48000) ipcRenderer.send('fz-pcm', f32); }, call: cmd => ipcRenderer.invoke('fz-eng', cmd), has: () => ipcRenderer.invoke('fz-eng-has'), up: () => ipcRenderer.invoke('fz-eng-up'), on: cb => { const f = (e, ev) => cb(ev); ipcRenderer.on('fz-eng-event', f); return () => ipcRenderer.removeListener('fz-eng-event', f); } },
   /* Medien-Dateien für die Maschine: echter Pfad einer gewählten Datei, sonst einmal speichern */

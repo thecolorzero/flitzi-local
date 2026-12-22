@@ -157,7 +157,7 @@ jobs:
         shell: bash
         run: |
           rm -rf ../stage && mkdir -p ../stage/native
-          cp main.js preload.js decklink.js ptz.js osc.js showprof.js icon.ico icon.png LIESMICH.md ../stage/
+          cp main.js gfxproc.js asrgpu.js preload.js decklink.js ptz.js osc.js showprof.js icon.ico icon.png LIESMICH.md ../stage/
           if [ "$GITHUB_REF_NAME" != "main" ]; then echo "https://${GITHUB_REF_NAME}-titler-core.cihan-hazar.workers.dev" > ../stage/vorschau-quelle.txt; fi
           cp native/macadam.node native/fzengine.node ../stage/native/
           mkdir -p ../stage/engine && cp ../engine/flitzi-engine.exe ../engine/*.dll ../engine/ffmpeg.exe ../stage/engine/   # Maschine + FFmpeg (Player, Stream, Aufnahme – auch ohne Internet)

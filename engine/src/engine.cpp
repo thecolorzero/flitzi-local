@@ -493,7 +493,7 @@ static int histNeed();
 static const int SRV_GFX = 5;
 struct Gfx { std::mutex m; std::vector<uint8_t> cpu; int w = 0, h = 0, dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0; bool dirty = false, has = false; std::atomic<bool> on{false}; std::atomic<uint64_t> frames{0}; Tex tex; ID3D12Resource* up[FRAMES] = {}; UINT pitch = 0; float alpha = 1; } gG;
 static std::wstring gGfxPipe, gPipeName;
-static Tex gFill, gKey; static bool gFKUsed = false;   // nur gerechnet, wenn ein Ausgang Fill oder Key zeigt
+static Tex gFill, gKey, gClean; static bool gFKUsed = false, gCleanUsed = false;   // gClean: Programm ohne Grafik (Clean Feed, Quelle 4)   // nur gerechnet, wenn ein Ausgang Fill oder Key zeigt
 /* ---------- Ton-Mischer der Maschine: je Takt ein Block (bei 50p 960 Proben), Ton folgt Bild (AFV), Delay je Eingang, Testton bei Farbbalken ---------- */
 struct ABlk { int64_t tick = -1; std::vector<float> s; };
 static const int AH_N = 256; static ABlk gAH[AH_N]; static int64_t gTick = 0; static double gAacc = 0; static std::atomic<float> gAMaster{1}; static std::atomic<bool> gTone{true};
@@ -507,7 +507,7 @@ static std::atomic<double> gBeatDummy{0}; static std::atomic<bool> gNot{false}; 
 static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
 static Tex* srcTex(int which, int delay, DOut& dd) { if (which > SRC_VIEW0 && which <= SRC_VIEW0 + 12) return viewTex(which); if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
   if (plIsSrc(which)) return plTex(which);   // 2000+k: Medien-Player direkt
-  if (which == 1) return &pvw; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay + gCompF <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
+  if (which == 1) return &pvw; if (which == 4) return gClean.r ? &gClean : nullptr; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay + gCompF <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
 
 static void enumDeckLink() {
   IDeckLinkIterator* it = nullptr; if (FAILED(CoCreateInstance(CLSID_CDeckLinkIterator, nullptr, CLSCTX_ALL, IID_IDeckLinkIterator, (void**)&it)) || !it) { logf("DeckLink-Treiber nicht gefunden"); return; }
@@ -993,8 +993,8 @@ static void gfxWrite(int x, int y, int w, int h, int W, int H, const uint8_t* px
   gG.dirty = true; gG.frames++;
 }
 static void fillKey() {
-  bool need = false; for (auto& kv : gWins) if (!kv.second->dead && kv.second->which >= 2) need = true; for (auto& kv : gDl) if (!kv.second->dead && kv.second->src >= 2) need = true; for (auto& kv : gEnc) if (!kv.second->dead && kv.second->src >= 2) need = true;
-  gFKUsed = need; if (!need) return;
+  auto fk = [](int w) { return w == 2 || w == 3; }; bool need = false, cl0 = false; for (auto& kv : gWins) if (!kv.second->dead) { need |= fk(kv.second->which); cl0 |= kv.second->which == 4; } for (auto& kv : gDl) if (!kv.second->dead) { need |= fk(kv.second->src); cl0 |= kv.second->src == 4; } for (auto& kv : gEnc) if (!kv.second->dead) { need |= fk(kv.second->src); cl0 |= kv.second->src == 4; }
+  gCleanUsed = cl0; gFKUsed = need; if (!need) return;
   if (gFill.w != pgm.w || gFill.h != pgm.h) { flushGpu(); mkTex(gFill, pgm.w, pgm.h, 3, 60, D3D12_RESOURCE_STATE_RENDER_TARGET); mkTex(gKey, pgm.w, pgm.h, 4, 61, D3D12_RESOURCE_STATE_RENDER_TARGET); }
   const float black[4] = {0, 0, 0, 1}; bool g = gG.on && gG.has && gG.tex.w == pgm.w && gG.tex.h == pgm.h;
   barrier(gFill.r, gFill.st, D3D12_RESOURCE_STATE_RENDER_TARGET); barrier(gKey.r, gKey.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1090,6 +1090,10 @@ static void compose() {
     else { drawSrc(pgm, tFrom, 1, -1); if (tKind == 2) drawSrc(pgm, tTo, 1, (float)p); else drawSrc(pgm, tTo, (float)(p * p * (3 - 2 * p)), -1); } }
   if (!tOn) drawSrc(pgm, gPgm.load(), 1, -1);
   pipDraw(pgm);
+  if (gCleanUsed) {   // Clean Feed: Programm mit Bild-im-Bild, aber ohne Grafik und ohne Overlay-Ebenen
+    if (gClean.w != pgm.w || gClean.h != pgm.h || !gClean.r) { mkTex(gClean, pgm.w, pgm.h, 6, 63, D3D12_RESOURCE_STATE_RENDER_TARGET, gMixFmt); }
+    if (gClean.r) { barrier(pgm.r, pgm.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(gClean.r, gClean.st, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      draw(rtv(gClean.rtv), gClean.w, gClean.h, pgm.srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0); barrier(gClean.r, gClean.st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); barrier(pgm.r, pgm.st, D3D12_RESOURCE_STATE_RENDER_TARGET); } }
   ovlDraw(pgm, false);   // Overlay-Ebenen (Clips mit Alpha, z. B. Bauchbinden-Animationen) über Bild-im-Bild, unter der Grafik
   if (gG.on && gG.has && gG.tex.w == pgm.w && gG.tex.h == pgm.h) draw(rtv(pgm.rtv), pgm.w, pgm.h, gG.tex.srv, psoGfx, 0, 0, 1, 1, gG.alpha, -1, 0);   // Grafik über Program
   ovlDraw(pgm, true);    // Ebenen mit top=1 (Stinger, Vollbild-Zuspieler) decken auch die Grafik ab
@@ -1327,7 +1331,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "pv") return pvGet(o);
   if (c == "dlident") { int sec = std::max(3, std::min(60, (int)jnum(o, "sec", 15))); return r.k("list").raw(dlIdent(sec)).done(); }
   if (c == "dlouts") { std::string a = "["; bool f = true; for (size_t i = 0; i < gIn.size(); i++) { IDeckLinkOutput* o = nullptr; if (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) == S_OK && o) { o->Release(); if (!f) a += ","; f = false; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("busyIn", gIn[i]->open).done(); } } return r.k("list").raw(a + "]").done(); }
-  if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = (int)jnum(o, "src", 0); sr = sr > SRC_VIEW0 && sr <= SRC_VIEW0 + 12 ? sr : std::max(0, std::min(3, sr)); bool ms = jnum(o, "master", 0) != 0; int id = wantId(o); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
+  if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = (int)jnum(o, "src", 0); sr = sr > SRC_VIEW0 && sr <= SRC_VIEW0 + 12 ? sr : std::max(0, std::min(4, sr)); bool ms = jnum(o, "master", 0) != 0; int id = wantId(o); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
     post([&] { bool ms2 = ms || (gWantKind == 1 && gWantDev == dv && !dlMaster() && !master()); DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms2; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms2) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; gWantKind = 1; gWantDev = dv; /* Meldung kommt einmal aus der Takt-Schleife („Taktgeber … wieder da“) */ } gDl[id] = O; } else delete O; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; }); if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.n("win", id).done(); }
   if (c == "dlclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gDl.find(id); if (it != gDl.end()) { dlClose(it->second); delete it->second; gDl.erase(it); } }); return r.done(); }
@@ -1344,7 +1348,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     return r.n("wantKind", gWantKind).n("wantDev", gWantDev).k("list").raw(a + "]").done(); }
   if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }
   if (c == "enc") {   // Encoder-Ausgang anlegen → Antwort: Pipe-Name, aus der ffmpeg das Bild liest (UYVY, Projektformat)
-    int sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(3, sr0)); int id = wantId(o); std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
+    int sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(4, sr0)); int id = wantId(o); std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
     bool w10 = jnum(o, "bits", 8) == 10; bool v10 = false;
     post([&] { EncOut* E = new EncOut(); E->id = id; E->src = sr == 1 ? 0 : sr; E->pipe = nm; E->want10 = w10; encOpen(E); v10 = E->v210; E->th = std::thread(encWriter, E); gEnc[id] = E; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; });
@@ -1368,7 +1372,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "luts") { std::string a = "["; for (int k = 0; k < LUT_N; k++) { const Lut& L = gLut[k]; if (!L.on && L.err.empty()) continue; if (a.size() > 1) a += ","; a += JW().n("i", k == LUT_PGM ? -1 : k).t("file", L.file).n("size", L.n).n("mix", L.mix).t("error", L.err).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "indelay") { int i = (int)jnum(o, "i", -1); double ms = jnum(o, "ms", 0), per = 1000.0 * gFpsD / gFpsN; int fr = std::max(0, std::min(dlyMaxFrames(), (int)std::lround(ms / per)));
     if (i < 0 || i >= (int)gIn.size() || i > 15) return JW().b("ok", false).t("error", "Eingang gibt es nicht").done(); gIn[i]->delay = fr; return r.n("frames", fr).n("ms", fr * per).n("max", dlyMaxFrames() * per).done(); }
-  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(3, sr0)); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
+  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(4, sr0)); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
   if (c == "gfx") {   // Grafik-Ebene an/aus, Deckkraft; Antwort: Name der Grafik-Pipe
     if (o.count("on")) gG.on = jnum(o, "on", 0) != 0; if (o.count("alpha")) gG.alpha = (float)std::max(0.0, std::min(1.0, jnum(o, "alpha", 1)));
     if (o.count("clear")) { gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true); gGG.on = false; std::lock_guard<std::mutex> l(gGG.m); gGG.latest = gGG.drawn = -1; }

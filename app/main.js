@@ -148,6 +148,7 @@ function wire(wc) {
     setTimeout(fs_, 400); w.on('moved', () => setTimeout(fs_, 200));
   });
   wc.on('console-message', (e, l0, m0, n0, s0) => { const level = e && e.level != null ? e.level : l0, msg = e && e.message != null ? e.message : m0, line = e && e.lineNumber != null ? e.lineNumber : n0, src = e && e.sourceId != null ? e.sourceId : s0;   // Electron 45: Angaben am Ereignis
+    if (/^FZ-/.test(String(msg))) log('Diagnose:', String(msg).slice(0, 300));
     if (level === 'error' || level >= 3) log('Seite-Fehler:', String(msg).slice(0, 500), src ? '(' + String(src).split('/').pop() + ':' + line + ')' : ''); });
   wc.on('did-fail-load', (e, code, desc, url) => log('Laden fehlgeschlagen', code, desc, url));
   wc.on('render-process-gone', (e, d) => { log('Fenster abgestürzt', d.reason, d.exitCode); if (d.reason !== 'clean-exit' && !quitting) setTimeout(() => { try { wc.reload(); } catch (x) {} }, 800); });

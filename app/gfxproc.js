@@ -52,6 +52,7 @@ exports.run = function () {
     w.webContents.on('render-process-gone', () => { out('gfxerr', 'Grafik-Seite abgestürzt – lade neu'); setTimeout(() => { if (!w.isDestroyed()) w.webContents.reload(); }, 500); });
     w.webContents.on('did-fail-load', (e, code, desc) => { out('gfxerr', 'Seite lädt nicht: ' + desc); setTimeout(() => { if (!w.isDestroyed()) w.loadURL(URL_).catch(() => {}); }, 2000); });
     w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    w.webContents.on('console-message', (e, l0, m0) => { const m = String(e && e.message != null ? e.message : m0 || ''); if (/^FZ-/.test(m)) { try { process.stdout.write(new Date().toISOString() + ' ' + m.slice(0, 300) + '\n'); } catch (x) {} } });   // Diagnosezeilen der Grafik-Seite ins Protokoll grafik-prozess.log
     w.loadURL(URL_).catch(() => {}); out('gfxmode', MODE); out('gfxsize', W + 'x' + H);
     setInterval(() => { out('gfxsent', S.sent); out('gfxok', S.ok); out('gfxfail', S.fail); out('gfxdrop', S.drop); out('gfxskip', S.skip); out('gfxmem', Math.round(process.memoryUsage().rss / 1048576)); }, 2000);
   });

@@ -326,12 +326,28 @@ struct PvSlot { int which = -1, w = 0, h = 0, div = 2, phase = 0; Tex tex; int s
 static PvSlot gPv[PV_N]; static uint64_t gPvFrame = 0;
 struct PvJob { int which, w, h; std::vector<uint8_t> px; };
 static std::mutex gPvM; static std::condition_variable gPvCv; static std::deque<PvJob> gPvQ;
+/* Regie-Monitore über eine eigene Bild-Pipe (Architektur B): JPEG binär, ohne Base64 und ohne den Steuerkanal zu belegen.
+   Kopf 16 Byte: "FZP1", Quelle (int32), laufende Nummer (uint32), Länge (uint32), danach das JPEG. */
+static std::mutex gPvPM; static std::condition_variable gPvPCv; static std::deque<std::vector<uint8_t>> gPvPQ; static std::atomic<bool> gPvPipeConn{false}; static std::atomic<bool> gPvJsonWanted{false}; static uint32_t gPvPSeq = 0;
+static void pvPipePush(int which, const std::vector<uint8_t>& jpg) { if (!gPvPipeConn) return; std::vector<uint8_t> b(16 + jpg.size()); memcpy(b.data(), "FZP1", 4); int32_t w = which; uint32_t sq = ++gPvPSeq, n = (uint32_t)jpg.size();
+  memcpy(b.data() + 4, &w, 4); memcpy(b.data() + 8, &sq, 4); memcpy(b.data() + 12, &n, 4); memcpy(b.data() + 16, jpg.data(), jpg.size());
+  std::lock_guard<std::mutex> l(gPvPM); while (gPvPQ.size() > 12) gPvPQ.pop_front(); gPvPQ.push_back(std::move(b)); gPvPCv.notify_one(); }
+static void pvPipe(std::wstring name) {
+  while (gRun) {
+    HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 21, 1 << 12, 0, nullptr);
+    if (p == INVALID_HANDLE_VALUE) { Sleep(200); continue; }
+    if (!ConnectNamedPipe(p, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) { CloseHandle(p); Sleep(100); continue; }
+    { std::lock_guard<std::mutex> l(gPvPM); gPvPQ.clear(); } gPvPipeConn = true; gPvJsonWanted = false; logf("Bild-Pipe der Regie-Monitore verbunden");
+    while (gRun) { std::vector<uint8_t> b; { std::unique_lock<std::mutex> l(gPvPM); gPvPCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gPvPQ.empty() || !gRun; }); if (gPvPQ.empty()) continue; b = std::move(gPvPQ.front()); gPvPQ.pop_front(); }
+      DWORD wr = 0; if (!WriteFile(p, b.data(), (DWORD)b.size(), &wr, nullptr)) break; }
+    gPvPipeConn = false; logf("Bild-Pipe der Regie-Monitore getrennt"); DisconnectNamedPipe(p); CloseHandle(p); } }
 struct PvPic { uint64_t seq = 0; std::string b64; }; static std::map<int, PvPic> gPvOut; static std::mutex gPvOutM; static uint64_t gPvSeq = 0; static std::atomic<bool> gPvThread{false};
 
 static void pvThreadStart() {
   if (gPvThread.exchange(true)) return;
   std::thread([] { while (gRun) { PvJob J; { std::unique_lock<std::mutex> l(gPvM); gPvCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gPvQ.empty() || !gRun; }); if (gPvQ.empty()) continue; J = std::move(gPvQ.front()); gPvQ.pop_front(); }
-      std::vector<uint8_t> jpg; if (!wicJpeg(J.px.data(), J.w, J.h, 0.82f, jpg)) continue; std::string s; b64(jpg.data(), jpg.size(), s);
+      std::vector<uint8_t> jpg; if (!wicJpeg(J.px.data(), J.w, J.h, 0.82f, jpg)) continue; pvPipePush(J.which, jpg); if (gPvPipeConn && !gPvJsonWanted) continue;   // eigene Bild-Pipe: kein Base64 über den Steuerkanal
+      std::string s; b64(jpg.data(), jpg.size(), s);
       std::lock_guard<std::mutex> l(gPvOutM); PvPic& P = gPvOut[J.which]; P.seq = ++gPvSeq; P.b64.swap(s); } }).detach(); }
 
 static std::string pvSet(const JObj& o) {   // {"c":"pvset","l":[which, Bilder/s, groß(0/1), …]} – ersetzt die Liste
@@ -346,6 +362,7 @@ static std::string pvSet(const JObj& o) {   // {"c":"pvset","l":[which, Bilder/s
   pvThreadStart(); return JW().b("ok", true).done(); }
 
 static std::string pvGet(const JObj& o) {   // {"c":"pv","since":Nummer} → alle Bilder, die neuer sind
+  gPvJsonWanted = true;
   uint64_t since = (uint64_t)jnum(o, "since", 0); std::string a = "["; bool f = true; uint64_t top = since;
   { std::lock_guard<std::mutex> l(gPvOutM); for (auto& kv : gPvOut) { if (kv.second.seq <= since) continue; if (!f) a += ","; f = false; a += "{\"w\":" + std::to_string(kv.first) + ",\"s\":" + std::to_string(kv.second.seq) + ",\"j\":\"" + kv.second.b64 + "\"}"; top = std::max(top, kv.second.seq); } }
   return JW().b("ok", true).n("seq", (double)top).k("list").raw(a + "]").done(); }

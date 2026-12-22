@@ -1,7 +1,7 @@
 {
   "name": "flitzi-local",
   "productName": "Flitzi Local",
-  "version": "2.7.1",
+  "version": "2.8.0",
   "description": "Flitzi Live als App – ohne Internet, mit DeckLink direkt",
   "main": "main.js",
   "private": true,
@@ -12,12 +12,12 @@
     "test": "node test/run.js"
   },
   "devDependencies": {
-    "electron": "33.4.11",
-    "@electron/packager": "18.3.6",
-    "@electron/rebuild": "3.7.2",
-    "electron-builder": "25.1.8"
+    "electron": "45.8.2",
+    "@electron/packager": "20.3.1",
+    "@electron/rebuild": "4.2.1",
+    "electron-builder": "26.18.0"
   },
   "dependencies": {
-    "electron-updater": "6.3.9"
+    "electron-updater": "6.8.11"
   }
 }

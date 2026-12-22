@@ -1538,7 +1538,7 @@ int wmain(int argc, wchar_t** argv) {
       if (!gDetached) { logf("App beendet – Maschine geht aus"); gRun = false; return; }
       logf("App beendet – Maschine läuft weiter (Ausgänge bleiben an), wartet auf die App"); gParentPid = 0;
       while (gRun && gParentPid == 0) Sleep(300); if (!gRun) return; } }).detach();
-  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread asrT(asrPipe, pipe + L"-asr"); asrT.detach(); std::thread notT(notThread); notT.detach(); std::thread gctT(gfxCtlServer, pipe + L"-gfxctl"); gctT.detach();
+  gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread asrT(asrPipe, pipe + L"-asr"); asrT.detach(); std::thread notT(notThread); notT.detach(); std::thread gctT(gfxCtlServer, pipe + L"-gfxctl"); gctT.detach(); std::thread pvT(pvPipe, pipe + L"-pv"); pvT.detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
   Sleep(400);   // ASIO-Faden gibt den Treiber frei (sonst bleibt er für andere Programme belegt)
   flushGpu(); for (auto& kv : gEnc) encClose(kv.second); for (auto& kv : gDl) dlClose(kv.second); for (size_t i = 0; i < gIn.size(); i++) closeInput((int)i, true);

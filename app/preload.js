@@ -47,6 +47,8 @@ contextBridge.exposeInMainWorld('fzApp', {
   } : null,
   /* Videomaschine als eigener Prozess (Direct3D 12): call({c:'…', …}) → Antwort; on(cb) für 'restart' */
   /* Spracherkennung auf der Grafikkarte (Dienst unter dem Kern): Text kommt fertig an, kein Modell im Fenster */
+  /* Regie-Monitore über die eigene Bild-Pipe der Maschine: cb(quelle, nummer, jpeg) */
+  pvSub: cb => { const f = (e, m) => cb(m.w, m.s, m.j); ipcRenderer.on('fz-pv', f); ipcRenderer.send('fz-pvsub', true); return () => { ipcRenderer.removeListener('fz-pv', f); ipcRenderer.send('fz-pvsub', false); }; },
   asrg: c => ipcRenderer.invoke('fz-asrg', c || {}),
   onAsrText: cb => { const f = (e, x) => cb(x); ipcRenderer.on('fz-asrtext', f); return () => ipcRenderer.removeListener('fz-asrtext', f); },
   atap: (cb, src) => { const f = (e, x) => cb(x); ipcRenderer.on('fz-atap', f); ipcRenderer.send('fz-atap', { src: src == null ? -1 : src | 0 }); return () => { ipcRenderer.removeListener('fz-atap', f); ipcRenderer.send('fz-atap', false); }; },   // Erkennungs-Ton der Maschine (Programm oder ein Eingang), mono 48 kHz

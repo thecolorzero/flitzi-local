@@ -39,7 +39,8 @@ exports.run = function () {
       const tex = e && e.texture;
       if (tex) {   // GPU-Weg: Handle an die Maschine (sie übernimmt ihn aus diesem Prozess), danach sofort zurückgeben
         if (S.busy) { S.drop++; try { tex.release(); } catch (x) {} return; }
-        const inf = tex.textureInfo || {}; let hd = 0; try { const hb = inf.sharedTextureHandle; hd = Buffer.isBuffer(hb) ? Number(hb.length >= 8 ? hb.readBigUInt64LE(0) : hb.readUInt32LE(0)) : Number(hb || 0); } catch (x) {}
+        const inf = tex.textureInfo || {}; let hd = 0; try { const hb = (inf.handle && inf.handle.ntHandle) || inf.sharedTextureHandle;   // Electron 45: handle.ntHandle, alt: sharedTextureHandle
+ hd = Buffer.isBuffer(hb) ? Number(hb.length >= 8 ? hb.readBigUInt64LE(0) : hb.readUInt32LE(0)) : Number(hb || 0); } catch (x) {}
         const vr = inf.visibleRect || inf.contentRect || { x: 0, y: 0, width: (inf.codedSize || {}).width || W, height: (inf.codedSize || {}).height || H };
         S.busy = true; ctl({ c: 'gfxtex', hd, pid: process.pid, x: vr.x | 0, y: vr.y | 0, cw: vr.width | 0, ch: vr.height | 0 }).then(r => { try { tex.release(); } catch (x) {} S.busy = false;
           if (r && r.ok) { S.ok++; return; } S.fail++; if (r && r.fallback && !S.err) { S.err = 'Grafik über die Grafikkarte klappt hier nicht (' + (r.error || '?') + '). Einstellungen → Grafikkarte: gleiche Karte für alles wählen oder „Kompatibel (über Prozessor)“.'; out('gfxerr', S.err); } });

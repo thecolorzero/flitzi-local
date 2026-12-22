@@ -147,7 +147,8 @@ function wire(wc) {
     const fs_ = () => { try { const d = screen.getDisplayMatching(w.getBounds()); if (d.id !== screen.getPrimaryDisplay().id && !w.isFullScreen()) { w.setBounds(d.bounds); w.setFullScreen(true); } } catch (e) {} };
     setTimeout(fs_, 400); w.on('moved', () => setTimeout(fs_, 200));
   });
-  wc.on('console-message', (e, level, msg, line, src) => { if (level >= 3) log('Seite-Fehler:', String(msg).slice(0, 500), src ? '(' + String(src).split('/').pop() + ':' + line + ')' : ''); });
+  wc.on('console-message', (e, l0, m0, n0, s0) => { const level = e && e.level != null ? e.level : l0, msg = e && e.message != null ? e.message : m0, line = e && e.lineNumber != null ? e.lineNumber : n0, src = e && e.sourceId != null ? e.sourceId : s0;   // Electron 45: Angaben am Ereignis
+    if (level === 'error' || level >= 3) log('Seite-Fehler:', String(msg).slice(0, 500), src ? '(' + String(src).split('/').pop() + ':' + line + ')' : ''); });
   wc.on('did-fail-load', (e, code, desc, url) => log('Laden fehlgeschlagen', code, desc, url));
   wc.on('render-process-gone', (e, d) => { log('Fenster abgestürzt', d.reason, d.exitCode); if (d.reason !== 'clean-exit' && !quitting) setTimeout(() => { try { wc.reload(); } catch (x) {} }, 800); });
   /* Ablauf-Kern: hängt die Oberfläche, läuft das Bild in der Maschine weiter (Player, NEXT, Uhrzeit-Auslöser übernimmt KERN).
@@ -423,7 +424,8 @@ async function gfxOpenInApp(cfg) {
     const tex = e && e.texture;
     if (tex) {   // GPU-Weg: Handle an die Maschine, sofort nach dem Kopieren zurückgeben
       if (GFX.busyTex || !ENG.sock) { GFX.gpuDrop++; try { tex.release(); } catch (x) {} return; }
-      const inf = tex.textureInfo || {}; let hd = 0; try { const hb = inf.sharedTextureHandle; hd = Buffer.isBuffer(hb) ? Number(hb.length >= 8 ? hb.readBigUInt64LE(0) : hb.readUInt32LE(0)) : Number(hb || 0); } catch (x) {}
+      const inf = tex.textureInfo || {}; let hd = 0; try { const hb = (inf.handle && inf.handle.ntHandle) || inf.sharedTextureHandle;   // Electron 45: handle.ntHandle, alt: sharedTextureHandle
+ hd = Buffer.isBuffer(hb) ? Number(hb.length >= 8 ? hb.readBigUInt64LE(0) : hb.readUInt32LE(0)) : Number(hb || 0); } catch (x) {}
       const vr = inf.visibleRect || inf.contentRect || { x: 0, y: 0, width: (inf.codedSize || {}).width || GFX.w, height: (inf.codedSize || {}).height || GFX.h };
       GFX.busyTex = true;
       engRaw({ c: 'gfxtex', hd, x: vr.x | 0, y: vr.y | 0, cw: vr.width | 0, ch: vr.height | 0 }, 400).then(r => { try { tex.release(); } catch (x) {} GFX.busyTex = false;
@@ -490,6 +492,19 @@ ipcMain.on('fz-pcm', (e, f32) => { if (AB.cfg.regie && (AB.clients.size || Date.
 const ATAP = new Map();   // Fenster → Quelle (-1 Programm, sonst Eingang/Kamera)
 ipcMain.on('fz-atap', (e, on) => { const wc = e.sender; if (on || on === 0) { const src = typeof on === 'object' ? (on.src | 0) : -1; if (!ATAP.has(wc)) wc.once('destroyed', () => { ATAP.delete(wc); asrTap(); }); ATAP.set(wc, src); } else ATAP.delete(wc); asrTap(); });
 /* Erkennungs-Ton kommt über eine eigene Pipe der Maschine (-asr) – unabhängig vom Ton-Bus für Stream/Aufnahme */
+/* Regie-Monitore (Architektur B, Weg A): JPEG aus der Maschine über eine eigene Bild-Pipe, binär, direkt an die abonnierten Fenster.
+   Der Steuerkanal bleibt frei; das Fenster dekodiert mit createImageBitmap (außerhalb des Hauptfadens). Bedien-Monitore dürfen 1–3 Bilder nachlaufen. */
+const PVP = { sock: null, subs: new Set(), n: 0 };
+ipcMain.on('fz-pvsub', (e, on) => { const wc = e.sender; if (on) { if (!PVP.subs.has(wc)) wc.once('destroyed', () => PVP.subs.delete(wc)); PVP.subs.add(wc); } else PVP.subs.delete(wc); pvpTick(); });
+function pvpTick() { const want = !!ENG.sock && PVP.subs.size > 0;
+  if (!want) { if (PVP.sock) { try { PVP.sock.destroy(); } catch (e) {} PVP.sock = null; } return; } if (PVP.sock) return;
+  const s = require('net').connect('\\\\.\\pipe\\' + ENG_PIPE + '-pv'); PVP.sock = s; let buf = Buffer.alloc(0);
+  s.on('data', d => { buf = buf.length ? Buffer.concat([buf, d]) : d;
+    while (buf.length >= 16) { if (buf.toString('ascii', 0, 4) !== 'FZP1') { buf = Buffer.alloc(0); try { s.destroy(); } catch (e) {} return; } const n = buf.readUInt32LE(12); if (buf.length < 16 + n) break;
+      const w = buf.readInt32LE(4), sq = buf.readUInt32LE(8), j = Buffer.from(buf.subarray(16, 16 + n)); buf = buf.subarray(16 + n); PVP.n++;
+      for (const wc of PVP.subs) { try { if (!wc.isDestroyed()) wc.send('fz-pv', { w, s: sq, j }); } catch (e) {} } } });
+  const end = () => { if (PVP.sock === s) PVP.sock = null; }; s.on('error', end); s.on('close', end); }
+setInterval(pvpTick, 1000);
 const ASRG = require('./asrgpu')({ app, log, svcStart, svcStop, winq, gpu: () => GPU });   // Spracherkennung auf der Grafikkarte (Dienst unter dem Kern)
 ipcMain.handle('fz-asrg', async (e, c) => { c = c || {}; if (c.c === 'install') return ASRG.install(); if (c.c === 'stop') { ASRG.stop(); return { ok: true }; }
   if (c.c === 'start') { if (!(await ASRG.up())) return Object.assign(ASRG.status(), { ok: false }); const r = ASRG.start(e.sender, c); asrTap(); return r; } return ASRG.status(); });

@@ -64,6 +64,14 @@ function png(w, h, rgb) {   // einfarbiges PNG als base64 (Folienbild)
   P = await px(3005, grid); ok(P.filter(p => bright(p) > 180).length > 15, 'Aufbau „Notizen groß“: Notizen gut sichtbar (' + P.filter(p => bright(p) > 180).length + ')');
   await call({ c: 'view', k: 5, lay: 4, zS: 60 }); await sleep(900);
   g5 = (await px(3005, [0.25, 0.3]))[0] || [0, 0, 0]; ok(g5[1] > 150 && g5[0] < 80, 'Aufbau „Folie + Notizen + Zähler“: Folie oben links (' + g5 + ')');
+  await call({ c: 'view', k: 5, lay: 5, zS: 30 }); await sleep(900);
+  g5 = (await px(3005, [0.85, 0.12]))[0] || [0, 0, 0]; ok(g5[1] > 150 && g5[0] < 80, 'Aufbau „Notizen + kleine Folie“: Folie klein oben rechts (' + g5 + ')');
+  await call({ c: 'view', k: 5, lay: 4, note: 'Sehr lange Notiz '.repeat(220) }); await sleep(900);
+  g5 = (await px(3005, [0.25, 0.3]))[0] || [0, 0, 0]; ok(!(g5[1] > 150 && g5[0] < 80), 'Zu lange Notiz: Ultra groß in voller Breite, Folie weg (' + g5 + ')');
+  await call({ c: 'view', k: 5, lay: 4, note: 'Erster Punkt' }); await sleep(300);
+  r = await call({ c: 'view', k: 8, pr: 'Guten Morgen und herzlich willkommen. '.repeat(40), pp: 3, ps: 2, prun: 1, mir: 0 }); ok(r.ok && r.src === 3008, 'Prompter als eigene Ansicht (Quelle 3008)');
+  await sleep(900); P = await px(3008, grid); ok(P.filter(p => bright(p) > 180).length > 15, 'Prompter zeigt Text (' + P.filter(p => bright(p) > 180).length + ')');
+  await call({ c: 'view', k: 8, off: 1 });
   r = await call({ c: 'view', k: 6, lay: 1, dur: 60, el: 0, run: 1, vis: 1 }); ok(r.ok && r.src === 3006, 'Zweite Redner-Ansicht unabhängig (Quelle 3006)');
   // Lange Nachricht wird eingepasst (zweizeilig) statt abgeschnitten: Balken bleibt im Feld, nichts läuft über
   await call({ c: 'view', k: 4, msg: 'Bitte zum Ende kommen, die nächste Runde wartet schon und das Publikum hat noch Fragen' }); await sleep(3600);

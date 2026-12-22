@@ -41,19 +41,34 @@ module.exports = function (ctx) {   // ctx: { app, log, svcStart, svcStop, winq,
   function infer(f32, lang) { return new Promise(ok => { const bd = '----fz' + Date.now().toString(36), parts = [];
     const field = (k, v) => parts.push(Buffer.from(`--${bd}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`));
     parts.push(Buffer.from(`--${bd}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\nContent-Type: audio/wav\r\n\r\n`)); parts.push(wav16(f32)); parts.push(Buffer.from('\r\n'));
-    field('response_format', 'json'); field('temperature', '0'); if (lang && lang !== 'auto') field('language', lang); parts.push(Buffer.from(`--${bd}--\r\n`)); const body = Buffer.concat(parts);
-    const q = http.request({ host: '127.0.0.1', port: PORT, path: '/inference', method: 'POST', headers: { 'Content-Type': 'multipart/form-data; boundary=' + bd, 'Content-Length': body.length } }, res => { let t = ''; res.on('data', d => t += d); res.on('end', () => { try { ok(String(JSON.parse(t).text || '').trim()); } catch (e) { ok(''); } }); });
-    q.on('error', () => ok('')); q.setTimeout(15000, () => { q.destroy(); ok(''); }); q.end(body); }); }
+    field('response_format', 'verbose_json'); field('temperature', '0'); if (lang && lang !== 'auto') field('language', lang); parts.push(Buffer.from(`--${bd}--\r\n`)); const body = Buffer.concat(parts);
+    const q = http.request({ host: '127.0.0.1', port: PORT, path: '/inference', method: 'POST', headers: { 'Content-Type': 'multipart/form-data; boundary=' + bd, 'Content-Length': body.length } }, res => { let t = ''; res.on('data', d => t += d); res.on('end', () => { try { const j = JSON.parse(t); const segs = Array.isArray(j.segments) ? j.segments.map(g => ({ s: +(g.start != null ? g.start : (g.t0 != null ? g.t0 / 100 : NaN)), e: +(g.end != null ? g.end : (g.t1 != null ? g.t1 / 100 : NaN)), t: String(g.text || '').trim() })).filter(g => g.t && isFinite(g.e)) : null; ok({ text: String(j.text || '').trim(), segs }); } catch (e) { ok({ text: '', segs: null }); } }); });
+    q.on('error', () => ok({ text: '', segs: null })); q.setTimeout(15000, () => { q.destroy(); ok({ text: '', segs: null }); }); q.end(body); }); }
   /* gleiche Satz-Logik wie bisher in der Regie: alle 1,8 s Zwischenstand, nach Pause oder 10 s festschreiben */
   function feed(m) { if (!G.run) return; G.buf.push(m); G.len += m.length; let q = 0; for (let i = 0; i < m.length; i += 4) q = Math.max(q, Math.abs(m[i])); G.lvl = Math.max(q, G.lvl * 0.85); }
   const rms = (x, a, b) => { let q = 0; a = Math.max(0, a); for (let i = a; i < b; i++) q += x[i] * x[i]; return Math.sqrt(q / Math.max(1, b - a)); };
+  /* Live-Erkennung nach Stand der Technik (S2, freigegeben 11:50):
+     - Stille-Schwelle vor dem Modell: ohne Sprache wird nicht erkannt (spart GPU, keine erfundenen Sätze).
+     - LocalAgreement: ein Satzstück, das zwei Erkennungen nacheinander gleich liefern und das nicht ganz am Ende liegt, ist fest.
+       Es geht sofort als fertiger Text raus, sein Ton wird aus dem Puffer geschnitten – fester Text springt nicht mehr um, lange Sätze werden nicht bei 10 s abgeschnitten.
+     - Liefert der Server keine Zeitstempel, gilt die alte Satz-Logik (Pause oder 10 s). */
+  const norm = t => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   async function tick() { const R = 48000; if (!G.run || G.busy || G.len < R * 0.8) return; G.busy = true; const wc = G.run.wc;
+    const send = (text, fin) => { if (text && !/^\[.*\]$/.test(text) && wc && !wc.isDestroyed()) wc.send('fz-asrtext', { text, fin }); };
     try { const all = new Float32Array(G.len); let p = 0; for (const b of G.buf) { all.set(b, p); p += b.length; }
-      const tail = rms(all, all.length - Math.round(R * 0.6), all.length), loud = rms(all, 0, all.length); if (loud < 0.004) { G.buf = []; G.len = 0; G.busy = false; return; }
-      const fin = (tail < 0.006 && G.len > R * 1.2) || G.len > 10 * R; const k = 3, o = new Float32Array(Math.floor(all.length / k)); for (let i = 0; i < o.length; i++) o[i] = all[i * k];
-      const txt = await infer(o, G.run.lang); if (fin) { G.buf = []; G.len = 0; }
-      if (txt && !/^\[.*\]$/.test(txt) && wc && !wc.isDestroyed()) wc.send('fz-asrtext', { text: txt, fin }); } catch (e) {} G.busy = false; }
-  function start(wc, o) { if (G.state !== 'running') return { ok: false, error: G.err || 'nicht eingerichtet' }; G.run = { wc, lang: String((o && o.lang) || 'de'), src: o && o.src != null ? o.src | 0 : -1 }; G.buf = []; G.len = 0;
+      const tail = rms(all, all.length - Math.round(R * 0.6), all.length), loud = rms(all, 0, all.length); if (loud < 0.004) { G.buf = []; G.len = 0; G.prev = null; G.busy = false; return; }
+      const dur = all.length / R, pause = tail < 0.006 && G.len > R * 1.2; const k = 3, o = new Float32Array(Math.floor(all.length / k)); for (let i = 0; i < o.length; i++) o[i] = all[i * k];
+      const res = await infer(o, G.run.lang); const txt = res.text, segs = res.segs;
+      if (!segs || !segs.length) {   // alter Weg
+        const fin = pause || G.len > 10 * R; if (fin) { G.buf = []; G.len = 0; G.prev = null; } send(txt, fin); G.busy = false; return; }
+      if (pause || dur > 28) { send(segs.map(g => g.t).join(' '), true); G.buf = []; G.len = 0; G.prev = null; G.busy = false; return; }   // Pause: alles fest
+      let n = 0; const prev = G.prev || []; while (n < segs.length && n < prev.length && norm(segs[n].t) === norm(prev[n].t) && segs[n].e < dur - 1.0) n++;
+      if (n > 0) { const cut = Math.min(all.length, Math.round(segs[n - 1].e * R)); send(segs.slice(0, n).map(g => g.t).join(' '), true);
+        const rest = all.subarray(cut); G.buf = rest.length ? [new Float32Array(rest)] : []; G.len = rest.length; G.prev = segs.slice(n).map(g => ({ s: g.s - segs[n - 1].e, e: g.e - segs[n - 1].e, t: g.t }));
+        const open = segs.slice(n).map(g => g.t).join(' '); if (open) send(open, false); }
+      else { G.prev = segs; send(segs.map(g => g.t).join(' '), false); }
+    } catch (e) {} G.busy = false; }
+  function start(wc, o) { if (G.state !== 'running') return { ok: false, error: G.err || 'nicht eingerichtet' }; G.run = { wc, lang: String((o && o.lang) || 'de'), src: o && o.src != null ? o.src | 0 : -1 }; G.buf = []; G.len = 0; G.prev = null;
     clearInterval(G.t); G.t = setInterval(() => tick().catch(() => {}), 1800); wc.once('destroyed', () => { if (G.run && G.run.wc === wc) stop(); }); return { ok: true }; }
   function stop() { G.run = null; clearInterval(G.t); G.t = null; G.buf = []; G.len = 0; }
   function status() { check(); return { ok: true, state: G.state, pct: G.pct, err: G.err, on: !!G.run, lvl: G.lvl, nvidia: (ctx.gpu() || {}).vendor === 'NVIDIA' }; }

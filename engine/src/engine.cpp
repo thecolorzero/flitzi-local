@@ -1392,6 +1392,8 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
           std::thread([rgba, W, H, reply] { std::string s; b64(rgba->data(), rgba->size(), s); reply(JW().b("ok", true).n("w", W).n("h", H).t("rgba", s).done()); }).detach(); return; }   // Umrechnen/Senden nicht im Takt (großes Bild = viele ms)
         reply(q.done()); }; });
     return ""; }  // Antwort kommt später
+  if (c == "detach") { gDetached = true; logf("Beim Beenden der App läuft die Maschine weiter"); return r.done(); }
+  if (c == "parent") { DWORD pid = (DWORD)jnum(o, "pid", 0); if (pid) { gDetached = false; post([pid] { if (gGG.parent) { CloseHandle(gGG.parent); gGG.parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid); } }); gParentPid = pid; logf("App verbunden (pid %lu) – Maschine gehört wieder zur App", (unsigned long)pid); } return r.done(); }
   if (c == "quit") { scStopAll(); k3Shutdown(); gRun = false; std::thread([] { Sleep(4000); logf("Beenden dauert zu lange – harter Ausstieg"); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return r.done(); }
   if (c == "crash") { logf("Absturztest auf Wunsch"); std::thread([] { Sleep(200); TerminateProcess(GetCurrentProcess(), 99); }).detach(); return r.done(); }
   return JW().b("ok", false).t("error", "unbekannt: " + c).done();
@@ -1508,7 +1510,14 @@ int wmain(int argc, wchar_t** argv) {
   if (test) { gW = 640; gH = 360; gFpsN = 25; } mkTex(pgm, gW, gH, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); mkTex(pvw, gW, gH, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   if (test) { int r = selfTest(); printf(r == 0 ? "Selbsttest OK\n" : "Selbsttest FEHLER\n"); return r; }
   enumDeckLink();
-  if (parent) std::thread([parent] { HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, parent); if (h) { WaitForSingleObject(h, INFINITE); CloseHandle(h); } logf("App beendet – Maschine geht aus"); gRun = false; }).detach();
+  /* Bindung an die App: endet die App, geht die Maschine aus – außer die App hat beim Beenden „Ausgänge weiterlaufen lassen“ gewählt (detach).
+     Dann laufen Programm und Ausgänge weiter, bis eine neue App sich mit „parent“ meldet (wie Server/Client bei CasparCG). */
+  if (parent) std::thread([] { for (;;) { DWORD pid = gParentPid; HANDLE h = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+      if (h) { while (gRun && WaitForSingleObject(h, 300) == WAIT_TIMEOUT) { if (gParentPid != pid) break; } CloseHandle(h); }
+      if (!gRun) return; if (gParentPid != pid) continue;   // neue App hat übernommen
+      if (!gDetached) { logf("App beendet – Maschine geht aus"); gRun = false; return; }
+      logf("App beendet – Maschine läuft weiter (Ausgänge bleiben an), wartet auf die App"); gParentPid = 0;
+      while (gRun && gParentPid == 0) Sleep(300); if (!gRun) return; } }).detach();
   gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread asrT(asrPipe, pipe + L"-asr"); asrT.detach(); std::thread notT(notThread); notT.detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
   Sleep(400);   // ASIO-Faden gibt den Treiber frei (sonst bleibt er für andere Programme belegt)

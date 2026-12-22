@@ -160,7 +160,12 @@ async function createMain() {
   mainWin = new BrowserWindow(winOpts({ width: 1600, height: 960, minWidth: 1100, minHeight: 700, title: 'Flitzi Local', show: false }));
   wire(mainWin.webContents);
   mainWin.once('ready-to-show', () => { mainWin.maximize(); mainWin.show(); });
-  mainWin.on('close', e => { if (quitting || TEST) return; const r = dialog.showMessageBoxSync(mainWin, { type: 'question', buttons: ['Beenden', 'Abbrechen'], defaultId: 1, cancelId: 1, title: 'Flitzi Local beenden?', message: 'Flitzi Local beenden?', detail: 'Alle Ausgaben (Programm, Bühne, Handys) werden getrennt.' }); if (r !== 0) e.preventDefault(); else quitting = true; });
+  mainWin.on('close', e => { if (quitting || TEST) return;
+    if (!ENG.sock) { const r = dialog.showMessageBoxSync(mainWin, { type: 'question', buttons: ['Beenden', 'Abbrechen'], defaultId: 1, cancelId: 1, title: 'Flitzi Local beenden?', message: 'Flitzi Local beenden?', detail: 'Alle Ausgaben (Bühne, Handys) werden getrennt.' }); if (r !== 0) e.preventDefault(); else quitting = true; return; }
+    /* Maschine läuft: wählen, ob Programm und Ausgänge weiterlaufen (Oberfläche neu starten ohne Aussetzer) oder alles aus */
+    const r = dialog.showMessageBoxSync(mainWin, { type: 'question', buttons: ['Ausgänge weiterlaufen lassen', 'Alles beenden', 'Abbrechen'], defaultId: 0, cancelId: 2, noLink: true, title: 'Flitzi Local beenden?', message: 'Flitzi Local beenden?',
+      detail: 'Ausgänge weiterlaufen lassen: Videomaschine, SDI- und Monitor-Ausgänge laufen ohne Unterbrechung weiter. Beim nächsten Start übernimmt Flitzi Local sie wieder.\nGrafiken bleiben so stehen, wie sie gerade sind. Handys und QR-Geräte warten, bis die App wieder offen ist.\n\nAlles beenden: alle Ausgänge gehen aus.' });
+    if (r === 2) { e.preventDefault(); return; } quitting = true; ENG.keep = r === 0; });
   mainWin.on('closed', () => { mainWin = null; app.quit(); });
   mainWin.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<body style="margin:0;display:grid;place-items:center;height:100vh;background:#0a0a0c;color:#a1a1aa;font:15px system-ui">Flitzi Local startet …</body>'));
   const ok = await startServer();
@@ -206,18 +211,22 @@ function engEvent(ev) { for (const w of BrowserWindow.getAllWindows()) try { w.w
 function engConnect(tries) { return new Promise((ok, no) => { const net = require('net'); const go = n => { const s = net.connect('\\\\.\\pipe\\' + ENG_PIPE);
   s.once('connect', () => { ENG.sock = s; ENG.buf = ''; s.setEncoding('utf8');
     s.on('data', d => { ENG.buf += d; let i; while ((i = ENG.buf.indexOf('\n')) >= 0) { const line = ENG.buf.slice(0, i); ENG.buf = ENG.buf.slice(i + 1); let o; try { o = JSON.parse(line); } catch (e) { continue; } const w = ENG.wait.get(o.id); if (w) { ENG.wait.delete(o.id); clearTimeout(w.t); w.ok(o); } } });
-    s.on('close', () => { ENG.sock = null; for (const w of ENG.wait.values()) { clearTimeout(w.t); w.ok({ ok: false, error: 'Verbindung zur Maschine getrennt' }); } ENG.wait.clear(); }); ok(); });
+    s.on('close', () => { ENG.sock = null; if (ENG.adopted) { ENG.adopted = false; ENG.starting = null; if (ENG.want && ENG.restarts < 20) { ENG.restarts++; log('Übernommene Maschine ist weg – starte neu'); setTimeout(() => engStart().then(() => engRestore()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } } for (const w of ENG.wait.values()) { clearTimeout(w.t); w.ok({ ok: false, error: 'Verbindung zur Maschine getrennt' }); } ENG.wait.clear(); }); ok(); });
   s.once('error', () => { if (n <= 0) return no(new Error('Maschine antwortet nicht')); setTimeout(() => go(n - 1), 150); }); }; go(tries); }); }
 function engStart() {
   if (ENG.starting) return ENG.starting; const exe = engExe(); if (!exe) return Promise.reject(new Error('Videomaschine fehlt in dieser App-Version'));
   ENG.want = true; ENG.starting = new Promise((ok, no) => {
+   /* Läuft die Maschine noch von der letzten App (beim Beenden „Ausgänge weiterlaufen lassen“)? Dann übernehmen statt neu starten – kein Aussetzer am SDI. */
+   engConnect(2).then(async () => { ENG.adopted = true; log('Videomaschine lief weiter – übernommen, Ausgänge ohne Unterbrechung'); try { await engRaw({ c: 'parent', pid: process.pid }); } catch (e) {}
+     try { const o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); if (o && o.gfx) { GFX.cfg = o.gfx; setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 500); } } catch (e) {}
+     engEvent({ t: 'adopt' }); ok(); }, () => {
     const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : []), { windowsHide: true, stdio: 'ignore' }); ENG.fatal = '';
     ENG.proc = p; log('Videomaschine gestartet (pid ' + p.pid + ')'); setTimeout(() => { try { showProf().engineStarted(); } catch (e) {} }, 500);
     p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
       if (code === 3) { ENG.fatal = 'Die eingestellte Grafikkarte (' + (HWS.adapterName || HWS.adapter) + ') ist nicht da. Einstellungen → Grafikkarte.'; log(ENG.fatal); engEvent({ t: 'fatal', error: ENG.fatal }); return; }   // kein stilles Ausweichen
       if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } });
     engConnect(60).then(ok, e => { ENG.starting = null; no(e); });
-  }); return ENG.starting;
+   }); }); return ENG.starting;
 }
 /* Zustand merken, damit die Maschine nach einem Absturz genau so weiterläuft (Format, Eingänge, Ausgänge mit Sync, Programm/Vorschau) */
 const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null, pl: new Map(), plpos: new Map(), ovl: {}, lut: new Map() };
@@ -233,7 +242,7 @@ function engsSave() { clearTimeout(engsT); engsT = setTimeout(async () => { awai
 async function engsAuto() { let o = null; try { o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); } catch (e) { return; } if (!o || !o.fmt || ENG.sock || ENG.starting || !engExe()) return;
   ENGS.fmt = o.fmt; for (const i of o.inputs || []) ENGS.inputs.add(i); for (const [k, v] of o.indl || []) ENGS.indl.set(k, v); for (const [k, v] of o.lut || []) ENGS.lut.set(k, v);
   for (const [k, v] of o.wins || []) ENGS.wins.set(k, v); for (const [k, v] of o.dls || []) ENGS.dls.set(k, v); ENGS.pgm = o.pgm; ENGS.pvw = o.pvw; for (const [k, v] of o.pl || []) ENGS.pl.set(k, v); ENGS.ovl = o.ovl || {}; if (o.gfx) GFX.cfg = o.gfx;
-  log('Videomaschine lief beim Beenden – starte sie wieder'); try { await engStart(); await engRestore(); engEvent({ t: 'restart', n: 0, restored: true, auto: true }); } catch (e) { log('Videomaschine Autostart: ' + e.message); } }
+  log('Videomaschine lief beim Beenden – starte sie wieder'); try { await engStart(); if (!ENG.adopted) await engRestore(); engEvent({ t: 'restart', n: 0, restored: true, auto: true }); } catch (e) { log('Videomaschine Autostart: ' + e.message); } }
 /* ---------- In-to-Out-Latenz der SDI-Ausgänge (wie Aximmetry): Bilder Vorlauf bei der Karte. Wird sie nicht gehalten, kommt eine Meldung mit Lösung. ---------- */
 const LAT = { prev: new Map(), lastMsg: new Map(), born: new Map(), busy: false };
 async function latApply() { if (ENG.sock && HWS.outLat) await engRaw({ c: 'outlat', lat: HWS.outLat }); }
@@ -711,7 +720,7 @@ ipcMain.handle('fz-ident', (e, L) => { const W = [];
 ipcMain.handle('fz-show-file', (e, f) => { try { const dir = path.join(app.getPath('userData'), 'medien'), p = path.resolve(String(f || '')); if (p.toLowerCase().startsWith(dir.toLowerCase() + path.sep)) shell.showItemInFolder(p); } catch (x) {} return true; });
 ipcMain.handle('fz-media-exists', (e, f) => { try { return fs.existsSync(String(f)); } catch (x) { return false; } });
 ipcMain.handle('fz-eng-up', () => !!ENG.sock);
-app.on('before-quit', () => { ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });
+app.on('before-quit', () => { ENG.want = false; try { if (ENG.keep) { ENG.sock && ENG.sock.write('{"c":"detach","id":0}\n'); log('Beenden: Maschine läuft weiter'); } else ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });
 /* Ausgabe-Fenster umsetzen: die Regie ruft moveTo/resizeTo/focus auf dem Fenster auf (über preload weitergereicht).
    Ein Fenster im Vollbild ignoriert moveTo, und focus() holt es nicht nach vorn – das erledigen wir hier.
    (Sonst blieb Program hinter Stage auf dem Fernseher bzw. ließ sich nicht mehr umsetzen.) */

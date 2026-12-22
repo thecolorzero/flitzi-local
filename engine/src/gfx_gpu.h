@@ -5,7 +5,7 @@
 // danach gibt die App die Textur sofort an Chromium zurück. Der Takt nimmt bei jedem Bild den neuesten fertigen Puffer.
 // So bestimmt die Maschine den Takt (wie bei CasparCG/Aximmetry), nicht der Browser.
 #pragma once
-static DWORD gParentPid = 0;
+static std::atomic<DWORD> gParentPid{0}; static std::atomic<bool> gDetached{false};
 struct GGpu { bool init = false, failed = false; std::string err; ID3D12CommandQueue* q = nullptr; ID3D12CommandAllocator* al = nullptr; ID3D12GraphicsCommandList* cl = nullptr;
   ID3D12Fence* f = nullptr; HANDLE ev = nullptr; UINT64 fv = 0; HANDLE parent = nullptr;
   Tex mid[4]; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; int w = 0, h = 0; std::atomic<UINT64> used[4] = {}; std::mutex m; int latest = -1, drawn = -1; uint64_t frames = 0, fails = 0; double copyMs = 0;

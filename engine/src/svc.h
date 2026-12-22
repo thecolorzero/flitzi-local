@@ -77,10 +77,15 @@ static void svcKill(const std::shared_ptr<Svc>& S, int graceMs) {   // freundlic
   S->want = false; S->gen++;
   std::thread([S, graceMs] { HANDLE h = nullptr; { std::lock_guard<std::mutex> lk(S->m); if (S->proc) DuplicateHandle(GetCurrentProcess(), S->proc, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
       if (S->inW && graceMs > 0) { DWORD w = 0; WriteFile(S->inW, "q", 1, &w, nullptr); } }
-    if (!h) return; if (graceMs <= 0 || WaitForSingleObject(h, graceMs) == WAIT_TIMEOUT) TerminateProcess(h, 1); CloseHandle(h); }).detach(); }
+    if (!h) return; if (graceMs <= 0) TerminateProcess(h, 1); else if (WaitForSingleObject(h, graceMs) == WAIT_TIMEOUT) { logf("Dienst %s reagiert nicht auf „q“ – nach %d ms hart beendet (Dateiende kann fehlen)", S->name.c_str(), graceMs); TerminateProcess(h, 1); } CloseHandle(h); }).detach(); }
 static void svcInit() { if (gSvcJob) return; gSvcJob = CreateJobObjectW(nullptr, nullptr); if (!gSvcJob) return;
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {}; li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; SetInformationJobObject(gSvcJob, JobObjectExtendedLimitInformation, &li, sizeof li); }
-static void svcStopAll() { std::lock_guard<std::mutex> l(gSvcM); for (auto& kv : gSvc) svcKill(kv.second, kv.first.rfind("str", 0) == 0 ? 3000 : 0); }
+/* Beenden: zuerst Stream/Aufnahme freundlich stoppen und warten, bis ffmpeg die Datei abgeschlossen hat – Bild und Ton laufen so lange weiter
+   (vorher: Takt stand sofort, Prozess-Ende riss ffmpeg über den Job mit → Aufnahme ohne sauberes Ende) */
+static void svcStopStrWait(int ms) { std::vector<std::shared_ptr<Svc>> L; { std::lock_guard<std::mutex> l(gSvcM); for (auto& kv : gSvc) if (kv.first.rfind("str", 0) == 0) { L.push_back(kv.second); svcKill(kv.second, ms); } }
+  if (L.empty()) return; double t0 = svcNow(); for (;;) { bool any = false; for (auto& S : L) { std::lock_guard<std::mutex> lk(S->m); if (S->proc && WaitForSingleObject(S->proc, 0) == WAIT_TIMEOUT) any = true; } if (!any || svcNow() - t0 > ms / 1000.0 + 0.5) break; Sleep(100); }
+  logf("Stream/Aufnahme beim Beenden abgeschlossen nach %.1f s", svcNow() - t0); }
+static void svcStopAll() { std::lock_guard<std::mutex> l(gSvcM); for (auto& kv : gSvc) svcKill(kv.second, kv.first.rfind("str", 0) == 0 ? 12000 : 0); }
 static std::string svcHandle(const std::string& c, const JObj& o) {
   JW r; r.b("ok", true); std::string name = jstr(o, "name");
   if (c == "svclist") {

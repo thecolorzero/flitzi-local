@@ -68,7 +68,37 @@ function serverExe() {
 /* Feste Show-Version: die Oberfläche liegt der App bei (resources/ui) – ändert sich nur mit einem App-Update */
 let UIV = null; function uiDir() { const d = path.join(process.resourcesPath || __dirname, 'ui'); if (!fs.existsSync(path.join(d, 'index.html'))) return null; try { UIV = JSON.parse(fs.readFileSync(path.join(d, 'ui-version.json'), 'utf8')); } catch (e) {} return d; }
 /* Kern zuerst (wie CasparCG-Server): läuft immer, auch ohne gestartete Sendung; Format/Ausgänge kommen erst mit „Starten“ */
-async function kernUp() { if (process.platform !== 'win32' || !engExe()) return false; if (ENG.sock) return true; try { await engStart(); return !!ENG.sock; } catch (e) { log('Kern startet nicht: ' + e.message); return false; } }
+async function kernUp() { if (process.platform !== 'win32' || !engExe()) return false; if (ENG.sock) return true; try { if (!(await engCleanup())) return false; await engStart(); return !!ENG.sock; } catch (e) { log('Kern startet nicht: ' + e.message); return false; } }
+/* ===== Beim Start: verwaiste Videomaschinen wegräumen (Entscheidung 22.12. 20:45, Runde 7: zwei Versionen kämpften um die DeckLink-Karten) =====
+   - gleiche Programmdatei, App weg (Absturz der Oberfläche, < 60 s): wird übernommen (engStart)
+   - andere Version oder anderer Ordner, App weg: freundlich beenden („quit“ über ihre Pipe), sonst hart
+   - die App dazu läuft noch (andere Flitzi-Version offen): fragen */
+const pAlive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const pSleep = ms => new Promise(r => setTimeout(r, ms));
+function engProcs() { return new Promise(ok => { require('child_process').execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "Get-CimInstance Win32_Process -Filter \"Name='flitzi-engine.exe'\" | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress"], { windowsHide: true, timeout: 10000 }, (err, out) => {
+  try { let j = JSON.parse(String(out || '').trim() || '[]'); if (!Array.isArray(j)) j = [j]; ok(j.filter(Boolean).map(x => ({ pid: +x.ProcessId, ppid: +x.ParentProcessId, exe: String(x.ExecutablePath || ''), cmd: String(x.CommandLine || '') }))); } catch (e) { ok([]); } }); }); }
+function pipeUp(pipe) { return new Promise(ok => { const s = require('net').connect('\\\\.\\pipe\\' + pipe); s.once('connect', () => { try { s.destroy(); } catch (e) {} ok(true); }); s.once('error', () => ok(false)); }); }
+async function engQuitPipe(pipe) { return new Promise(ok => { const s = require('net').connect('\\\\.\\pipe\\' + pipe); s.once('connect', () => { try { s.write('{"c":"quit","id":0}\n'); } catch (e) {} setTimeout(() => { try { s.destroy(); } catch (e) {} ok(true); }, 300); }); s.once('error', () => ok(false)); setTimeout(() => ok(false), 2000); }); }
+async function engCleanup() { const mine = (engExe() || '').toLowerCase(); let L = await engProcs(); if (!L.length) return true;
+  for (const P of L) { const par = +((/--parent\s+(\d+)/.exec(P.cmd) || [])[1] || P.ppid || 0), pipe = (/--pipe\s+("?)([^\s"]+)\1/.exec(P.cmd) || [])[2] || '';
+    const same = P.exe.toLowerCase() === mine, appAlive = par && par !== process.pid && pAlive(par);
+    if (same && pipe === ENG_PIPE && !appAlive) { log('Videomaschine (pid ' + P.pid + ') lief noch von dieser Version ohne App – wird übernommen'); continue; }
+    if (appAlive) { log('Andere Flitzi-App läuft noch (App pid ' + par + ', Maschine pid ' + P.pid + ', ' + P.exe + ')');
+      const r = dialog.showMessageBoxSync({ type: 'warning', buttons: ['Andere beenden und hier starten', 'Abbrechen'], defaultId: 1, cancelId: 1, noLink: true, title: 'Flitzi Local läuft schon', message: 'Es läuft noch eine andere Flitzi-Local-Version mit eigener Videomaschine.', detail: P.exe + '\n\nZwei Maschinen gleichzeitig kämpfen um die DeckLink-Karten (SDI-Aussetzer). Am besten dort beenden. „Andere beenden“ schaltet dort alle Ausgänge, Aufnahmen und Streams ab.' });
+      if (r !== 0) { log('Start abgebrochen: andere Version läuft'); app.exit(0); return false; } }
+    else log('Verwaiste Videomaschine (pid ' + P.pid + (same ? '' : ', andere Version: ' + P.exe) + ') – wird sauber beendet');
+    if (pipe) await engQuitPipe(pipe); const t0 = Date.now(); while (Date.now() - t0 < 16000 && pAlive(P.pid)) await pSleep(250);
+    if (pAlive(P.pid)) { log('Videomaschine pid ' + P.pid + ' reagiert nicht – wird hart beendet'); try { process.kill(P.pid); } catch (e) { log('Beenden ging nicht: ' + e.message); } await pSleep(500); }
+    if (appAlive && pAlive(par)) try { process.kill(par); } catch (e) {} }
+  return true; }
+/* ===== Beenden = alles aus (wie vMix/Aximmetry): Aufnahmen/Streams sauber abschließen, dann Maschine (SDI, Monitore, Dienste) aus ===== */
+let SHUT = null;
+function shutdownAll(why) { if (SHUT) return SHUT; quitting = true; ENG.want = false; SHUT = (async () => { log('Beenden: alles aus (' + why + ')');
+  const L = [...STR.values()]; for (const S of L) strStop(S);
+  if (L.length && ENG.sock) { const t0 = Date.now(); while (Date.now() - t0 < 15500) { const sv = await svcList().catch(() => []); if (!sv.some(v => /^str-/.test(v.name) && v.running)) break; await pSleep(300); } log('Aufnahmen/Streams abgeschlossen nach ' + (Date.now() - t0) + ' ms'); }
+  const pid = ENG.pid || (ENG.proc && ENG.proc.pid); try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {}
+  if (pid) { const t1 = Date.now(); while (Date.now() - t1 < 16000 && pAlive(pid)) await pSleep(200); if (pAlive(pid)) { log('Maschine reagiert nicht auf Beenden – wird hart beendet'); try { process.kill(pid); } catch (e) {} } else log('Maschine beendet nach ' + (Date.now() - t1) + ' ms'); }
+  if (server) try { server.kill(); } catch (e) {} })().catch(e => log('Beenden: ' + e.message)); return SHUT; }
 async function startServer() {
   if (!(process.platform === 'win32' && engExe()) && await ping()) { log('Server läuft schon auf', PORT); return true; }
   const exe = serverExe(); if (!exe) { log('Server-Datei fehlt'); return false; }
@@ -171,12 +201,17 @@ async function createMain() {
   mainWin = new BrowserWindow(winOpts({ width: 1600, height: 960, minWidth: 1100, minHeight: 700, title: 'Flitzi Local', show: false }));
   wire(mainWin.webContents);
   mainWin.once('ready-to-show', () => { mainWin.maximize(); mainWin.show(); });
-  mainWin.on('close', e => { if (quitting || TEST) return;
-    if (!engOn()) { const r = dialog.showMessageBoxSync(mainWin, { type: 'question', buttons: ['Beenden', 'Abbrechen'], defaultId: 1, cancelId: 1, title: 'Flitzi Local beenden?', message: 'Flitzi Local beenden?', detail: 'Alle Ausgaben (Bühne, Handys) werden getrennt.' }); if (r !== 0) e.preventDefault(); else quitting = true; return; }
-    /* Maschine läuft: wählen, ob Programm und Ausgänge weiterlaufen (Oberfläche neu starten ohne Aussetzer) oder alles aus */
-    const r = dialog.showMessageBoxSync(mainWin, { type: 'question', buttons: ['Ausgänge weiterlaufen lassen', 'Alles beenden', 'Abbrechen'], defaultId: 0, cancelId: 2, noLink: true, title: 'Flitzi Local beenden?', message: 'Flitzi Local beenden?',
-      detail: 'Ausgänge weiterlaufen lassen: Videomaschine, SDI- und Monitor-Ausgänge laufen ohne Unterbrechung weiter. Beim nächsten Start übernimmt Flitzi Local sie wieder.\nGrafiken bleiben so stehen, wie sie gerade sind. Handys und QR-Geräte warten, bis die App wieder offen ist.\n\nAlles beenden: alle Ausgänge gehen aus.' });
-    if (r === 2) { e.preventDefault(); return; } quitting = true; ENG.keep = r === 0; });
+  mainWin.on('close', e => { if (TEST) return; if (SHUT) { e.preventDefault(); return; } if (quitting) return;
+    /* Entscheidung 22.12. 20:45: Beenden = alles aus. Läuft etwas, kommt eine klare Frage. */
+    const live = [...STR.values()].filter(S => S.state === 'live' || S.state === 'start'); const sdi = ENGS.dls ? ENGS.dls.size : 0, mon = ENGS.wins ? ENGS.wins.size : 0;
+    const runs = []; if (engOn()) { if (sdi) runs.push(sdi + ' SDI-Ausgang' + (sdi > 1 ? 'e' : '')); if (mon) runs.push(mon + ' Monitor-Ausgang' + (mon > 1 ? 'e' : '')); }
+    for (const S of live) runs.push(S.cfg && S.cfg.kind === 'file' ? 'Aufnahme' : 'Stream');
+    const r = dialog.showMessageBoxSync(mainWin, runs.length
+      ? { type: 'warning', buttons: ['Alles beenden', 'Abbrechen'], defaultId: 1, cancelId: 1, noLink: true, title: 'Flitzi Local beenden?', message: 'Sendung läuft (' + runs.join(', ') + ') – wirklich beenden?', detail: 'Alles geht aus: SDI- und Monitor-Ausgänge, Grafiken, Handys und QR-Geräte.' + (live.length ? ' Aufnahmen und Streams werden vorher sauber abgeschlossen.' : '') }
+      : { type: 'question', buttons: ['Beenden', 'Abbrechen'], defaultId: 1, cancelId: 1, noLink: true, title: 'Flitzi Local beenden?', message: 'Flitzi Local beenden?', detail: 'Alle Ausgaben (Bühne, Handys) werden getrennt.' });
+    e.preventDefault(); if (r !== 0) return;
+    try { mainWin.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<body style="margin:0;display:grid;place-items:center;height:100vh;background:#0a0a0c;color:#a1a1aa;font:15px system-ui">Flitzi Local wird beendet …' + (live.length ? '<br>Aufnahme/Stream wird sauber abgeschlossen.' : '') + '</body>')); } catch (x) {}
+    shutdownAll('Fenster geschlossen').then(() => app.exit(0)); });
   mainWin.on('closed', () => { mainWin = null; app.quit(); });
   mainWin.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<body style="margin:0;display:grid;place-items:center;height:100vh;background:#0a0a0c;color:#a1a1aa;font:15px system-ui">Flitzi Local startet …</body>'));
   const ok = await startServer();
@@ -209,7 +244,7 @@ ipcMain.handle('fz-upd', async (e, c) => { const au = updAu(); c = c || {};
   if (c.c === 'check') { updFeed(c.v || ''); try { await au.checkForUpdates(); } catch (err) { updSet({ st: 'error', err: err.message }); } return updInfo(); }
   if (c.c === 'download') { const b = updBusy(); if (b) return Object.assign(updInfo(), { error: b }); try { au.downloadUpdate().catch(err => updSet({ st: 'error', err: err.message })); updSet({ st: 'downloading', pct: 0 }); } catch (err) { updSet({ st: 'error', err: err.message }); } return updInfo(); }
   if (c.c === 'install') { const b = updBusy(); if (b) return Object.assign(updInfo(), { error: b }); if (UPD.st !== 'ready') return Object.assign(updInfo(), { error: 'Update ist noch nicht geladen.' });
-    log('Update: installiere ' + UPD.v + ' und starte neu'); quitting = true; ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} setTimeout(() => au.quitAndInstall(false, true), 600); return { ok: true }; }
+    log('Update: installiere ' + UPD.v + ' und starte neu'); shutdownAll('Update').then(() => au.quitAndInstall(false, true)); return { ok: true }; }
   return { ok: false, error: 'unbekannt' }; });
 setTimeout(() => { if (TEST || !updAu()) return; updFeed(''); updAu().checkForUpdates().catch(() => {}); setInterval(() => { if (UPD.st === 'idle' || UPD.st === 'none' || UPD.st === 'error') { updFeed(''); updAu().checkForUpdates().catch(() => {}); } }, 6 * 3600 * 1000); }, 30000);
 /* ===== Videomaschine (eigener Prozess, Direct3D 12) – Start, Steuerkanal, Wiederanlauf =====
@@ -239,13 +274,17 @@ function engConnect(tries) { return new Promise((ok, no) => { const net = requir
 function engStart() {
   if (ENG.starting) return ENG.starting; const exe = engExe(); if (!exe) return Promise.reject(new Error('Videomaschine fehlt in dieser App-Version'));
   ENG.want = true; ENG.starting = new Promise((ok, no) => {
-   /* Läuft die Maschine noch von der letzten App (beim Beenden „Ausgänge weiterlaufen lassen“)? Dann übernehmen statt neu starten – kein Aussetzer am SDI. */
-   engConnect(2).then(async () => { ENG.adopted = true; ENG.idle = true; try { const z = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); ENG.idle = !(z && z.fmt); } catch (e) {} log('Videomaschine lief weiter – übernommen, Ausgänge ohne Unterbrechung'); try { await engRaw({ c: 'parent', pid: process.pid }); } catch (e) {}
+   /* Läuft die Maschine noch (Oberfläche abgestürzt, Maschine wartet 60 s)? Gleiche Programmdatei → übernehmen; fremde Version → beenden und eigene starten. */
+   engConnect(2).then(async () => { const h = await engRaw({ c: 'hello' }, 2000).catch(() => null); const mine = (engExe() || '').toLowerCase();
+     if (!h || !h.ok || String(h.exe || '').toLowerCase() !== mine) { log('Unter dem Pipe-Namen läuft eine andere Videomaschine (' + ((h && h.exe) || 'alte Version') + ') – wird beendet'); try { ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {}
+       const op = h && h.pid; try { ENG.sock.destroy(); } catch (e) {} ENG.sock = null; const t0 = Date.now(); while (Date.now() - t0 < 16000 && (op ? pAlive(op) : await pipeUp(ENG_PIPE))) await pSleep(300);
+       if (op && pAlive(op)) try { process.kill(op); } catch (e) {} ENG.starting = null; return engStart().then(ok, no); }
+     ENG.pid = h.pid; ENG.adopted = true; ENG.idle = true; try { const z = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); ENG.idle = !(z && z.fmt); } catch (e) {} log('Videomaschine lief nach einem Absturz der Oberfläche weiter – übernommen'); try { await engRaw({ c: 'parent', pid: process.pid }); } catch (e) {}
      try { const o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); if (o && o.gfx) { GFX.cfg = o.gfx; setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 500); } } catch (e) {}
      setTimeout(() => strAdopt().catch(() => {}), 800); engEvent({ t: 'adopt' }); ok(); }, () => {
     ENG.idle = !ENGS.fmt;
     const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : []), { windowsHide: true, stdio: 'ignore', detached: true }); ENG.fatal = '';   /* detached: sonst hängt Node (libuv) die Maschine an einen Job, der sie beim Beenden der App mitreißt – „Ausgänge weiterlaufen lassen“ ging deshalb nie (Runde 6) */
-    ENG.proc = p; log('Videomaschine gestartet (pid ' + p.pid + ')'); setTimeout(() => { try { showProf().engineStarted(); } catch (e) {} }, 500);
+    ENG.proc = p; ENG.pid = p.pid; log('Videomaschine gestartet (pid ' + p.pid + ')'); setTimeout(() => { try { showProf().engineStarted(); } catch (e) {} }, 500);
     p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
       if (code === 3) { ENG.fatal = 'Die eingestellte Grafikkarte (' + (HWS.adapterName || HWS.adapter) + ') ist nicht da. Einstellungen → Grafikkarte.'; log(ENG.fatal); engEvent({ t: 'fatal', error: ENG.fatal }); return; }   // kein stilles Ausweichen
       if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } });
@@ -561,8 +600,15 @@ async function strAdopt() { let L = []; try { L = JSON.parse(fs.readFileSync(STR
   for (const o of L) { if (!run.has('str-' + o.id) || STR.has(o.id)) continue; const S = { id: o.id, cfg: o.cfg, file: o.file, enc: o.enc, encId: o.encId, e: o.e, t0: o.t0, state: 'live', prog: {}, adopted: true }; STR.set(S.id, S); SVC.set('str-' + S.id, null); strN = Math.max(strN, +String(o.id).slice(1) || 0); log('Stream/Aufnahme übernommen', S.id, S.cfg.kind); }
   for (const [k, v] of SVC) if (v === null) SVC.delete(k);   // nur merken, nicht neu anfordern (Befehlszeile mit Schlüssel liegt nur im Kern)
   strSave(); }
-function strStop(S) { S.stop = true; S.state = 'stop'; svcStop('str-' + S.id, 4000).catch(() => {});   // „q“ an ffmpeg, Datei wird sauber geschlossen
-  if (S.encId && ENG.sock) setTimeout(() => engRaw({ c: 'encclose', id: S.encId }).catch(() => {}), 4500); STR.delete(S.id); strSave(); }
+function strStop(S) { S.stop = true; S.state = 'stop'; const nm = 'str-' + S.id, t0 = Date.now(); svcStop(nm, 15000).catch(() => {});   // „q“ an ffmpeg, Datei wird sauber geschlossen (Runde 7: 4 s reichten nicht immer → kaputtes Dateiende)
+  /* Bild und Ton laufen weiter, bis ffmpeg wirklich fertig ist – erst dann Encoder schließen */
+  const done = () => { if (S.encId && ENG.sock) engRaw({ c: 'encclose', id: S.encId }).catch(() => {}); };
+  (async () => { while (Date.now() - t0 < 15500) { await new Promise(r => setTimeout(r, 300)); const L = await svcList().catch(() => []); const x = L.find(v => v.name === nm); if (!x || !x.running) { log('Stream/Aufnahme ' + S.id + ' sauber beendet nach ' + (Date.now() - t0) + ' ms'); return done(); } } log('Stream/Aufnahme ' + S.id + ': ffmpeg nach 15 s noch nicht fertig'); done(); })();
+  STR.delete(S.id); strSave(); }
+/* Ton-Wächter (Runde 7: Aufnahme ohne Ton): kommt beim Encoder 15 s lang nur Stille an, steht es im Protokoll und in der Regie */
+setInterval(async () => { if (!ENG.sock) return; for (const S of STR.values()) { if (S.state !== 'live' || !S.encId || S.viaApp) continue; const r = await engRaw({ c: 'encaud', id: S.encId }, 1500).catch(() => null); if (!r || !r.ok) continue;
+  S.aPk = r.peakDb; if (r.peakDb > -90) { S.silent = 0; if (S.aWarn) { S.aWarn = false; log('Stream/Aufnahme ' + S.id + ': Ton ist da (' + r.peakDb + ' dB)'); } continue; }
+  S.silent = (S.silent || 0) + 5; if (S.silent >= 15 && !S.aWarn) { S.aWarn = true; log('Stream/Aufnahme ' + S.id + ': seit ' + S.silent + ' s kein Ton im Encoder (Programm-Summe still?) – gesendet ' + r.sent + ' Samples, verbunden ' + r.conn); engEvent({ t: 'warn', text: (S.cfg.kind === 'file' ? 'Aufnahme' : 'Stream') + ': seit 15 s kein Ton. Pegel „Programm“ im Ton-Mischer prüfen.' }); } } }, 5000);
 /* Auto-Sync: Testsignal (Blitz + Piep, z. B. Flitzi-Vogel am Handy) vor Kamera und Mikro. Gemessen wird am Ende der Kette –
    genau so, wie Stream und Aufnahme es bekommen: Bild aus der Maschine, Ton vom Ton-Bus (mit dem eingestellten Ton-Delay). */
 let SYNC_BUSY = false;
@@ -706,7 +752,7 @@ async function engCall(cmd) {
     const nm = String(cmd.name || 'lut').replace(/[^\w\- .äöüÄÖÜß]+/g, '_').replace(/\.cube$/i, '').slice(0, 80) || 'lut'; const f = path.join(dir, nm + '.cube');
     try { fs.writeFileSync(f, t); } catch (e) { return { ok: false, error: 'Konnte LUT nicht speichern' }; } return { ok: true, file: f, name: nm }; }
   if (cmd.c === 'hwset') { if (cmd.adapter != null) { HWS.adapter = String(cmd.adapter || ''); HWS.adapterName = String(cmd.name || ''); } if (cmd.gfxPath === 'gpu' || cmd.gfxPath === 'cpu') HWS.gfxPath = cmd.gfxPath; if (cmd.encGpu != null) HWS.encGpu = /^\d$/.test(String(cmd.encGpu)) ? +cmd.encGpu : null; hwsSave(); log('Hardware-Einstellung:', JSON.stringify(HWS)); return { ok: true, cfg: HWS, restart: true }; }
-  if (cmd.c === 'relaunch') { if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, error: 'Im Live- oder Show-Modus wird nicht neu gestartet – erst auf „Vorbereiten“ stellen.' }; log('Neustart auf Wunsch (Hardware-Einstellung)'); quitting = true; ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} setTimeout(() => { app.relaunch(); app.exit(0); }, 700); return { ok: true }; }
+  if (cmd.c === 'relaunch') { if (KERN.mode === 'live' || KERN.mode === 'show') return { ok: false, error: 'Im Live- oder Show-Modus wird nicht neu gestartet – erst auf „Vorbereiten“ stellen.' }; log('Neustart auf Wunsch (Hardware-Einstellung)'); shutdownAll('Neustart').then(() => { app.relaunch(); app.exit(0); }); return { ok: true }; }
   // Windows-Show-Profil (Energie, Bildschirmschoner, Benachrichtigungen, Windows Update, Priorität) – an/aus/Status
   if (cmd.c === 'winprof') { const P = showProf(); if (cmd.on === true) return P.on({ updates: !!cmd.updates }); if (cmd.on === false) return P.off(); return P.status(); }
   /* Last je Prozess (Architektur B): Kern, Dienste (Netz, Grafik, Sprache, Stream/Aufnahme) und die Fenster der Bedienung */
@@ -792,7 +838,7 @@ ipcMain.handle('fz-ident', (e, L) => { const W = [];
 ipcMain.handle('fz-show-file', (e, f) => { try { const dir = path.join(app.getPath('userData'), 'medien'), p = path.resolve(String(f || '')); if (p.toLowerCase().startsWith(dir.toLowerCase() + path.sep)) shell.showItemInFolder(p); } catch (x) {} return true; });
 ipcMain.handle('fz-media-exists', (e, f) => { try { return fs.existsSync(String(f)); } catch (x) { return false; } });
 ipcMain.handle('fz-eng-up', () => engOn());
-app.on('before-quit', () => { ENG.want = false; try { if (ENG.keep) { ENG.sock && ENG.sock.write('{"c":"detach","id":0}\n'); log('Beenden: Maschine läuft weiter'); } else ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {} });
+app.on('before-quit', e => { if (TEST) { ENG.want = false; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} return; } if (SHUT && SHUT.done) return; e.preventDefault(); shutdownAll('App beendet').then(() => app.exit(0)); });
 /* Ausgabe-Fenster umsetzen: die Regie ruft moveTo/resizeTo/focus auf dem Fenster auf (über preload weitergereicht).
    Ein Fenster im Vollbild ignoriert moveTo, und focus() holt es nicht nach vorn – das erledigen wir hier.
    (Sonst blieb Program hinter Stage auf dem Fernseher bzw. ließ sich nicht mehr umsetzen.) */
@@ -821,6 +867,6 @@ const menu = Menu.buildFromTemplate([
 
 let SP = null; function showProf() { if (!SP) SP = require('./showprof').create({ userData: app.getPath('userData'), enginePid: () => ENG.proc && ENG.proc.pid, blocker: { start: () => powerSaveBlocker.start('prevent-display-sleep'), stop: id => powerSaveBlocker.stop(id) } }); return SP; }
 app.whenReady().then(() => { Menu.setApplicationMenu(menu); gpuPref(); createMain(); setTimeout(gpuCheck, 2500); setTimeout(() => engsAuto().catch(() => {}), 1500); });
-app.on('before-quit', () => { quitting = true; if (server) try { server.kill(); } catch (e) {} });
+app.on('will-quit', () => { quitting = true; if (server) try { server.kill(); } catch (e) {} });
 app.on('window-all-closed', () => app.quit());
 setInterval(() => { if (ENG.sock && ENGS.fmt) engsSave(); }, 60000);   // Taktgeber-Wahl der Maschine regelmäßig sichern

@@ -30,19 +30,22 @@
       }
     ],
     "icon": "icon.ico",
-    "artifactName": "Flitzi-Local-Setup-${version}.${ext}"
+    "artifactName": "Flitzi-Local-Setup-${version}.${ext}",
+    "requestedExecutionLevel": "asInvoker"
   },
   "nsis": {
     "oneClick": false,
-    "perMachine": false,
-    "allowToChangeInstallationDirectory": true,
+    "perMachine": true,
+    "allowToChangeInstallationDirectory": false,
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true,
     "shortcutName": "Flitzi Local",
     "deleteAppDataOnUninstall": false,
     "artifactName": "Flitzi-Local-Setup-${version}.${ext}",
     "installerIcon": "icon.ico",
-    "uninstallerIcon": "icon.ico"
+    "uninstallerIcon": "icon.ico",
+    "include": "installer.nsh",
+    "runAfterFinish": true
   },
   "publish": [
     {

@@ -54,7 +54,7 @@ struct Player {
   std::mutex m; std::condition_variable cv;
   std::atomic<int> state{0};   // 0 leer, 1 lädt, 2 bereit (gecued), 3 läuft, 4 Pause, 5 Ende (HOLD), 6 Fehler
   std::string err, codec; double dur = 0, fps = 0; int w = 0, h = 0; bool hasA = false, alpha = false, still = false, hwUsed = false, hw12 = false;
-  std::deque<PFrame*> q; std::vector<PFrame*> pool; bool decEnd = false; int gen = 0; double seekTo = -1; bool stop = false;
+  std::deque<PFrame*> q; std::vector<PFrame*> pool; bool decEnd = false; int decGen = -1; int gen = 0; double seekTo = -1; bool stop = false;
   std::deque<float> aq;   // Ton ab Abspielkopf (Stereo verschachtelt, 48 kHz)
   std::thread th; std::function<void(std::string)> loadReply; std::atomic<bool> decDone{false}; std::atomic<int> where{0};   // where: Schritt des Dekoders (Diagnose bei Hängern)
   // ---- Abspielkopf (nur Takt-Faden) ----
@@ -114,7 +114,7 @@ static void plDecode(Player* P) {
   { std::lock_guard<std::mutex> l(P->m); P->dur = isStill ? 0 : fdur; P->fps = vfps; P->w = vc ? vc->width : vs ? vs->codecpar->width : 0; P->h = vc ? vc->height : vs ? vs->codecpar->height : 0; P->hasA = ac != nullptr; P->still = isStill; P->hwUsed = hwOn; P->hw12 = hw12;
     P->alpha = (pd && (pd->flags & AV_PIX_FMT_FLAG_ALPHA)) || (vs && vs->codecpar->codec_id == AV_CODEC_ID_HAP && vs->codecpar->codec_tag != MKTAG('H', 'a', 'p', '1') && vs->codecpar->codec_tag != MKTAG('H', 'a', 'p', 'Y')); P->codec = vc ? avcodec_get_name(vc->codec_id) : vs ? avcodec_get_name(vs->codecpar->codec_id) : (ac ? avcodec_get_name(ac->codec_id) : ""); }
   AVPacket* pk = av_packet_alloc(); AVFrame* fr = av_frame_alloc(); AVFrame* sw = av_frame_alloc(); AVFrame* af = av_frame_alloc();
-  int myGen = -1; double base = 0, tlBase = 0, aNext = 0; bool needSeek = true, firstDone = false, eof = false; double segIn = 0, segOut = 0;
+  int myGen = -1; double base = 0, tlBase = 0, aNext = 0; bool needSeek = true, firstDone = false, eof = false, readSome = false;   // readSome: Datei wurde schon gelesen → jeder Neustart muss wirklich springen double segIn = 0, segOut = 0;
   for (;;) {
     P->where = 1; { std::unique_lock<std::mutex> l(P->m);
       // genug Vorrat → warten (bei Standbild: ein Bild reicht)
@@ -125,9 +125,9 @@ static void plDecode(Player* P) {
       if (P->gen != myGen || P->seekTo >= 0) { myGen = P->gen; double st = P->seekTo >= 0 ? P->seekTo : P->in; P->seekTo = -1; segIn = P->in; segOut = P->out > 0 ? P->out : 1e18;
         for (PFrame* f : P->q) { if (P->pool.size() < 8) { f->drop(); P->pool.push_back(f); } else delete f; } P->q.clear(); P->aq.clear(); P->decEnd = false;
         base = st; tlBase = st - segIn; aNext = tlBase; needSeek = true; eof = false; } }
-    if (needSeek) { P->where = 8; needSeek = false; int64_t ts = (int64_t)((base + t0) * AV_TIME_BASE); if (base > 0.001 || !firstDone) avformat_seek_file(fc, -1, INT64_MIN, ts, ts, 0);
+    if (needSeek) { P->where = 8; needSeek = false; int64_t ts = (int64_t)((base + t0) * AV_TIME_BASE); if (base > 0.001 || readSome) avformat_seek_file(fc, -1, INT64_MIN, ts, ts, 0);   /* Runde 7: vorher „|| !firstDone“ – Clip ohne IN-Punkt sprang bei Von vorn / erneutem CUT / Schleife nie zurück und las am Dateiende weiter */
       if (vc) avcodec_flush_buffers(vc); if (ac) avcodec_flush_buffers(ac); if (swr) { swr_free(&swr); AVChannelLayout outL; av_channel_layout_default(&outL, 2); AVChannelLayout inL; if (ac->ch_layout.nb_channels > 0) av_channel_layout_copy(&inL, &ac->ch_layout); else av_channel_layout_default(&inL, 2); swr_alloc_set_opts2(&swr, &outL, AV_SAMPLE_FMT_FLT, 48000, &inL, ac->sample_fmt, ac->sample_rate, 0, nullptr); swr_init(swr); av_channel_layout_uninit(&inL); } }
-    P->where = 2; int rr = eof ? AVERROR_EOF : av_read_frame(fc, pk);
+    P->where = 2; int rr = eof ? AVERROR_EOF : av_read_frame(fc, pk); readSome = true;
     bool flushing = rr < 0; if (flushing) eof = true;
     auto queueFrame = [&](PFrame* pf, double pts) -> bool {
       pf->t = tlBase + (pts - segIn);
@@ -195,8 +195,8 @@ static void plDecode(Player* P) {
       if (loop && segLen > 0.04) {   // nahtlos: gleich wieder vom IN-Punkt dekodieren, Zeitleiste läuft weiter
         { std::lock_guard<std::mutex> l(P->m); if (ac) { double want = tlBase + segLen; long miss = std::lround((want - aNext) * 48000); if (miss > 0 && miss < 48000) for (long s = 0; s < miss * 2; s++) P->aq.push_back(0.f); } }
         tlBase += segLen; aNext = tlBase; base = segIn; needSeek = true; eof = false; continue; }
-      { std::lock_guard<std::mutex> l(P->m); if (P->gen == myGen) P->decEnd = true; }
-    } else if (segDone && isStill) { std::lock_guard<std::mutex> l(P->m); if (P->gen == myGen) P->decEnd = true; }
+      { std::lock_guard<std::mutex> l(P->m); if (P->gen == myGen) { P->decEnd = true; P->decGen = myGen; } }
+    } else if (segDone && isStill) { std::lock_guard<std::mutex> l(P->m); if (P->gen == myGen) { P->decEnd = true; P->decGen = myGen; } }
     if (flushing && !firstDone) { fail(vc ? "kein Bild dekodierbar" : "kein Ton dekodierbar"); break; }
   }
   av_frame_free(&fr); av_frame_free(&sw); av_frame_free(&af); av_packet_free(&pk); if (sws) sws_freeContext(sws); if (swr) swr_free(&swr);
@@ -264,7 +264,8 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
   for (AVFrame*& a : gHwRel[fi]) av_frame_free(&a); gHwRel[fi].clear();   // dieser Bild-Platz ist fertig (Fence abgewartet) → Videobilder zurück an den Dekoder
   for (int k = 0; k < PL_N; k++) { Player* P = gPl[k]; if (!P) continue; int st = P->state; if (st == 0 || st == 1 || st == 6) continue;
     int src = SRC_PL0 + k; bool on = plVis(src) > 0;
-    if (on && !P->wasOn && P->autoPlay && (st == 2 || st == 4)) { P->state = st = 3; }   // auf Sendung → läuft los (wie vMix „Auto Play“)
+    if (on && !P->wasOn && P->autoPlay && (st == 2 || st == 4)) { P->state = st = 3; }
+    if (on && !P->wasOn && P->autoPlay && st == 5) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->seekTo = P->in; P->state = st = 3; P->cv.notify_all(); logf("Player %d: wieder auf Sendung – startet von vorn", k + 1); }   // Runde 7: CUT auf gelaufenen Clip   // auf Sendung → läuft los (wie vMix „Auto Play“)
     if (!on && P->wasOn && st != 5) { if (P->offAir == 1 && st == 3) P->state = st = 4; else if (P->offAir == 2) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->state = st = 2; P->cv.notify_all(); } }
     if (!on && P->wasOn && st == 5 && P->offAir == 2) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->state = st = 2; P->cv.notify_all(); }
     P->wasOn = on;
@@ -274,7 +275,7 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
       double eps = per * 0.5;
       while (!P->q.empty() && P->q.front()->t <= P->ph + eps) { if (pick) { if (P->pool.size() < 8) { pick->drop(); P->pool.push_back(pick); } else delete pick; } pick = P->q.front(); P->q.pop_front(); }
       if (P->still && pick) { /* Standbild: bleibt */ }
-      if (st == 3 && !P->still) { double L = plSegLen(P); bool noMore = P->decEnd && P->q.empty() && !pick;
+      if (st == 3 && !P->still) { double L = plSegLen(P); bool noMore = P->decEnd && P->decGen == P->gen && P->q.empty() && !pick;   // Dateiende gilt nur für den aktuellen Durchgang (nach Cue/Seek/Neustart nicht)
         bool nLoop = P->endMode == 1 && P->loops > 0; double Lend = nLoop ? L * P->loops : L;
         if ((P->endMode != 1 || nLoop) && ((L > 0 && P->ph >= Lend - eps) || noMore)) ended = true;
         else if (!pick && P->q.empty() && !P->decEnd) P->under++; }

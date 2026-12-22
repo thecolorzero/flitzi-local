@@ -35,6 +35,23 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   const p = spawn(FF, args, { stdio: ['pipe', 'pipe', 'pipe'] }); let err = ''; p.stderr.on('data', d => { err += d; }); p.stdout.on('data', () => {});
   await sleep(4000); try { p.stdin.write('q'); } catch (x) {} await new Promise(r => { p.on('exit', r); setTimeout(r, 5000); });
   console.log('ffmpeg stderr:', err.slice(-1500)); const sz = fs.existsSync(file) ? fs.statSync(file).size : 0; ok(sz > 20000, 'Aufnahme-Datei ' + sz + ' Byte');
+  // 2b) Runde 7: Aufnahme mit Ton aus dem Kern (Encoder-Ton-Pipe, wie im echten Betrieb) – Ton muss in der Datei sein, Stopp mit „q“ muss die Datei sauber abschließen
+  await call({ c: 'audio', tone: true }); await call({ c: 'cut', src: 1000 }); await sleep(300);
+  const e2 = await call({ c: 'enc', src: 0, aud: 1 }); ok(e2.ok && e2.apipe, 'enc mit Kern-Ton liefert Ton-Pipe ' + e2.apipe);
+  const file2 = path.join(TMP, 'app-rec-kern.mkv'); const S2 = { cfg: { kind: 'file', vb: 3000, src: 0 }, file: file2 };
+  const args2 = strArgs(S2, e2, 'mf'); const ci2 = args2.indexOf('-c:v'); args2.splice(ci2, args2.indexOf('-c:a') - ci2, '-c:v', 'mpeg4', '-q:v', '5');
+  ok(args2.includes(e2.apipe), 'ffmpeg liest den Ton aus der Kern-Pipe');
+  const p2 = spawn(FF, args2, { stdio: ['pipe', 'pipe', 'pipe'] }); let err2 = ''; p2.stderr.on('data', d => { err2 += d; }); p2.stdout.on('data', () => {});
+  await sleep(5000); const ea = await call({ c: 'encaud', id: e2.win }); console.log('encaud', JSON.stringify(ea)); ok(ea.ok && ea.sent > 48000 * 3, 'Kern hat Ton an den Encoder geschickt (' + (ea.sent || 0) + ' Samples)');
+  const tq = Date.now(); try { p2.stdin.write('q'); } catch (x) {} const code2 = await new Promise(r => { p2.on('exit', c => r(c)); setTimeout(() => r('timeout'), 15000); });
+  console.log('ffmpeg (Kern-Ton) Ende', code2, 'nach', Date.now() - tq, 'ms; stderr:', err2.slice(-800));
+  ok(code2 === 0, 'ffmpeg beendet sich nach „q“ von selbst (' + code2 + ', ' + (Date.now() - tq) + ' ms)'); if (code2 === 'timeout') try { p2.kill(); } catch (x) {}
+  await call({ c: 'encclose', id: e2.win });
+  const probe = await new Promise(r => { const q = spawn(FF, ['-hide_banner', '-i', file2, '-map', '0:a:0', '-af', 'volumedetect', '-f', 'null', '-'], { stdio: ['ignore', 'ignore', 'pipe'] }); let t = ''; q.stderr.on('data', d => { t += d; }); q.on('exit', () => r(t)); setTimeout(() => r(t), 20000); });
+  const dur = /Duration: (\d+):(\d+):([\d.]+)/.exec(probe), mv = /mean_volume: (-?[\d.]+) dB/.exec(probe); console.log('Datei-Prüfung', dur && dur[0], mv && mv[0]);
+  ok(dur && (+dur[1] * 3600 + +dur[2] * 60 + +dur[3]) > 3, 'Datei hat eine Länge (sauber abgeschlossen): ' + (dur ? dur[0] : 'keine'));
+  ok(mv && +mv[1] > -45, 'Ton in der Datei (Testton, mittlerer Pegel ' + (mv ? mv[1] : '?') + ' dB)');
+  await call({ c: 'audio', tone: false });
   // 3) Ton-Pipe wie abEng
   await call({ c: 'audio', tone: true }); const ap = net.connect('\\\\.\\pipe\\' + PIPE + '-aud'); let got = 0; ap.on('data', d => { got += d.length; }); ap.on('error', x => console.log('Ton-Pipe Fehler:', x.message));
   await sleep(1500); ap.destroy(); ok(got > 48000, 'Ton-Pipe über net.connect: ' + got + ' Byte');

@@ -1227,7 +1227,7 @@ static void b64(const uint8_t* p, size_t n, std::string& o) { static const char*
 #include "svc.h"
 static std::string handle(const JObj& o, std::function<void(std::string)> reply) {
   std::string c = jstr(o, "c"); JW r; r.b("ok", true);
-  if (c == "hello") { r.t("version", FZ_VERSION).b("player", ffAvailable()).t("gpu", gGpuName).b("warp", gWarp).n("inputs", (double)gIn.size()).t("luid", std::to_string((long)gLuid.HighPart) + "," + std::to_string((unsigned long)gLuid.LowPart)).n("vendor", gGpuVen).n("device", gGpuDev).n("vramMB", gVramTotalMB); return r.done(); }
+  if (c == "hello") { { wchar_t me[MAX_PATH] = L""; GetModuleFileNameW(nullptr, me, MAX_PATH); r.n("pid", (double)GetCurrentProcessId()).t("exe", narrow(me)); } r.t("version", FZ_VERSION).b("player", ffAvailable()).t("gpu", gGpuName).b("warp", gWarp).n("inputs", (double)gIn.size()).t("luid", std::to_string((long)gLuid.HighPart) + "," + std::to_string((unsigned long)gLuid.LowPart)).n("vendor", gGpuVen).n("device", gGpuDev).n("vramMB", gVramTotalMB); return r.done(); }
   if (c == "adapters") return r.k("list").raw(adapterList()).done();
   if (c == "inputs") { std::string a = "["; for (size_t i = 0; i < gIn.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("open", gIn[i]->open).b("sig", gIn[i]->open && gIn[i]->hasImg && inSig(gIn[i])).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "open") { int i = (int)jnum(o, "i", -1); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
@@ -1290,8 +1290,8 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     std::string a = "["; for (size_t k = 0; k < gIn.size(); k++) { In* I = gIn[k]; if (k) a += ","; std::string pp = "["; for (int q = 0; q < std::min(8, I->ach / 2); q++) { if (q) pp += ","; pp += jn(std::lround(db(I->pairPk[q]))); } pp += "]";
       a += JW().n("i", (double)k).n("ch", I->ach).n("pair", I->apair).n("det", I->adet).n("gain", std::lround(db(I->again) * 10) / 10.0).b("mute", I->amute).b("afv", I->afv).n("delay", I->adelay).n("L", std::lround(db(I->pkL))).n("R", std::lround(db(I->pkR))).k("pairs").raw(pp).done(); }
     return r.k("list").raw(a + "]").n("master", std::lround(db(gAMaster) * 10) / 10.0).b("tone", gTone).n("L", std::lround(db(gMpkL))).n("R", std::lround(db(gMpkR))).b("pipe", gAudConn).done(); }
-  if (c == "encaud") { int id = (int)jnum(o, "id", 0); std::lock_guard<std::mutex> l(gEaM); auto it = gEa.find(id); if (it == gEa.end()) return JW().b("ok", false).t("error", "kein Encoder-Ton").done();
-    if (o.count("adelay")) it->second->delayMs = std::max(0, std::min(20000, (int)jnum(o, "adelay", 0))); return r.n("adelay", it->second->delayMs.load()).b("conn", it->second->conn).n("dropped", (double)it->second->dropped).done(); }
+  if (c == "encaud") { int id = (int)jnum(o, "out", jnum(o, "enc", 0));   /* Runde 7: vorher „id“ = Nummer der Anfrage → traf nie den Encoder */ std::lock_guard<std::mutex> l(gEaM); auto it = gEa.find(id); if (it == gEa.end()) return JW().b("ok", false).t("error", "kein Encoder-Ton").done();
+    if (o.count("adelay")) it->second->delayMs = std::max(0, std::min(20000, (int)jnum(o, "adelay", 0))); float pk = it->second->peak.exchange(0.f); return r.n("adelay", it->second->delayMs.load()).b("conn", it->second->conn).n("dropped", (double)it->second->dropped).n("sent", (double)it->second->sent.load()).n("peakDb", pk > 1e-6f ? std::round(200.0 * std::log10(pk)) / 10.0 : -120.0).done(); }
   if (c == "svcstart" || c == "svcstop" || c == "svcin" || c == "svclist") return svcHandle(c, o);
   if (c == "asrsrc") { if (o.count("src")) gAsrSrc = std::max(-1, std::min(63, (int)jnum(o, "src", -1))); return r.n("src", gAsrSrc.load()).b("conn", gAsrConn).done(); }   // Erkennungs-Ton: -1 Programm, sonst Eingang
   if (c == "pvw") { gPvw = (int)jnum(o, "src", -1); return r.done(); }
@@ -1404,9 +1404,9 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
           std::thread([rgba, W, H, reply] { std::string s; b64(rgba->data(), rgba->size(), s); reply(JW().b("ok", true).n("w", W).n("h", H).t("rgba", s).done()); }).detach(); return; }   // Umrechnen/Senden nicht im Takt (großes Bild = viele ms)
         reply(q.done()); }; });
     return ""; }  // Antwort kommt später
-  if (c == "detach") { gDetached = true; logf("Beim Beenden der App läuft die Maschine weiter"); return r.done(); }
+  if (c == "detach") { logf("„detach“ wird nicht mehr unterstützt: Beenden der App = alles aus (Entscheidung 22.12.)"); return r.done(); }
   if (c == "parent") { DWORD pid = (DWORD)jnum(o, "pid", 0); if (pid) { gDetached = false; post([pid] { if (gGG.parent) { CloseHandle(gGG.parent); gGG.parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid); } }); gParentPid = pid; logf("App verbunden (pid %lu) – Maschine gehört wieder zur App", (unsigned long)pid); } return r.done(); }
-  if (c == "quit") { svcStopAll(); scStopAll(); k3Shutdown(); gRun = false; std::thread([] { Sleep(4000); logf("Beenden dauert zu lange – harter Ausstieg"); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return r.done(); }
+  if (c == "quit") { logf("App beendet – Maschine geht aus"); svcStopStrWait(12000); svcStopAll(); scStopAll(); k3Shutdown(); gRun = false; std::thread([] { Sleep(15000); logf("Beenden dauert zu lange – harter Ausstieg"); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return r.done(); }
   if (c == "crash") { logf("Absturztest auf Wunsch"); std::thread([] { Sleep(200); TerminateProcess(GetCurrentProcess(), 99); }).detach(); return r.done(); }
   return JW().b("ok", false).t("error", "unbekannt: " + c).done();
 }
@@ -1502,6 +1502,7 @@ static int selfTest() {
 
 /* Absturz-Protokoll: Stelle und Aufrufkette mit Funktionsnamen (wenn die PDB daneben liegt), damit ein Fehler im Betrieb nachvollziehbar ist */
 #include <dbghelp.h>
+#include <csignal>
 #pragma comment(lib, "dbghelp.lib")
 static LONG WINAPI crashLog(EXCEPTION_POINTERS* ep) {
   HANDLE pr = GetCurrentProcess(); SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES); SymInitialize(pr, nullptr, TRUE);
@@ -1513,12 +1514,27 @@ static LONG WINAPI crashLog(EXCEPTION_POINTERS* ep) {
   logf("ABSTURZ: Ausnahme 0x%08lx an 0x%llx (Faden %lu)", ep->ExceptionRecord->ExceptionCode, (unsigned long long)ep->ContextRecord->Rip, GetCurrentThreadId());
   CONTEXT c = *ep->ContextRecord; STACKFRAME64 f = {}; f.AddrPC.Offset = c.Rip; f.AddrPC.Mode = AddrModeFlat; f.AddrFrame.Offset = c.Rbp; f.AddrFrame.Mode = AddrModeFlat; f.AddrStack.Offset = c.Rsp; f.AddrStack.Mode = AddrModeFlat;
   for (int i = 0; i < 24; i++) { if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, pr, GetCurrentThread(), &f, &c, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr) || !f.AddrPC.Offset) break; one(f.AddrPC.Offset, i); }
-  return EXCEPTION_CONTINUE_SEARCH; }
+  /* Runde 7: Speicherabbild neben das Protokoll (AppData\Roaming\Flitzi Local\flitzi-engine-<Zeit>.dmp, höchstens 3 behalten) und ohne Windows-Dialog
+     („funktioniert nicht mehr – debuggen?“ hielt den Prozess fest, die Karten blieben belegt) */
+  if (!gLogPath.empty()) { size_t k = gLogPath.find_last_of(L"\\/"); std::wstring dir = k != std::wstring::npos ? gLogPath.substr(0, k) : L".";
+    { std::vector<std::wstring> old; WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((dir + L"\\flitzi-engine-*.dmp").c_str(), &fd); if (fh != INVALID_HANDLE_VALUE) { do old.push_back(fd.cFileName); while (FindNextFileW(fh, &fd)); FindClose(fh); }
+      std::sort(old.begin(), old.end()); while (old.size() >= 3) { DeleteFileW((dir + L"\\" + old.front()).c_str()); old.erase(old.begin()); } }
+    SYSTEMTIME st; GetLocalTime(&st); wchar_t nm[64]; swprintf(nm, 64, L"\\flitzi-engine-%04d%02d%02d-%02d%02d%02d.dmp", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::wstring dp = dir + nm; HANDLE fh = CreateFileW(dp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh != INVALID_HANDLE_VALUE) { MINIDUMP_EXCEPTION_INFORMATION mi = {}; mi.ThreadId = GetCurrentThreadId(); mi.ExceptionPointers = ep; mi.ClientPointers = FALSE;
+      BOOL okD = MiniDumpWriteDump(pr, GetCurrentProcessId(), fh, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory | MiniDumpScanMemory), &mi, nullptr, nullptr); CloseHandle(fh);
+      logf(okD ? "Speicherabbild: %ls" : "Speicherabbild ließ sich nicht schreiben: %ls", dp.c_str()); } }
+  if (gLog) fflush(gLog);
+  return EXCEPTION_EXECUTE_HANDLER; }   // beendet ohne Windows-Fehlerdialog
 int wmain(int argc, wchar_t** argv) {
   // Echte Pixel wie vMix/Aximmetry: Windows-Skalierung (125 %, 150 % …) darf Monitor-Ausgänge nie verkleinern oder hochrechnen
   { HMODULE u = GetModuleHandleW(L"user32.dll"); typedef BOOL(WINAPI* SDAC)(HANDLE); auto f = u ? (SDAC)GetProcAddress(u, "SetProcessDpiAwarenessContext") : nullptr;
     if (!f || !f((HANDLE)-4 /* PER_MONITOR_AWARE_V2 */)) SetProcessDPIAware(); }
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);   // kein Windows-Dialog, der den Prozess (und die DeckLink-Karten) festhält
   SetUnhandledExceptionFilter(crashLog);
+  _set_purecall_handler([] { logf("ABSTURZ: reiner virtueller Aufruf"); if (gLog) fflush(gLog); RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, nullptr); });
+  _set_invalid_parameter_handler([](const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) { logf("ABSTURZ: ungültiger Parameter an eine C-Funktion"); if (gLog) fflush(gLog); RaiseException(0xE0000002, EXCEPTION_NONCONTINUABLE, 0, nullptr); });
+  signal(SIGABRT, [](int) { logf("ABSTURZ: abort()"); if (gLog) fflush(gLog); RaiseException(0xE0000003, EXCEPTION_NONCONTINUABLE, 0, nullptr); });
   AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* ep) -> LONG { if (gIQ && ep->ExceptionRecord->ExceptionCode == 0x87D) { logf("D3D12-Prüfschicht meldet:"); dbgDrain(); } return EXCEPTION_CONTINUE_SEARCH; });
   std::wstring pipe = L"\\\\.\\pipe\\flitzi-engine"; DWORD parent = 0; bool test = false, warp = false; std::wstring logPath;
   for (int i = 1; i < argc; i++) { std::wstring a = argv[i]; if (a == L"--pipe" && i + 1 < argc) pipe = L"\\\\.\\pipe\\" + std::wstring(argv[++i]); else if (a == L"--parent" && i + 1 < argc) { parent = _wtoi(argv[++i]); gParentPid = parent; }
@@ -1535,14 +1551,16 @@ int wmain(int argc, wchar_t** argv) {
   if (test) { gW = 640; gH = 360; gFpsN = 25; } mkTex(pgm, gW, gH, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); mkTex(pvw, gW, gH, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   if (test) { int r = selfTest(); printf(r == 0 ? "Selbsttest OK\n" : "Selbsttest FEHLER\n"); return r; }
   enumDeckLink();
-  /* Bindung an die App: endet die App, geht die Maschine aus – außer die App hat beim Beenden „Ausgänge weiterlaufen lassen“ gewählt (detach).
-     Dann laufen Programm und Ausgänge weiter, bis eine neue App sich mit „parent“ meldet (wie Server/Client bei CasparCG). */
+  /* Bindung an die App (Entscheidung 22.12. 20:45): Beenden der App = alles aus (die App schickt „quit“).
+     Verschwindet die App OHNE „quit“ (Absturz der Oberfläche), laufen Programm und Ausgänge 60 s weiter – meldet sich in der Zeit
+     eine neue App mit „parent“, übernimmt sie; sonst geht die Maschine sauber aus (Aufnahmen werden abgeschlossen, Karten freigegeben). */
   if (parent) std::thread([] { for (;;) { DWORD pid = gParentPid; HANDLE h = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
       if (h) { while (gRun && WaitForSingleObject(h, 300) == WAIT_TIMEOUT) { if (gParentPid != pid) break; } CloseHandle(h); }
       if (!gRun) return; if (gParentPid != pid) continue;   // neue App hat übernommen
-      if (!gDetached) { logf("App beendet – Maschine geht aus"); gRun = false; return; }
-      logf("App beendet – Maschine läuft weiter (Ausgänge bleiben an), wartet auf die App"); gParentPid = 0;
-      while (gRun && gParentPid == 0) Sleep(300); if (!gRun) return; } }).detach();
+      logf("App ist weg, ohne zu beenden (Absturz der Oberfläche?) – Ausgänge laufen 60 s weiter, bis die App wieder da ist"); gParentPid = 0;
+      double t0 = qnow(); while (gRun && gParentPid == 0 && qnow() - t0 < 60) Sleep(300); if (!gRun) return; if (gParentPid != 0) continue;
+      logf("Keine App in 60 s – Maschine geht sauber aus"); svcStopStrWait(12000); svcStopAll(); scStopAll(); k3Shutdown(); Sleep(200); gRun = false;
+      std::thread([] { Sleep(15000); logf("Beenden dauert zu lange – harter Ausstieg"); if (gLog) fflush(gLog); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return; } }).detach();
   gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread asrT(asrPipe, pipe + L"-asr"); asrT.detach(); std::thread notT(notThread); notT.detach(); std::thread gctT(gfxCtlServer, pipe + L"-gfxctl"); gctT.detach(); std::thread pvT(pvPipe, pipe + L"-pv"); pvT.detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
   Sleep(400);   // ASIO-Faden gibt den Treiber frei (sonst bleibt er für andere Programme belegt)

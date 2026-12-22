@@ -35,9 +35,19 @@ const f = n => path.join(TMP, n);
   await sleep(2600); const s2 = await pl(0); console.log('am Ende', JSON.stringify(s2)); ok(s2.state === 'ende', 'HOLD am Clip-Ende');
   ok(s2.under < 15, 'kaum Nachlade-Lücken (' + s2.under + ')');
 
+  // 1b) Runde 7: beendeten Clip neu starten – „Von vorn“ (seek 0 + play) und erneut cue + play (wie CUT auf gelaufenen Clip)
+  await call({ c: 'plseek', p: 0, t: 0 }); await call({ c: 'plplay', p: 0 }); await sleep(1200); const r1 = await pl(0); console.log('Von vorn', JSON.stringify(r1));
+  ok(r1.state === 'läuft' && r1.pos > 0.7 && r1.pos < 1.8, 'Von vorn: beendeter Clip läuft wieder (Position ' + r1.pos + ')');
+  { const u1 = await call({ c: 'thumb', w: 64, h: 36 }); await sleep(300); const u2 = await call({ c: 'thumb', w: 64, h: 36 }); ok(u1.rgba && u2.rgba && u1.rgba !== u2.rgba, 'Von vorn: Bild bewegt sich'); }
+  await sleep(2400); ok((await pl(0)).state === 'ende', 'nach Von vorn wieder Ende (HOLD)');
+  await call({ c: 'plcue', p: 0 }); await call({ c: 'plplay', p: 0 }); await sleep(1200); const r2 = await pl(0); console.log('Cue+Play', JSON.stringify(r2));
+  ok(r2.state === 'läuft' && r2.pos > 0.7 && r2.pos < 1.8, 'Cue + Play nach Ende: läuft von vorn (Position ' + r2.pos + ')');
+  await sleep(2400);
+
   // 2) LOOP: läuft über das Ende hinaus weiter
   await call({ c: 'plset', p: 0, end: 'loop' }); await call({ c: 'plplay', p: 0 }); await sleep(4000); const s3 = await pl(0); console.log('Loop', JSON.stringify(s3));
   ok(s3.state === 'läuft' && s3.pos < 3, 'LOOP läuft nahtlos weiter (Position ' + s3.pos + ')');
+  { const w1 = await call({ c: 'thumb', w: 64, h: 36 }); await sleep(300); const w2 = await call({ c: 'thumb', w: 64, h: 36 }); ok(w1.rgba && w2.rgba && w1.rgba !== w2.rgba, 'LOOP: Bild bewegt sich nach dem Sprung (kein Standbild)'); }
 
   // 3) NEXT: nach dem Clip-Ende nimmt die Maschine selbst das Standbild (rot)
   const R = await call({ c: 'plload', p: 1, file: f('rot.png') }); ok(R.ok && R.still, 'Standbild geladen');

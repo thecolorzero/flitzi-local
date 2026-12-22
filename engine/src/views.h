@@ -45,7 +45,9 @@ struct View {
   std::mutex m; bool used = false; int kind = 0, ver = 0, drawnVer = -1, lastKey = INT_MIN, lastState = 0; double flashAt = -10, msgAt = -10;
   std::wstring title, spk, next, msg, note, lbl = L"Redezeit", slideNo; bool light = false, tmVis = true; double dur = 0, el = 0, at = 0; bool run = false; int warn = 120;
   std::vector<uint8_t> slide; int sw = 0, sh = 0; std::wstring lastMsg;
-  int lay = 2, zT = 100, zN = 100, zS = 70; bool jd = true, clk = true;   // Redner-Ansicht (5/6): Aufbau 1 Zähler groß · 2 Folie + Zähler · 3 Notizen groß · 4 Folie + Notizen + Zähler; Größen in %
+  int lay = 2, zT = 100, zN = 100, zS = 70; bool jd = true, clk = true;
+  std::vector<uint8_t> nslide; int nsw = 0, nsh = 0; bool nx = false, subOn = false; std::wstring pr, sub;   // nächste Folie, Prompter-Text, Untertitel-Zeile
+  double prPos = 0, prSpd = 0, prAt = 0; bool prRun = false, prMir = false, prMark = true; int prMk = 33;   // Prompter: Position in Zeilen, Tempo Zeilen/s, Spiegeln, Lesemarke (% von oben)   // Redner-Ansicht (5/6): Aufbau 1 Zähler groß · 2 Folie + Zähler · 3 Notizen groß · 4 Folie + Notizen + Zähler; Größen in %
   std::vector<uint8_t> cpu; int w = 0, h = 0; bool dirty = false, has = false;   // fertiges Bild (BGRA, vormultipliziert)
   Tex tex, out; UINT pitch = 0; ID3D12Resource* up[FRAMES] = {}; int texSrv = -1, outSrv = -1;
 };
@@ -90,7 +92,8 @@ static bool viewPaint(View& V, int W, int H, double now) {
   if (V.msg != V.lastMsg) { if (!V.msg.empty()) V.msgAt = now; V.lastMsg = V.msg; }
   const bool fl = now - V.flashAt < 3.0 && (int)((now - V.flashAt) * 2) % 2 == 0, mfl = now - V.msgAt < 3.0 && (int)((now - V.msgAt) * 2) % 2 == 0;
   SYSTEMTIME st; GetLocalTime(&st); const int key = V.kind == 7 ? (int)(gPgm * 7919 + gPvw * 104729 + st.wSecond + st.wMinute * 60) : (int)std::floor(elp) * 8 + (fl ? 1 : 0) + (mfl ? 2 : 0) + (V.run ? 4 : 0) + st.wMinute * 100000;
-  if (V.drawnVer == V.ver && key == V.lastKey && V.w == W && V.h == H) return false; V.drawnVer = V.ver; V.lastKey = key;
+  const double prP = V.prPos + (V.prRun && V.prSpd > 0 ? (now - V.prAt) * V.prSpd : 0); const int key2 = V.lay == 6 && V.kind == 5 ? key * 31 + (int)std::floor(prP * 48) : key;
+  if (V.drawnVer == V.ver && key2 == V.lastKey && V.w == W && V.h == H) return false; V.drawnVer = V.ver; V.lastKey = key2;
   HDC dc = CreateCompatibleDC(nullptr); BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
   void* px = nullptr; HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &px, nullptr, 0); if (!bm || !px) { DeleteDC(dc); return false; } HGDIOBJ ob = SelectObject(dc, bm);
   const COLORREF BG = V.light ? RGB(244, 244, 246) : RGB(11, 11, 13), TX = V.light ? RGB(20, 20, 24) : RGB(244, 244, 245), MU = V.light ? RGB(96, 96, 104) : RGB(150, 150, 160);
@@ -164,22 +167,69 @@ static bool viewPaint(View& V, int W, int H, double now) {
       if (V.clk) vText(dc, vClock(), x + w * 3 / 4, top, w / 4, H / 12, H / 20, FW_SEMIBOLD, MU, DT_RIGHT | DT_SINGLELINE, L"Bahnschrift"); };
     auto nextLine = [&](int x, int y, int w, int h) { if (!V.jd || V.next.empty()) return; vText(dc, L"DANACH", x, y, w, h / 3, h / 4, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, V.next, x, y + h / 3, w, h * 2 / 3, h / 3, FW_SEMIBOLD, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); };
     const int hdr = (V.jd || V.clk) ? H * 13 / 100 : top;   // Kopfzeile Jetzt / Uhr
-    if (V.lay == 1) { head(m, W - 2 * m); timer(0, hdr, W, H * 62 / 100, H * 40 / 100);
-      if (!V.msg.empty()) msgBox(0, H * 80 / 100, W, H * 16 / 100); else nextLine(m, H * 82 / 100, W - 2 * m, H * 15 / 100); }
-    else if (V.lay == 3) { const int cw = W * 30 / 100; head(m, W - cw - 3 * m); timer(W - cw - m, top, cw, hdr + H / 8, H * 12 / 100);
-      const int ny = hdr + H / 8 + H / 40, nb = !V.msg.empty() ? H * 84 / 100 : H - top; notes(m, ny, W - 2 * m, nb - ny, H / 14);
-      if (!V.msg.empty()) msgBox(m, H * 86 / 100, W - 2 * m, H * 11 / 100); }
-    else { const int sW0 = std::max(W * 40 / 100, std::min(W * 85 / 100, W * V.zS / 100));
-      /* großer Zähler (über 100 %) braucht Breite: die Folie gibt bei „Folie + Zähler“ Platz ab, sonst wächst die Zahl in der schmalen Spalte kaum */
-      const int sW = V.lay == 2 && kT > 1.0 ? std::max(W * 34 / 100, sW0 - (int)((kT - 1.0) * W * 0.2)) : sW0, rx = m + sW + m, rw = W - rx - m;
-      if (V.lay == 2) { slideIn(m, top, sW, H - 2 * top); }
-      else { const int sh = (H - 2 * top) * 58 / 100; slideIn(m, top, sW, sh); notes(m, top + sh + H / 60, sW, H - 2 * top - sh - H / 60, H / 22); }
+    /* Referentenansicht. Aufbau: 1 Nur Zeit · 2 Folie groß · 3 Notizen groß · 4 Folie + Notizen · 5 Notizen + kleine Folie · 6 Prompter.
+       Schrift der Notizen passt sich an (so groß wie möglich, zN verschiebt nur). Leere Notiz → Folie groß.
+       Passt eine Notiz in ihrem Feld nicht mehr lesbar hinein → „Ultra groß“: volle Breite, Folie fällt weg, kein Mitscrollen. */
+    auto fitsAt = [&](const std::wstring& t, int w, int h, int px) { HFONT f = CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); HGDIOBJ of = SelectObject(dc, f);
+      RECT r = {0, 0, w, 0}; DrawTextW(dc, t.c_str(), -1, &r, DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX); SelectObject(dc, of); DeleteObject(f); return (r.bottom - r.top) <= h && (r.right - r.left) <= w; };
+    auto bigNotes = [&](int x, int y, int w, int h) { vFill(dc, x, y, w, h, V.light ? RGB(232, 232, 236) : RGB(22, 22, 26));   // so groß wie möglich (vText verkleinert bis es passt)
+      vText(dc, V.note, x + W / 80, y + H / 60, w - W / 40, h - H / 30, (int)(H / 6 * kN), FW_NORMAL, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); };
+    auto nextIn = [&](int x, int y, int w, int h) { if (!V.nx || V.nslide.empty() || V.nsw <= 0) return false; vFill(dc, x, y, w, h, RGB(0, 0, 0));
+      double k = std::min((double)w / V.nsw, (double)(h - H / 26) / V.nsh); int dw = (int)(V.nsw * k), dh = (int)(V.nsh * k);
+      BITMAPINFO sb = {}; sb.bmiHeader.biSize = sizeof(sb.bmiHeader); sb.bmiHeader.biWidth = V.nsw; sb.bmiHeader.biHeight = -V.nsh; sb.bmiHeader.biPlanes = 1; sb.bmiHeader.biBitCount = 32;
+      SetStretchBltMode(dc, HALFTONE); SetBrushOrgEx(dc, 0, 0, nullptr); vText(dc, L"NÄCHSTE FOLIE", x, y, w, H / 26, H / 40, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE);
+      StretchDIBits(dc, x + (w - dw) / 2, y + H / 26, dw, dh, 0, 0, V.nsw, V.nsh, V.nslide.data(), &sb, DIB_RGB_COLORS, SRCCOPY); return true; };
+    const int subH = V.subOn && !V.sub.empty() ? H * 11 / 100 : 0, HB = H - subH;   // Untertitel-Zeile unten
+    int lay = V.lay; const bool hasNote = !V.note.empty();
+    if ((lay == 3 || lay == 4 || lay == 5) && !hasNote) lay = 2;
+    bool ultra = false;
+    if (hasNote && (lay == 3 || lay == 4 || lay == 5)) {   // passt die Notiz lesbar (mind. H/22) in ihr Feld?
+      const int sW = W * std::max(15, std::min(85, V.zS)) / 100;
+      int nw = W - 2 * m, nh = HB - hdr - top; if (lay == 4) { nw = sW; nh = (HB - 2 * top) * 42 / 100; } else if (lay == 5) { nw = W - sW - 3 * m; nh = HB - hdr - top; } else { nw = W - 2 * m; nh = HB - hdr - H / 8 - top; }
+      ultra = !fitsAt(V.note, nw - W / 40, nh - H / 30, (int)(H / 22 * kN)); }
+    if (ultra) {   // Ultra groß: Notiz über die volle Breite, oben nur Folien-Nr. und Zeit
+      const int bh = H / 11; if (!V.slideNo.empty()) vText(dc, V.slideNo + L" · Notiz", m, top / 2, W / 2, bh, bh / 2, FW_SEMIBOLD, MU, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+      if (V.tmVis && V.dur > 0) vText(dc, T, W / 2, top / 2, W / 2 - m, bh, bh * 80 / 100, FW_SEMIBOLD, TCF, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
+      else if (V.clk) vText(dc, vClock(), W / 2, top / 2, W / 2 - m, bh, bh * 70 / 100, FW_SEMIBOLD, MU, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
+      const int ny = top / 2 + bh + H / 80, nb = !V.msg.empty() ? HB * 86 / 100 : HB - top / 2; bigNotes(m / 2, ny, W - m, nb - ny);
+      if (!V.msg.empty()) msgBox(m, HB * 87 / 100, W - 2 * m, HB * 11 / 100); }
+    else if (lay == 1) { head(m, W - 2 * m); timer(0, hdr, W, HB * 62 / 100, HB * 40 / 100);
+      if (!V.msg.empty()) msgBox(0, HB * 80 / 100, W, HB * 16 / 100); else nextLine(m, HB * 82 / 100, W - 2 * m, HB * 15 / 100); }
+    else if (lay == 6) {   // Prompter: feste große Schrift, weiches Laufen (Position in Zeilen), gelesene Zeilen grau, Lesemarke, auf Wunsch gespiegelt
+      const int bh = H / 13; if (V.tmVis && V.dur > 0) vText(dc, T, W / 2, top / 3, W / 2 - m, bh, bh * 80 / 100, FW_SEMIBOLD, TCF, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, L"Bahnschrift");
+      if (!now2.empty()) vText(dc, now2, m, top / 3, W / 2, bh, bh / 2, FW_SEMIBOLD, MU, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+      const int ay = top / 3 + bh, ab = !V.msg.empty() ? HB * 86 / 100 : HB, ah = ab - ay, px = std::max(H / 30, (int)(H / 11 * kN));
+      HFONT f = CreateFontW(-px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); HGDIOBJ of = SelectObject(dc, f); TEXTMETRICW tm; GetTextMetricsW(dc, &tm); const int lh = std::max(1, (int)tm.tmHeight);
+      const std::wstring& tx = V.pr.empty() ? std::wstring(L"Kein Prompter-Text.") : V.pr; const int mk = ay + ah * std::max(10, std::min(80, V.prMk)) / 100, y0 = mk - (int)std::lround(prP * lh);
+      RECT full = {m, y0, W - m, y0 + 100000}; SetBkMode(dc, TRANSPARENT);
+      for (int pass = 0; pass < 2; pass++) { SaveDC(dc); IntersectClipRect(dc, m, pass ? mk : ay, W - m, pass ? ab : mk); SetTextColor(dc, pass ? TX : MU); RECT r = full; DrawTextW(dc, tx.c_str(), -1, &r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX); RestoreDC(dc, -1); }
+      SelectObject(dc, of); DeleteObject(f);
+      if (V.prMark) { vFill(dc, 0, mk - 2, W / 60, 4 + lh, RGB(255, 107, 44)); vFill(dc, W - W / 60, mk - 2, W / 60, 4 + lh, RGB(255, 107, 44)); }
+      if (!V.msg.empty()) msgBox(m, HB * 87 / 100, W - 2 * m, HB * 11 / 100); }
+    else if (lay == 3) { const int cw = W * 30 / 100; head(m, W - cw - 3 * m); timer(W - cw - m, top, cw, hdr + H / 8, H * 12 / 100);
+      const int ny = hdr + H / 8 + H / 40, nb = !V.msg.empty() ? HB * 84 / 100 : HB - top; bigNotes(m, ny, W - 2 * m, nb - ny);
+      if (!V.msg.empty()) msgBox(m, HB * 86 / 100, W - 2 * m, HB * 11 / 100); }
+    else if (lay == 5) {   // Notizen + kleine Folie: Notizen links groß, Folie klein oben rechts, darunter Zeit
+      const int sW = W * std::max(15, std::min(60, V.zS)) / 100, rx = W - sW - m, nx0 = m, nw = rx - 2 * m;
+      head(nx0, nw); const int ny = hdr, nb = !V.msg.empty() ? HB * 84 / 100 : HB - top; bigNotes(nx0, ny, nw, nb - ny);
+      const int sh = sW * 9 / 16; slideIn(rx, top, sW, sh); int ry = top + sh + H / 60;
+      if (!V.slideNo.empty()) { vText(dc, V.slideNo, rx, ry, sW, H / 20, H / 32, FW_SEMIBOLD, MU, DT_CENTER | DT_SINGLELINE); ry += H / 20; }
+      timer(rx, ry, sW, H * 26 / 100, std::min(H * 13 / 100, sW * 30 / 100)); ry += H * 27 / 100;
+      if (nextIn(rx, ry, sW, std::min(sW * 9 / 16 + H / 26, HB - ry - top))) {} else if (V.clk) vText(dc, vClock(), rx, ry, sW, H / 12, H / 20, FW_SEMIBOLD, MU, DT_CENTER | DT_SINGLELINE, L"Bahnschrift");
+      if (!V.msg.empty()) msgBox(m, HB * 86 / 100, W - 2 * m, HB * 11 / 100); }
+    else { const int sW0 = std::max(W * 15 / 100, std::min(W * 85 / 100, W * V.zS / 100));
+      /* großer Zähler (über 100 %) braucht Breite: die Folie gibt bei „Folie groß“ Platz ab */
+      const int sW = lay == 2 && kT > 1.0 ? std::max(W * 34 / 100, sW0 - (int)((kT - 1.0) * W * 0.2)) : sW0, rx = m + sW + m, rw = W - rx - m;
+      if (lay == 2) { slideIn(m, top, sW, HB - 2 * top); }
+      else { const int sh = (HB - 2 * top) * 58 / 100; slideIn(m, top, sW, sh); bigNotes(m, top + sh + H / 60, sW, HB - 2 * top - sh - H / 60); }
       if (V.clk) vText(dc, vClock(), rx, top, rw, H / 12, H / 20, FW_SEMIBOLD, MU, DT_RIGHT | DT_SINGLELINE, L"Bahnschrift");
       timer(rx, top + H / 10, rw, H * 32 / 100, std::min(H * 15 / 100, rw * 30 / 100));
       if (!V.slideNo.empty()) vText(dc, V.slideNo, rx, top + H * 43 / 100, rw, H / 18, H / 30, FW_SEMIBOLD, MU, DT_CENTER | DT_SINGLELINE);
       if (!V.msg.empty()) msgBox(rx - W / 100, H * 52 / 100, rw + W / 50, H / 8);
-      if (V.jd && !now2.empty()) { vText(dc, L"JETZT", rx, H * 67 / 100, rw, H / 24, H / 36, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, now2, rx, H * 67 / 100 + H / 26, rw, H / 12, H / 30, FW_SEMIBOLD, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); }
-      nextLine(rx, H * 80 / 100, rw, H * 15 / 100); } }
+      if (nextIn(rx, H * 66 / 100, rw, std::min(rw * 9 / 16 + H / 26, HB - H * 66 / 100 - top))) {}
+      else { if (V.jd && !now2.empty()) { vText(dc, L"JETZT", rx, H * 67 / 100, rw, H / 24, H / 36, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, now2, rx, H * 67 / 100 + H / 26, rw, H / 12, H / 30, FW_SEMIBOLD, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); }
+        nextLine(rx, H * 80 / 100, rw, std::min(H * 15 / 100, HB - H * 80 / 100)); } }
+    if (subH) { vFill(dc, 0, HB, W, subH, RGB(0, 0, 0)); vText(dc, V.sub, m, HB, W - 2 * m, subH, subH * 42 / 100, FW_SEMIBOLD, RGB(250, 250, 250), DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS); } }
   else {   // 4: Moderation
     const int lx = W / 30, lw = W * 58 / 100, rx = lx + lw + W / 30, rw = W - rx - W / 30;
     vText(dc, L"JETZT", lx, H / 20, lw, H / 22, H / 32, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE);
@@ -192,6 +242,7 @@ static bool viewPaint(View& V, int W, int H, double now) {
     if (!V.next.empty()) { vText(dc, L"DANACH", rx, H * 70 / 100, rw, H / 22, H / 34, FW_BOLD, MU, DT_LEFT | DT_SINGLELINE); vText(dc, V.next, rx, H * 70 / 100 + H / 22, rw, H / 6, H / 28, FW_SEMIBOLD, TX, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS); }
     if (!V.msg.empty()) msgBox(rx, H * 53 / 100, rw, H / 9); }
   GdiFlush();
+  if (V.kind == 5 && V.lay == 6 && V.prMir) { uint32_t* q = (uint32_t*)px; for (int y = 0; y < H; y++) std::reverse(q + (size_t)y * W, q + (size_t)y * W + W); }   // Spiegeln für Prompter-Glas
   uint8_t* p = (uint8_t*)px; const size_t n = (size_t)W * H;   // Deckkraft: GDI schreibt kein Alpha
   if (V.kind == 3 || V.kind == 7) { for (size_t i = 0; i < n; i++) p[i * 4 + 3] = 0; for (const RECT& r : panels) for (int y = std::max(0, (int)r.top); y < std::min(H, (int)r.bottom); y++) for (int x = std::max(0, (int)r.left); x < std::min(W, (int)r.right); x++) p[((size_t)y * W + x) * 4 + 3] = 255;
     for (size_t i = 0; i < n; i++) if (!p[i * 4 + 3]) { p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = 0; } }
@@ -201,22 +252,31 @@ static bool viewPaint(View& V, int W, int H, double now) {
 
 static void viewThreadStart() {
   if (gViewThread.exchange(true)) return;
-  std::thread([] { while (gRun) { const int W = gW, H = gH; const double now = qnow(); bool any = false; for (int i = 1; i <= VIEW_N; i++) { if (gView[i].used) { any = true; viewPaint(gView[i], W, H, now); } } Sleep(any ? 40 : 200); } }).detach(); }
+  std::thread([] { while (gRun) { const int W = gW, H = gH; const double now = qnow(); bool any = false; for (int i = 1; i <= VIEW_N; i++) { if (gView[i].used) { any = true; viewPaint(gView[i], W, H, now); } } bool fast = false; for (int i = 1; i <= VIEW_N; i++) if (gView[i].used && gView[i].lay == 6 && gView[i].prRun && gView[i].prSpd > 0) fast = true; Sleep(fast ? 15 : any ? 40 : 200); } }).detach(); }
 
 static std::string viewCmd(const JObj& o) {   // {"c":"view","k":1..4, Texte, Redezeit, "img": Folie als base64}
-  int k = (int)jnum(o, "k", 0); if (k < 1 || k > 6) return JW().b("ok", false).t("error", "Ansicht gibt es nicht").done();
+  int k = (int)jnum(o, "k", 0); if (k < 1 || k > 8 || k == 7) return JW().b("ok", false).t("error", "Ansicht gibt es nicht").done();
   View& V = gView[k]; if (jnum(o, "off", 0) != 0) { std::lock_guard<std::mutex> l(V.m); V.used = false; return JW().b("ok", true).n("src", SRC_VIEW0 + k).b("off", true).done(); }   // von keinem Ausgang gezeigt: nicht mehr rechnen
   std::vector<uint8_t> img; int iw = 0, ih = 0; bool hasImg = o.count("img") > 0, imgOk = false;
   if (hasImg) { std::vector<uint8_t> raw; std::string s = jstr(o, "img"); if (s.empty()) imgOk = true; else if (unb64(s, raw)) imgOk = wicDecode(raw, img, iw, ih); }
+  std::vector<uint8_t> img2; int iw2 = 0, ih2 = 0; const bool hasImg2 = o.count("img2") > 0; bool img2Ok = false;   // nächste Folie
+  if (hasImg2) { std::vector<uint8_t> raw; std::string s = jstr(o, "img2"); if (s.empty()) img2Ok = true; else if (unb64(s, raw)) img2Ok = wicDecode(raw, img2, iw2, ih2); }
   { std::lock_guard<std::mutex> l(V.m); V.used = true; V.kind = k >= 5 ? 5 : k;
-    if (o.count("lay")) V.lay = std::max(1, std::min(4, (int)jnum(o, "lay", 2))); if (o.count("zT")) V.zT = std::max(40, std::min(250, (int)jnum(o, "zT", 100)));
-    if (o.count("zN")) V.zN = std::max(50, std::min(250, (int)jnum(o, "zN", 100))); if (o.count("zS")) V.zS = std::max(40, std::min(85, (int)jnum(o, "zS", 70)));
+    if (o.count("lay")) V.lay = std::max(1, std::min(6, (int)jnum(o, "lay", 2))); if (o.count("zT")) V.zT = std::max(40, std::min(250, (int)jnum(o, "zT", 100)));
+    if (o.count("zN")) V.zN = std::max(50, std::min(250, (int)jnum(o, "zN", 100))); if (o.count("zS")) V.zS = std::max(15, std::min(85, (int)jnum(o, "zS", 70)));
+    if (k == 8) V.lay = 6;   // Ansicht 8 = Prompter (Quelle 3008)
+    { const double nw = qnow(); const double cur = V.prPos + (V.prRun && V.prSpd > 0 ? (nw - V.prAt) * V.prSpd : 0);
+      if (o.count("pp")) V.prPos = std::max(0.0, jnum(o, "pp", 0)); else V.prPos = cur; V.prAt = nw;
+      if (o.count("ps")) V.prSpd = std::max(0.0, std::min(20.0, jnum(o, "ps", 0))); if (o.count("prun")) V.prRun = jnum(o, "prun", 0) != 0;
+      if (o.count("mir")) V.prMir = jnum(o, "mir", 0) != 0; if (o.count("mark")) V.prMark = jnum(o, "mark", 1) != 0; if (o.count("mk")) V.prMk = (int)jnum(o, "mk", 33); }
+    if (o.count("nx")) V.nx = jnum(o, "nx", 0) != 0; if (o.count("subOn")) V.subOn = jnum(o, "subOn", 0) != 0; if (o.count("pr")) V.pr = w8(jstr(o, "pr")); if (o.count("sub")) V.sub = w8(jstr(o, "sub"));
     if (o.count("jd")) V.jd = jnum(o, "jd", 1) != 0; if (o.count("clk")) V.clk = jnum(o, "clk", 1) != 0;
     if (o.count("title")) V.title = w8(jstr(o, "title")); if (o.count("spk")) V.spk = w8(jstr(o, "spk")); if (o.count("next")) V.next = w8(jstr(o, "next"));
     if (o.count("msg")) V.msg = w8(jstr(o, "msg")); if (o.count("note")) V.note = w8(jstr(o, "note")); if (o.count("lbl")) V.lbl = w8(jstr(o, "lbl"));
     if (o.count("slideNo")) V.slideNo = w8(jstr(o, "slideNo")); if (o.count("light")) V.light = jnum(o, "light", 0) != 0;
     if (o.count("dur")) { V.dur = jnum(o, "dur", 0); V.el = jnum(o, "el", 0); V.run = jnum(o, "run", 0) != 0; V.at = qnow(); V.tmVis = jnum(o, "vis", 1) != 0; V.warn = (int)jnum(o, "warn", 120); }
     if (hasImg && imgOk) { V.slide.swap(img); V.sw = iw; V.sh = ih; }
+    if (hasImg2 && img2Ok) { V.nslide.swap(img2); V.nsw = iw2; V.nsh = ih2; }
     V.ver++; }
   viewThreadStart(); return JW().b("ok", true).n("src", SRC_VIEW0 + k).b("img", !hasImg || imgOk).done(); }
 

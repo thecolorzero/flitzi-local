@@ -57,6 +57,8 @@ contextBridge.exposeInMainWorld('fzApp', {
   file: { path: f => { try { return webUtils.getPathForFile(f) || ''; } catch (e) { return ''; } }, save: (name, data) => ipcRenderer.invoke('fz-media-save', { name: String(name || ''), data }), exists: f => ipcRenderer.invoke('fz-media-exists', String(f || '')), read: f => ipcRenderer.invoke('fz-media-read', String(f || '')), del: f => ipcRenderer.invoke('fz-media-del', String(f || '')) },
   /* ProRes über ffmpeg der App (große Exporte): open({w,h,fps,name}) → id, frame(id, rgba), close(id), cancel(id); show(file) zeigt im Ordner */
   prores: { open: o => ipcRenderer.invoke('fz-prores', Object.assign({ op: 'open' }, o)), frame: (id, data) => ipcRenderer.invoke('fz-prores', { op: 'frame', id, data }), close: id => ipcRenderer.invoke('fz-prores', { op: 'close', id }), cancel: id => ipcRenderer.invoke('fz-prores', { op: 'cancel', id }), show: f => ipcRenderer.invoke('fz-show-file', String(f || '')) },
+  /* Sicherungen der Einrichtung (Ablauf, Ausgänge, Multiviews, Maschinen-Eingänge) als Dateien – eine ältere Version kann sie nicht wegräumen */
+  setup: { save: (data, why) => ipcRenderer.invoke('fz-setup', { c: 'save', data: String(data || ''), why: String(why || '') }), list: () => ipcRenderer.invoke('fz-setup', { c: 'list' }), read: f => ipcRenderer.invoke('fz-setup', { c: 'read', f: String(f || '') }), engRestore: f => ipcRenderer.invoke('fz-setup', { c: 'eng', f: String(f || '') }) },
   info: () => ipcRenderer.invoke('fz-info'),
   ident: L => ipcRenderer.invoke('fz-ident', L),
   pptx: file => ipcRenderer.invoke('fz-pptx', { file: String(file || '') }),

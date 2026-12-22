@@ -1562,6 +1562,11 @@ int wmain(int argc, wchar_t** argv) {
       logf("Keine App in 60 s – Maschine geht sauber aus"); svcStopStrWait(12000); svcStopAll(); scStopAll(); k3Shutdown(); Sleep(200); gRun = false;
       std::thread([] { Sleep(15000); logf("Beenden dauert zu lange – harter Ausstieg"); if (gLog) fflush(gLog); TerminateProcess(GetCurrentProcess(), 0); }).detach(); return; } }).detach();
   gPipeName = pipe; gGfxPipe = pipe + L"-gfx"; std::thread gfxT(gfxPipe, gGfxPipe); gfxT.detach(); std::thread audT(audPipe, pipe + L"-aud"); audT.detach(); std::thread asrT(asrPipe, pipe + L"-asr"); asrT.detach(); std::thread notT(notThread); notT.detach(); std::thread gctT(gfxCtlServer, pipe + L"-gfxctl"); gctT.detach(); std::thread pvT(pvPipe, pipe + L"-pv"); pvT.detach();
+  /* Runde 6: Speicher der Maschine sprang beim Start der Spracherkennung von 3,5 auf 8,4 GB. Springt er um mehr als 1 GB in 10 s, steht die Aufteilung im Protokoll
+     (Delay-Puffer im Arbeitsspeicher, Grafikspeicher, Player, Encoder) – vermutet: Delay-Puffer weichen bei vollem Grafikspeicher in den Arbeitsspeicher aus. */
+  std::thread([] { double prev[3] = {0, 0, 0}; int k = 0; while (gRun) { Sleep(5000); PROCESS_MEMORY_COUNTERS_EX pm = {}; pm.cb = sizeof pm; if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm)) continue;
+      double now = pm.PrivateUsage / 1048576.0, old = prev[k % 2]; prev[k % 2] = now; k++; if (old > 0 && now - old > 1024) { double vr = 0; if (gAd3) { DXGI_QUERY_VIDEO_MEMORY_INFO vi = {}; if (SUCCEEDED(gAd3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vi))) vr = vi.CurrentUsage / 1048576.0; }
+        int pls = 0; for (int i = 0; i < PL_N; i++) if (gPl[i]) pls++; logf("Speicher springt: %.0f → %.0f MB in 10 s · Delay-Puffer im Arbeitsspeicher %.0f MB · Grafikspeicher der Maschine %.0f MB · Player %d · Encoder %d · Erkennung %s", old, now, gDlyR / 1048576.0, vr, pls, (int)gEnc.size(), gAsrConn ? "verbunden" : "aus"); } } }).detach();
   std::thread ipc(pipeServer, pipe); renderLoop();
   Sleep(400);   // ASIO-Faden gibt den Treiber frei (sonst bleibt er für andere Programme belegt)
   flushGpu(); for (auto& kv : gEnc) encClose(kv.second); for (auto& kv : gDl) dlClose(kv.second); for (size_t i = 0; i < gIn.size(); i++) closeInput((int)i, true);

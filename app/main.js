@@ -761,7 +761,7 @@ async function engCall(cmd) {
   if (cmd.c === 'procs') { const L = []; const st = ENG.sock ? await engRaw({ c: 'stats' }, 1500) : null;
     if (st && st.ok) L.push({ name: 'Kern (Videomaschine)', kind: 'kern', cpu: Math.round((st.cpuProc != null ? st.cpuProc : st.cpuSys || 0) * 10) / 10, memMB: st.memMB || 0, extra: `${(st.fps || 0).toFixed(1)} fps · Bildzeit ${(st.cpuMs || 0).toFixed(1)} ms · GPU ${(st.gpuMs || 0).toFixed(1)} ms` });
     const nm = { netz: 'Netz-Server', grafik: 'Grafik', sprache: 'Spracherkennung' };
-    for (const x of await svcList()) L.push({ name: nm[x.name] || (x.name.startsWith('str-') ? 'Stream/Aufnahme ' + x.name.slice(4) : x.name), kind: 'dienst', cpu: x.cpu, memMB: x.memMB, running: x.running, restarts: x.restarts, extra: x.running ? 'läuft seit ' + Math.round(x.up / 60) + ' min' : (x.err || 'gestoppt') });
+    for (const x of await svcList()) L.push({ name: nm[x.name] || (x.name.startsWith('str-') ? 'Stream/Aufnahme ' + x.name.slice(4) : x.name), kind: 'dienst', cpu: x.cpu, memMB: x.memMB, running: x.running, restarts: x.restarts, extra: x.running ? 'läuft seit ' + (x.up < 60 ? Math.round(x.up) + ' s' : x.up < 3600 ? Math.floor(x.up / 60) + ' min ' + Math.floor(x.up % 60) + ' s' : Math.floor(x.up / 3600) + ' h ' + Math.floor(x.up % 3600 / 60) + ' min') : (x.err || 'gestoppt') });
     try { const types = { Browser: 'Bedienung (Hauptprozess)', GPU: 'Bedienung (Grafik-Prozess)', Tab: 'Fenster', Utility: 'Hilfsprozess' };
       for (const m of app.getAppMetrics()) L.push({ name: types[m.type] || m.type, kind: 'ui', cpu: Math.round((m.cpu && m.cpu.percentCPUUsage || 0) * 10) / 10, memMB: Math.round(((m.memory && m.memory.workingSetSize) || 0) / 1024), pid: m.pid }); } catch (e) {}
     return { ok: true, list: L }; }
@@ -783,6 +783,34 @@ async function engCall(cmd) {
 ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; GFX.cfg = null; gfxClose(); for (const S of [...STR.values()]) strStop(S); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; ENGS.pl.clear(); ENGS.lut.clear(); ENGS.ovl = {}; engsSave(); for (const n of [...SVC.keys()]) if (n.startsWith('str-') || n === 'grafik') SVC.delete(n); const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); setTimeout(() => { if (!quitting) kernUp().catch(() => {}); }, 1500); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
 ipcMain.handle('fz-eng-has', () => !!engExe());
 /* Medien für die Maschine: liegt eine Datei nur in der Regie-Datenbank, schreiben wir sie einmal nach %APPDATA%/Flitzi Local/medien */
+/* ===== Sicherungen der Einrichtung (Runde 7: die alte 2.7.1 lief mit demselben Datenordner und hat Kamera-Eingänge und Multiviews überschrieben) =====
+   Je Sicherung: Oberfläche (Ablauf, Ausgänge, Multiviews, Look) + maschine-zustand.json (Eingänge, Ausgänge der Maschine) + App-Version. 40 neueste bleiben,
+   dazu die letzte jeder älteren Version. Liegt in AppData\Roaming\Flitzi Local\sicherungen. */
+const SETUP_DIR = () => path.join(app.getPath('userData'), 'sicherungen');
+function setupList() { try { return fs.readdirSync(SETUP_DIR()).filter(f => /^einrichtung-.*\.json$/.test(f)).sort().reverse(); } catch (e) { return []; } }
+function setupPrune() { const L = setupList(), seenV = new Set(); L.forEach((f, i) => { const v = (f.match(/-v([\d.]+)\.json$/) || [])[1] || ''; const keep = i < 40 || !seenV.has(v); seenV.add(v); if (!keep) try { fs.unlinkSync(path.join(SETUP_DIR(), f)); } catch (e) {} }); }
+let SETUP_LAST = '';
+function setupSave(ui, why) { try { fs.mkdirSync(SETUP_DIR(), { recursive: true }); let eng = null; try { eng = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); } catch (e) {}
+  const sig = require('crypto').createHash('sha1').update(String(ui || '') + JSON.stringify(eng)).digest('hex'); if (sig === SETUP_LAST) return { ok: true, same: true }; SETUP_LAST = sig;
+  const d = new Date(), p2 = n => String(n).padStart(2, '0'), ts = d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '-' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds());
+  const f = 'einrichtung-' + ts + '-v' + app.getVersion() + '.json'; fs.writeFileSync(path.join(SETUP_DIR(), f), JSON.stringify({ v: 1, app: app.getVersion(), ui: UIV ? UIV.stand + ' · ' + UIV.app : '', at: d.toISOString(), why: why || '', regie: ui || null, maschine: eng }));
+  setupPrune(); return { ok: true, file: f }; } catch (e) { log('Sicherung der Einrichtung ging nicht: ' + e.message); return { ok: false, error: e.message }; } }
+ipcMain.handle('fz-setup', async (e, c) => { c = c || {};
+  if (c.c === 'save') return setupSave(c.data, c.why);
+  if (c.c === 'list') return { ok: true, cur: app.getVersion(), list: setupList().slice(0, 60).map(f => { try { const j = JSON.parse(fs.readFileSync(path.join(SETUP_DIR(), f), 'utf8')); let r = null; try { r = JSON.parse(j.regie || 'null'); } catch (x) {}
+    const out = (r && r.out) || {}, A = out.aus || {}, P = r && r.prog, items = P ? (P.days || []).reduce((n, d) => n + (d.slots || []).reduce((m, s2) => m + (s2.items || []).length, 0), 0) + (P.glob || []).length : 0;
+    return { f, app: j.app, at: j.at, why: j.why, items, mvs: (A.mvs || []).length, names: Object.keys(A.names || {}).length, inputs: ((j.maschine && j.maschine.inputs) || []).length, outs: ((j.maschine && j.maschine.dls) || []).length + ((j.maschine && j.maschine.wins) || []).length }; } catch (x) { return { f, err: true }; } }) };
+  if (c.c === 'read') { if (!/^einrichtung-[\w.-]+\.json$/.test(c.f)) return { ok: false, error: 'Name' }; try { return Object.assign({ ok: true }, JSON.parse(fs.readFileSync(path.join(SETUP_DIR(), c.f), 'utf8'))); } catch (x) { return { ok: false, error: x.message }; } }
+  if (c.c === 'eng') { if (!/^einrichtung-[\w.-]+\.json$/.test(c.f)) return { ok: false, error: 'Name' }; try { const j = JSON.parse(fs.readFileSync(path.join(SETUP_DIR(), c.f), 'utf8')); if (!j.maschine || !j.maschine.fmt) return { ok: false, error: 'In dieser Sicherung ist keine Maschinen-Einrichtung.' };
+      if ([...STR.values()].some(S => S.state === 'live')) return { ok: false, error: 'Aufnahme oder Stream läuft – erst beenden.' };
+      setupSave(null, 'vor dem Wiederherstellen'); log('Maschinen-Einrichtung wird wiederhergestellt aus ' + c.f + ' – Maschine startet neu');
+      ENG.want = false; GFX.cfg = null; try { gfxClose(); } catch (x) {} clearTimeout(engsT); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.indl.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pl.clear(); ENGS.lut.clear(); ENGS.ovl = {};
+      const pid = ENG.pid; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} const t0 = Date.now(); while (pid && pAlive(pid) && Date.now() - t0 < 16000) await pSleep(200); if (pid && pAlive(pid)) try { process.kill(pid); } catch (x) {}
+      fs.writeFileSync(ENGS_FILE(), JSON.stringify(j.maschine)); ENG.starting = null; ENG.adopted = false; ENG.sock = null; await pSleep(300);
+      await kernUp(); await engsAuto(); engEvent({ t: 'restart', n: 0, restored: true }); return { ok: true }; } catch (x) { return { ok: false, error: x.message }; } }
+  return { ok: false, error: 'unbekannt' }; });
+/* beim Start und dann alle 10 min: Maschinen-Teil sichern (die Oberfläche schickt ihren Teil selbst) */
+setTimeout(() => setupSave(null, 'Start'), 20000); setInterval(() => setupSave(null, 'alle 10 min'), 600000);
 ipcMain.handle('fz-media-save', async (e, a) => { try { const crypto = require('crypto'); const buf = Buffer.from(a.data); const h = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
   const ext = (String(a.name || '').match(/\.[a-z0-9]{1,5}$/i) || [''])[0].toLowerCase() || '.bin'; const dir = path.join(app.getPath('userData'), 'medien'); fs.mkdirSync(dir, { recursive: true });
   const f = path.join(dir, h + ext); if (!fs.existsSync(f) || fs.statSync(f).size !== buf.length) fs.writeFileSync(f, buf); return { ok: true, path: f }; } catch (err) { return { ok: false, error: err.message }; } });

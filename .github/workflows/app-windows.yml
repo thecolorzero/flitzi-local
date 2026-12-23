@@ -19,7 +19,7 @@ jobs:
           node-version: 20
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.1.38
+          bun-version: 1.4.4   # ab 1.2 wirken --windows-title/-description (Task-Manager-Name); lokal getestet mit 1.4.4
       - name: Abhängigkeiten
         working-directory: app
         run: npm install --no-audit --no-fund

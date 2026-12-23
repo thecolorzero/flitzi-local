@@ -790,7 +790,11 @@ const SETUP_DIR = () => path.join(app.getPath('userData'), 'sicherungen');
 function setupList() { try { return fs.readdirSync(SETUP_DIR()).filter(f => /^einrichtung-.*\.json$/.test(f)).sort().reverse(); } catch (e) { return []; } }
 function setupPrune() { const L = setupList(), seenV = new Set(); L.forEach((f, i) => { const v = (f.match(/-v([\d.]+)\.json$/) || [])[1] || ''; const keep = i < 40 || !seenV.has(v); seenV.add(v); if (!keep) try { fs.unlinkSync(path.join(SETUP_DIR(), f)); } catch (e) {} }); }
 let SETUP_LAST = '';
-function setupSave(ui, why) { try { fs.mkdirSync(SETUP_DIR(), { recursive: true }); let eng = null; try { eng = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); } catch (e) {}
+/* Runde 8: Die Sicherungen der App selbst (Start, alle 10 min) hatten nur die Maschine („regie: null“, 0 Ablauf-Punkte).
+   Jetzt kommt der letzte bekannte Stand der Oberfläche mit – beim ersten Mal aus der neuesten Sicherung, die einen hat. */
+let SETUP_UI = null;
+function setupLastUi() { if (SETUP_UI) return SETUP_UI; for (const f of setupList().slice(0, 60)) { try { const o = JSON.parse(fs.readFileSync(path.join(SETUP_DIR(), f), 'utf8')); if (o && o.regie) return (SETUP_UI = o.regie); } catch (e) {} } return null; }
+function setupSave(ui, why) { try { fs.mkdirSync(SETUP_DIR(), { recursive: true }); if (ui) SETUP_UI = ui; else ui = setupLastUi(); let eng = null; try { eng = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); } catch (e) {}
   const sig = require('crypto').createHash('sha1').update(String(ui || '') + JSON.stringify(eng)).digest('hex'); if (sig === SETUP_LAST) return { ok: true, same: true }; SETUP_LAST = sig;
   const d = new Date(), p2 = n => String(n).padStart(2, '0'), ts = d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '-' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds());
   const f = 'einrichtung-' + ts + '-v' + app.getVersion() + '.json'; fs.writeFileSync(path.join(SETUP_DIR(), f), JSON.stringify({ v: 1, app: app.getVersion(), ui: UIV ? UIV.stand + ' · ' + UIV.app : '', at: d.toISOString(), why: why || '', regie: ui || null, maschine: eng }));
@@ -799,7 +803,7 @@ ipcMain.handle('fz-setup', async (e, c) => { c = c || {};
   if (c.c === 'save') return setupSave(c.data, c.why);
   if (c.c === 'list') return { ok: true, cur: app.getVersion(), list: setupList().slice(0, 60).map(f => { try { const j = JSON.parse(fs.readFileSync(path.join(SETUP_DIR(), f), 'utf8')); let r = null; try { r = JSON.parse(j.regie || 'null'); } catch (x) {}
     const out = (r && r.out) || {}, A = out.aus || {}, P = r && r.prog, items = P ? (P.days || []).reduce((n, d) => n + (d.slots || []).reduce((m, s2) => m + (s2.items || []).length, 0), 0) + (P.glob || []).length : 0;
-    return { f, app: j.app, at: j.at, why: j.why, items, mvs: (A.mvs || []).length, names: Object.keys(A.names || {}).length, inputs: ((j.maschine && j.maschine.inputs) || []).length, outs: ((j.maschine && j.maschine.dls) || []).length + ((j.maschine && j.maschine.wins) || []).length }; } catch (x) { return { f, err: true }; } }) };
+    return { f, app: j.app, at: j.at, why: j.why, ui: !!r, items, mvs: (A.mvs || []).length, names: Object.keys(A.names || {}).length, inputs: ((j.maschine && j.maschine.inputs) || []).length, outs: ((j.maschine && j.maschine.dls) || []).length + ((j.maschine && j.maschine.wins) || []).length }; } catch (x) { return { f, err: true }; } }) };
   if (c.c === 'read') { if (!/^einrichtung-[\w.-]+\.json$/.test(c.f)) return { ok: false, error: 'Name' }; try { return Object.assign({ ok: true }, JSON.parse(fs.readFileSync(path.join(SETUP_DIR(), c.f), 'utf8'))); } catch (x) { return { ok: false, error: x.message }; } }
   if (c.c === 'eng') { if (!/^einrichtung-[\w.-]+\.json$/.test(c.f)) return { ok: false, error: 'Name' }; try { const j = JSON.parse(fs.readFileSync(path.join(SETUP_DIR(), c.f), 'utf8')); if (!j.maschine || !j.maschine.fmt) return { ok: false, error: 'In dieser Sicherung ist keine Maschinen-Einrichtung.' };
       if ([...STR.values()].some(S => S.state === 'live')) return { ok: false, error: 'Aufnahme oder Stream läuft – erst beenden.' };

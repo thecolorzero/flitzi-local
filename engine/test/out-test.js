@@ -30,8 +30,13 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     ok(fr > dt * 25 * 0.6, 'Takt lief beim Umschalten, Entfernen und neu Anlegen weiter (' + fr + ' Bilder)');
     ok((b.notCount | 0) === (a.notCount | 0), 'kein Notbetrieb beim Umschalten');
     ok(w2.ok, 'Monitor-Ausgang neu angelegt'); if (w2.ok) await call({ c: 'winclose', out: w2.win }); }
+  // 2.8.3 (Fable B3): Anlegen/Entfernen im Wechsel, gleichzeitig laufend outs + stats abfragen – darf nie abstürzen
+  { let q = 0, bad = 0, run = true; const hammer = (async () => { while (run) { const [o1, s1] = await Promise.all([call({ c: 'outs' }), call({ c: 'stats' })]); q += 2; if (!o1.ok || !s1.ok) bad++; } })();
+    const t0 = Date.now(); let cyc = 0; while (Date.now() - t0 < 8000) { const w = await call({ c: 'win', mon: 0, which: cyc % 2 ? 0 : -1 }); if (w.ok) await call({ c: 'winclose', out: w.win }); cyc++; }
+    run = false; await hammer; const st2 = await call({ c: 'stats' }); console.log('Wechsel', cyc, '· Abfragen', q, '· fehlgeschlagen', bad);
+    ok(st2.ok && bad === 0, 'Maschine übersteht ' + cyc + ' Anlegen/Entfernen bei ' + q + ' parallelen Abfragen'); }
   // 4) Zähler für die Systemlast
-  const st = await call({ c: 'stats' }); for (const k of ['sdiUnder', 'sdiRep', 'monSkip', 'braceN', 'pvEnc', 'pvDrop', 'pvEncMs', 'notCount', 'late']) ok(typeof st[k] === 'number', 'Zähler „' + k + '“ da (' + st[k] + ')');
+  const st = await call({ c: 'stats' }); for (const k of ['sdiUnder', 'sdiRep', 'monSkip', 'braceN', 'pvEnc', 'pvDrop', 'pvEncMs', 'notCount', 'late', 'sdiLate', 'ainFill', 'ainTrim']) ok(typeof st[k] === 'number', 'Zähler „' + k + '“ da (' + st[k] + ')');
   // 5) Regie-Vorschau: mehrere Quellen gleichzeitig, drei JPEG-Fäden
   await call({ c: 'pvset', l: [-1, 25, 1, -2, 25, 1, 1000, 25, 0, -1, 10, 0] }); await sleep(3000); const p1 = await call({ c: 'stats' }); await sleep(2000); const p2 = await call({ c: 'stats' });
   const rate = ((p2.pvEnc || 0) - (p1.pvEnc || 0)) / 2; console.log('Vorschaubilder je s:', rate, '· Zeit je Bild', p2.pvEncMs, 'ms · ausgelassen', p2.pvDrop);

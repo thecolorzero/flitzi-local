@@ -123,6 +123,10 @@ jobs:
         working-directory: engine
         shell: pwsh
         run: node test/views-test.js
+      - name: Ausgänge 2.8.1 (Monitore nie Takt, Nichts = schwarz, Takt läuft beim Umschalten, Zähler, Regie-Vorschau)
+        working-directory: engine
+        shell: pwsh
+        run: node test/out-test.js
       - name: Jingle-Palette (Laden, Lautheit, Abspielen, Ausblenden, Schleife, Stopp)
         working-directory: engine
         shell: pwsh

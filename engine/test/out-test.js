@@ -1,0 +1,41 @@
+// 2.8.1 – Ausgänge (Build-Test auf Windows, WARP):
+// Monitore geben nie den Takt vor, „Nichts“ = schwarz (Signal läuft weiter), Takt läuft beim Ein-/Aus-/Umschalten eines Monitors weiter,
+// Zähler für die Systemlast. SDI-Karten gibt es im CI nicht – deren Polster prüft der Test am 3090.
+const { spawn } = require('child_process'); const net = require('net'); const path = require('path');
+const TMP = process.env.RUNNER_TEMP || '.'; const PIPE = 'fzout'; const sleep = ms => new Promise(r => setTimeout(r, ms));
+let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m); if (!c) fails++; };
+(async () => {
+  const eng = spawn(path.resolve('flitzi-engine.exe'), ['--pipe', PIPE, '--warp', '--log', path.join(TMP, 'eng-out.log')], { stdio: 'ignore' }); await sleep(2000);
+  const ctl = net.connect('\\\\.\\pipe\\' + PIPE); await new Promise((r, x) => { ctl.once('connect', r); ctl.once('error', x); });
+  let buf = '', id = 0; const W = new Map(); ctl.setEncoding('utf8'); ctl.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const o = JSON.parse(l); if (W.has(o.id)) { W.get(o.id)(o); W.delete(o.id); } } catch (e) {} } });
+  const call = o => new Promise(r => { const i = ++id; W.set(i, r); const b = Object.assign({}, o); b.id = i; ctl.write(JSON.stringify(b) + '\n'); setTimeout(() => { if (W.has(i)) { W.delete(i); r({ ok: false, error: 'Zeit' }); } }, 8000); });
+  await call({ c: 'format', w: 1280, h: 720, fps: 25, den: 1 }); await sleep(600); await call({ c: 'cut', src: 1000 }); await sleep(300);   // Farbbalken ins Programm
+
+  // 1) Monitor-Ausgang mit master:true → trotzdem kein Taktgeber
+  const w1 = await call({ c: 'win', mon: 0, which: 0, master: true }); console.log('win', JSON.stringify(w1));
+  await sleep(1500); let outs = await call({ c: 'outs' }); const mo = (outs.list || []).find(o => o.kind === 'monitor');
+  if (!w1.ok || !mo) console.log('Hinweis: kein Monitor im CI – Fenster-Teil nur eingeschränkt prüfbar');
+  if (mo) { ok(mo.sync === false, 'Monitor mit master:true ist nicht Taktgeber');
+    const ms = await call({ c: 'master', id: mo.win }); ok(ms.ok === false && /SDI/.test(ms.error || ''), '„master“ auf einen Monitor wird abgelehnt: ' + (ms.error || ''));
+    let st = await call({ c: 'stats' }); ok(/Uhr/.test(st.clock || ''), 'Takt kommt von der Uhr der Maschine: ' + st.clock);
+    // 2) „Nichts“ = schwarz: Fenster bleibt, Quelle −1
+    const s1 = await call({ c: 'src', id: mo.win, src: -1 }); ok(s1.ok !== false, 'Quelle −1 (schwarz) angenommen'); await sleep(400);
+    outs = await call({ c: 'outs' }); const m2 = (outs.list || []).find(o => o.win === mo.win); ok(m2 && m2.src === -1, 'Monitor-Ausgang bleibt offen und zeigt schwarz (Quelle ' + (m2 && m2.src) + ')');
+    // 3) Takt läuft beim Umschalten weiter: Bilder zählen, Notbetrieb darf nicht kommen
+    const a = await call({ c: 'stats' });
+    for (let k = 0; k < 6; k++) { await call({ c: 'src', id: mo.win, src: k % 2 ? 0 : -1 }); await sleep(250); }
+    await call({ c: 'winclose', id: mo.win }); await sleep(800); const w2 = await call({ c: 'win', mon: 0, which: 0 }); await sleep(1200);
+    const b = await call({ c: 'stats' }); const fr = (b.frames || 0) - (a.frames || 0), dt = 0.25 * 6 + 0.8 + 1.2;
+    console.log('Bilder in', dt.toFixed(1), 's:', fr, '· Notbetrieb', a.notCount, '→', b.notCount, '· Monitor ausgelassen', b.monSkip);
+    ok(fr > dt * 25 * 0.6, 'Takt lief beim Umschalten, Entfernen und neu Anlegen weiter (' + fr + ' Bilder)');
+    ok((b.notCount | 0) === (a.notCount | 0), 'kein Notbetrieb beim Umschalten');
+    ok(w2.ok, 'Monitor-Ausgang neu angelegt'); if (w2.ok) await call({ c: 'winclose', id: w2.win }); }
+  // 4) Zähler für die Systemlast
+  const st = await call({ c: 'stats' }); for (const k of ['sdiUnder', 'sdiRep', 'monSkip', 'braceN', 'pvEnc', 'pvDrop', 'pvEncMs', 'notCount', 'late']) ok(typeof st[k] === 'number', 'Zähler „' + k + '“ da (' + st[k] + ')');
+  // 5) Regie-Vorschau: mehrere Quellen gleichzeitig, drei JPEG-Fäden
+  await call({ c: 'pvset', l: [-1, 25, 1, -2, 25, 1, 1000, 25, 0, -1, 10, 0] }); await sleep(3000); const p1 = await call({ c: 'stats' }); await sleep(2000); const p2 = await call({ c: 'stats' });
+  const rate = ((p2.pvEnc || 0) - (p1.pvEnc || 0)) / 2; console.log('Vorschaubilder je s:', rate, '· Zeit je Bild', p2.pvEncMs, 'ms · ausgelassen', p2.pvDrop);
+  ok(rate >= 50, 'Regie-Vorschau schafft 4 Quellen (≥ 50 Bilder/s, ist ' + rate + ')');
+  await call({ c: 'quit' }).catch(() => {}); try { eng.kill(); } catch (e) {}
+  console.log(fails ? `\n${fails} Fehler` : '\nAlles OK'); process.exit(fails ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });

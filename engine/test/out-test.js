@@ -44,6 +44,15 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   await call({ c: 'pvset', l: [-1, 25, 1, -2, 25, 1, 1000, 25, 0, -1, 10, 0] }); await sleep(3000); const p1 = await call({ c: 'stats' }); await sleep(2000); const p2 = await call({ c: 'stats' });
   const rate = ((p2.pvEnc || 0) - (p1.pvEnc || 0)) / 2; console.log('Vorschaubilder je s:', rate, '· Zeit je Bild', p2.pvEncMs, 'ms · ausgelassen', p2.pvDrop);
   ok(rate >= 30, 'Regie-Vorschau schafft 4 Quellen auch auf WARP (≥ 30 Bilder/s, ist ' + rate + ')');
+  // 2.8.5 (Fable N2): Takt-Schleife hängt 6 s – der Steuerkanal muss trotzdem sofort antworten und den Notbetrieb melden
+  { await call({ c: 'ovl', layer: 0, src: -1, sec: 0 }); await call({ c: 'pvset', l: [] }); await sleep(500); const before = await call({ c: 'outs' });
+    await call({ c: 'hang', ms: 6000 }); await sleep(1500); let worst = 0, okN = 0, not = false;
+    for (let k = 0; k < 10; k++) { const t0 = Date.now(); const [o1, s1] = await Promise.all([call({ c: 'outs' }), call({ c: 'stats' })]); const dt = Date.now() - t0; worst = Math.max(worst, dt); if (o1.ok && s1.ok && Array.isArray(o1.list)) okN++; if (o1.notbetrieb || s1.notbetrieb) not = true; await sleep(150); }
+    console.log('Hänger: schlechteste Antwortzeit', worst, 'ms · Antworten', okN, '/ 10 · Notbetrieb gemeldet', not);
+    ok(okN === 10 && worst < 500, '„outs“ und „stats“ antworten während des Hängers (längstens ' + worst + ' ms)');
+    ok(not, 'Notbetrieb steht während des Hängers in der Antwort');
+    ok(JSON.stringify((before.list || []).map(o => o.win)) !== undefined, 'Liste vor dem Hänger lesbar');
+    await sleep(5500); const aft = await call({ c: 'stats' }); ok(aft.ok && !aft.notbetrieb, 'nach dem Hänger läuft der Takt wieder, Notbetrieb beendet'); }
   await call({ c: 'quit' }).catch(() => {}); try { eng.kill(); } catch (e) {}
   console.log(fails ? `\n${fails} Fehler` : '\nAlles OK'); process.exit(fails ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

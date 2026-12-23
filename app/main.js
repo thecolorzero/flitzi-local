@@ -320,7 +320,20 @@ function engsRead() { const f = ENGS_FILE(); for (const x of [f, f + '.bak']) { 
 function engsSave() { clearTimeout(engsT); engsT = setTimeout(async () => { await engsWant(); try {
   const o = ENGS.fmt ? { fmt: ENGS.fmt, inputs: [...ENGS.inputs], indl: [...ENGS.indl], lut: [...ENGS.lut], wins: [...ENGS.wins], dls: [...ENGS.dls], pgm: ENGS.pgm, pvw: ENGS.pvw, pl: [...ENGS.pl], ovl: ENGS.ovl, gfx: GFX.cfg || null } : { fmt: null };
   engsWrite(o); } catch (e) {} }, 400); }
-async function engsAuto() { let o = null; o = engsRead(); if (!o) return; if (!o || !o.fmt || !engExe() || (ENG.sock && !ENG.idle)) return;
+/* 2.8.5 (Fable N8): Der Maschinen-Zustand trägt die App-Version, die ihn geschrieben hat. Fehlt sie (Datei von Hand geändert, sehr alte Fassung,
+   halb geschriebene Datei), die vorige Fassung (.bak) hat aber eine, dann im Log warnen und anbieten, die .bak zu nehmen. Der Start wartet nicht auf die Antwort. */
+let ENGS_BAKASK = false;
+function engsBakCheck(o) { try { if (!o || o.app || ENGS_BAKASK) return; const f = ENGS_FILE(); let b = null; try { b = JSON.parse(fs.readFileSync(f + '.bak', 'utf8')); } catch (e) {} if (!b || typeof b !== 'object' || !b.app) return; ENGS_BAKASK = true;
+    const keep = f + '.bak-v' + String(b.app).replace(/[^0-9a-z.]/gi, '') + '.json'; fs.copyFileSync(f + '.bak', keep);   /* sichern: das nächste Speichern überschreibt die .bak */
+    const cnt = z => ((z.dls || []).length + (z.wins || []).length) + ' Ausgänge, ' + (z.inputs || []).length + ' Eingänge';
+    log('WARNUNG: Maschinen-Zustand ohne Versionsangabe (' + cnt(o) + '). Die vorige Fassung (.bak) stammt von Version ' + b.app + ' (' + cnt(b) + ') – sie lässt sich wiederherstellen.');
+    engEvent({ t: 'warn', text: 'Die gespeicherte Einrichtung der Videomaschine hat keine Versionsangabe. Es gibt eine vorige Fassung von Version ' + b.app + '.' });
+    const ask = () => { if (!mainWin || mainWin.isDestroyed()) return; dialog.showMessageBox(mainWin, { type: 'warning', title: 'Einrichtung der Videomaschine', noLink: true, buttons: ['Vorige Fassung nehmen und neu starten', 'So lassen'], defaultId: 1, cancelId: 1,
+      message: 'Die gespeicherte Einrichtung hat keine Versionsangabe.', detail: 'Jetzt geladen: ' + cnt(o) + '.\nVorige Fassung (Version ' + b.app + '): ' + cnt(b) + '.\n\nNimmst du die vorige Fassung, bleibt die jetzige als Kopie daneben liegen (…ohne-version.json). Flitzi startet danach neu.' }).then(r => {
+        if (r.response !== 0) { log('Maschinen-Zustand: jetzige Fassung behalten (Antwort im Dialog)'); return; }
+        try { fs.copyFileSync(f, f + '.ohne-version.json'); fs.copyFileSync(keep, f); try { fs.copyFileSync(keep, f + '.bak'); } catch (e) {} log('Maschinen-Zustand: vorige Fassung (.bak, Version ' + b.app + ') wiederhergestellt – Neustart'); app.relaunch(); app.quit(); } catch (e) { log('Maschinen-Zustand: .bak ließ sich nicht übernehmen: ' + e.message); } }).catch(() => {}); };
+    if (mainWin) setTimeout(ask, 2500); else app.once('browser-window-created', () => setTimeout(ask, 4000)); } catch (e) {} }
+async function engsAuto() { let o = null; o = engsRead(); if (!o) return; engsBakCheck(o); if (!o || !o.fmt || !engExe() || (ENG.sock && !ENG.idle)) return;
   ENGS.fmt = o.fmt; for (const i of o.inputs || []) ENGS.inputs.add(i); for (const [k, v] of o.indl || []) ENGS.indl.set(k, v); for (const [k, v] of o.lut || []) ENGS.lut.set(k, v);
   for (const [k, v] of o.wins || []) ENGS.wins.set(k, v); for (const [k, v] of o.dls || []) ENGS.dls.set(k, v); ENGS.pgm = o.pgm; ENGS.pvw = o.pvw; for (const [k, v] of o.pl || []) ENGS.pl.set(k, v); ENGS.ovl = o.ovl || {}; if (o.gfx) GFX.cfg = o.gfx;
   log('Start: Einrichtung der Videomaschine wird wiederhergestellt (Format, Eingänge, Ausgänge)'); try { await engStart(); ENG.idle = false; if (!ENG.adopted) await engRestore(); engEvent({ t: 'restart', n: 0, restored: true, auto: true }); } catch (e) { log('Videomaschine Autostart: ' + e.message); } }

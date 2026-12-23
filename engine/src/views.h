@@ -339,23 +339,37 @@ static void viewsRecord() {   // im Bildtakt: neues Bild hochladen, dann in Proj
 /* ---------- Vorschaubilder für die Regie (JPEG) ---------- */
 struct PvSlot { int which = -1, w = 0, h = 0, div = 2, phase = 0; Tex tex; int srv = -1; ID3D12Resource* rb[FRAMES] = {}; UINT64 fv[FRAMES] = {}; UINT pitch = 0; bool on = false; };
 static PvSlot gPv[PV_N]; static uint64_t gPvFrame = 0;
-struct PvJob { int which, w, h; uint64_t sq = 0; std::vector<uint8_t> px; };   // sq: Reihenfolge – ein älteres Bild geht nie nach einem neueren raus
+struct PvJob { int which, w, h; uint64_t sq = 0; std::vector<uint8_t> px; int slot = -1; };
+/* 2.8.6 (Fable R11-3): Zähler je bestelltem Vorschaubild (Platz in der pvset-Liste), nur steigend, bei jeder neuen Bestellung auf 0:
+   Rec = im Bildtakt abgegriffen · NoBuf = kein freier Lesepuffer · Enc = als JPEG fertig · DropQ = vor dem JPEG durch ein neueres ersetzt ·
+   Sent = an die App geschrieben · DropP = vor dem Schreiben verworfen (App nimmt nichts ab). gPvBlock…: längste Zeit, die ein Schreiben
+   in die Bild-Pipe gedauert hat (Now = seit der letzten stats-Abfrage). */
+static std::atomic<uint64_t> gPvCRec[PV_N], gPvCNoBuf[PV_N], gPvCEnc[PV_N], gPvCDropQ[PV_N], gPvCSent[PV_N], gPvCDropP[PV_N]; static double gPvWant[PV_N] = {};
+static std::atomic<int64_t> gPvBlockNow{0}, gPvBlockMax{0}; static std::atomic<uint64_t> gPvBlockN{0}, gPvPipeDrop{0};
+struct PvOut { int slot = -1, which = 0, w = 0; std::vector<uint8_t> b; };   // sq: Reihenfolge – ein älteres Bild geht nie nach einem neueren raus
 static std::mutex gPvM; static std::condition_variable gPvCv; static std::deque<PvJob> gPvQ;
 /* Regie-Monitore über eine eigene Bild-Pipe (Architektur B): JPEG binär, ohne Base64 und ohne den Steuerkanal zu belegen.
    Kopf 16 Byte: "FZP1", Quelle (int32), laufende Nummer (uint32), Länge (uint32), danach das JPEG. */
-static std::mutex gPvPM; static std::condition_variable gPvPCv; static std::deque<std::vector<uint8_t>> gPvPQ; static std::atomic<bool> gPvPipeConn{false}; static std::atomic<bool> gPvJsonWanted{false}; static uint32_t gPvPSeq = 0;
+static std::mutex gPvPM; static std::condition_variable gPvPCv; static std::deque<PvOut> gPvPQ; static std::atomic<bool> gPvPipeConn{false}; static std::atomic<bool> gPvJsonWanted{false}; static uint32_t gPvPSeq = 0;
 static std::map<int64_t, uint64_t> gPvLastSq;   // je Quelle und Größe: zuletzt verschicktes Bild (drei JPEG-Fäden dürfen nicht überholen)
-static void pvPipePush(int which, const std::vector<uint8_t>& jpg) { if (!gPvPipeConn) return; std::vector<uint8_t> b(16 + jpg.size()); memcpy(b.data(), "FZP1", 4); int32_t w = which; uint32_t n = (uint32_t)jpg.size();
+static void pvPipePush(int which, const std::vector<uint8_t>& jpg, int slot = -1, int pw = 0) { if (!gPvPipeConn) return; PvOut o; o.slot = slot; o.which = which; o.w = pw; std::vector<uint8_t>& b = o.b; b.resize(16 + jpg.size()); memcpy(b.data(), "FZP1", 4); int32_t w = which; uint32_t n = (uint32_t)jpg.size();
   memcpy(b.data() + 4, &w, 4); memcpy(b.data() + 12, &n, 4); memcpy(b.data() + 16, jpg.data(), jpg.size());
-  std::lock_guard<std::mutex> l(gPvPM); { uint32_t sq = ++gPvPSeq; memcpy(b.data() + 8, &sq, 4); } while (gPvPQ.size() > 12) gPvPQ.pop_front(); gPvPQ.push_back(std::move(b)); gPvPCv.notify_one(); }
+  std::lock_guard<std::mutex> l(gPvPM); { uint32_t sq = ++gPvPSeq; memcpy(b.data() + 8, &sq, 4); }
+  /* 2.8.6 (Fable R11-3): Wartet von dieser Quelle noch ein Bild (App nimmt gerade nichts ab), wird es durch das neue ersetzt. Vorher lief nach
+     einer Blockade erst der ganze Stau alter Bilder durch – die Vorschau hing sichtbar nach. */
+  for (auto& q : gPvPQ) if (q.which == which && q.w == pw) { if (q.slot >= 0 && q.slot < PV_N) gPvCDropP[q.slot]++; gPvPipeDrop++; q = std::move(o); gPvPCv.notify_one(); return; }
+  while (gPvPQ.size() > 32) { const int s = gPvPQ.front().slot; if (s >= 0 && s < PV_N) gPvCDropP[s]++; gPvPipeDrop++; gPvPQ.pop_front(); } gPvPQ.push_back(std::move(o)); gPvPCv.notify_one(); }
 static void pvPipe(std::wstring name) {
   while (gRun) {
     HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 21, 1 << 12, 0, nullptr);
     if (p == INVALID_HANDLE_VALUE) { Sleep(200); continue; }
     if (!ConnectNamedPipe(p, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) { CloseHandle(p); Sleep(100); continue; }
     { std::lock_guard<std::mutex> l(gPvPM); gPvPQ.clear(); } gPvPipeConn = true; gPvJsonWanted = false; logf("Bild-Pipe der Regie-Monitore verbunden");
-    while (gRun) { std::vector<uint8_t> b; { std::unique_lock<std::mutex> l(gPvPM); gPvPCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gPvPQ.empty() || !gRun; }); if (gPvPQ.empty()) continue; b = std::move(gPvPQ.front()); gPvPQ.pop_front(); }
-      DWORD wr = 0; if (!WriteFile(p, b.data(), (DWORD)b.size(), &wr, nullptr)) break; }
+    while (gRun) { PvOut o; { std::unique_lock<std::mutex> l(gPvPM); gPvPCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gPvPQ.empty() || !gRun; }); if (gPvPQ.empty()) continue; o = std::move(gPvPQ.front()); gPvPQ.pop_front(); }
+      const double t0 = qnow(); const uint64_t d0 = gPvPipeDrop.load(); DWORD wr = 0; if (!WriteFile(p, o.b.data(), (DWORD)o.b.size(), &wr, nullptr)) break; if (o.slot >= 0 && o.slot < PV_N) gPvCSent[o.slot]++;
+      /* R11-3: Blockade messen – schreibt die Maschine länger als 100 ms an einem Bild, nimmt die App gerade nichts ab (ihr Hauptprozess ist beschäftigt) */
+      const int64_t us = (int64_t)((qnow() - t0) * 1e6); { int64_t m = gPvBlockNow.load(); while (us > m && !gPvBlockNow.compare_exchange_weak(m, us)) {} m = gPvBlockMax.load(); while (us > m && !gPvBlockMax.compare_exchange_weak(m, us)) {} }
+      if (us > 100000) { gPvBlockN++; static double lastL = 0; if (qnow() - lastL > 2) { lastL = qnow(); logf("Regie-Vorschau: die App hat %.0f ms kein Vorschaubild abgenommen (Bild-Pipe voll, ihr Hauptprozess war beschäftigt) – dabei %llu ältere Bilder durch neuere ersetzt", us / 1000.0, (unsigned long long)(gPvPipeDrop.load() - d0)); } } }
     gPvPipeConn = false; logf("Bild-Pipe der Regie-Monitore getrennt"); DisconnectNamedPipe(p); CloseHandle(p); } }
 struct PvPic { uint64_t seq = 0; std::string b64; }; static std::map<int, PvPic> gPvOut; static std::mutex gPvOutM; static uint64_t gPvSeq = 0; static std::atomic<bool> gPvThread{false};
 
@@ -365,17 +379,17 @@ static std::atomic<uint64_t> gPvEnc{0}, gPvDrop{0}, gPvEncUs{0};
 static void pvThreadStart() {
   if (gPvThread.exchange(true)) return;
   for (int t = 0; t < 3; t++) std::thread([] { CoInitializeEx(nullptr, COINIT_MULTITHREADED); while (gRun) { PvJob J; { std::unique_lock<std::mutex> l(gPvM); gPvCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gPvQ.empty() || !gRun; }); if (gPvQ.empty()) continue; J = std::move(gPvQ.front()); gPvQ.pop_front(); }
-      const double t0 = qnow(); std::vector<uint8_t> jpg; if (!wicJpeg(J.px.data(), J.w, J.h, 0.82f, jpg)) continue; gPvEnc++; gPvEncUs = (uint64_t)((qnow() - t0) * 1e6);
-      { std::lock_guard<std::mutex> l(gPvM); uint64_t& L = gPvLastSq[(int64_t)J.which * 8192 + J.w]; if (J.sq <= L) { gPvDrop++; continue; } L = J.sq; pvPipePush(J.which, jpg); }   /* 2.8.3 (Fable B14): prüfen und einreihen unter derselben Sperre */
+      const double t0 = qnow(); std::vector<uint8_t> jpg; if (!wicJpeg(J.px.data(), J.w, J.h, 0.82f, jpg)) continue; gPvEnc++; gPvEncUs = (uint64_t)((qnow() - t0) * 1e6); if (J.slot >= 0 && J.slot < PV_N) gPvCEnc[J.slot]++;
+      { std::lock_guard<std::mutex> l(gPvM); uint64_t& L = gPvLastSq[(int64_t)J.which * 8192 + J.w]; if (J.sq <= L) { gPvDrop++; if (J.slot >= 0 && J.slot < PV_N) gPvCDropQ[J.slot]++; continue; } L = J.sq; pvPipePush(J.which, jpg, J.slot, J.w); }   /* 2.8.3 (Fable B14): prüfen und einreihen unter derselben Sperre */
       if (gPvPipeConn && !gPvJsonWanted) continue;   // eigene Bild-Pipe: kein Base64 über den Steuerkanal
       std::string s; b64(jpg.data(), jpg.size(), s);
       std::lock_guard<std::mutex> l(gPvOutM); PvPic& P = gPvOut[J.which]; P.seq = ++gPvSeq; P.b64.swap(s); } }).detach(); }
 
 static std::string pvSet(const JObj& o) {   // {"c":"pvset","l":[which, Bilder/s, groß(0/1), …]} – ersetzt die Liste
   auto it = o.find("l"); std::vector<double> L = it != o.end() ? it->second.a : std::vector<double>();
-  post([L] { for (auto& S : gPv) S.on = false; int n = 0;
+  post([L] { for (auto& S : gPv) S.on = false; int n = 0; for (int k = 0; k < PV_N; k++) { gPvCRec[k] = 0; gPvCNoBuf[k] = 0; gPvCEnc[k] = 0; gPvCDropQ[k] = 0; gPvCSent[k] = 0; gPvCDropP[k] = 0; gPvWant[k] = 0; }
     for (size_t i = 0; i + 2 < L.size() && n < PV_N; i += 3, n++) { PvSlot& S = gPv[n]; int w = L[i + 2] != 0 ? 640 : 320, h = w * 9 / 16; double fps = std::max(1.0, std::min(25.0, L[i + 1]));
-      S.which = (int)L[i]; S.div = std::max(1, (int)std::lround((double)gFpsN / gFpsD / fps)); S.phase = n % S.div; S.on = true;
+      S.which = (int)L[i]; S.div = std::max(1, (int)std::lround((double)gFpsN / gFpsD / fps)); S.phase = n % S.div; S.on = true; gPvWant[n] = (double)gFpsN / gFpsD / S.div;
       if (S.w != w || S.h != h || !S.tex.r) { for (int f = 0; f < FRAMES; f++) { if (S.fv[f]) waitFence(fenceVal); relLater(S.rb[f]); S.rb[f] = nullptr; S.fv[f] = 0; } if (S.srv < 0) S.srv = srvAlloc(); if (S.srv < 0) { S.on = false; continue; }
         S.w = w; S.h = h; if (!mkTex(S.tex, w, h, S.srv, RTV_PV0 + n, D3D12_RESOURCE_STATE_RENDER_TARGET)) { S.on = false; continue; } S.pitch = ((UINT)w * 4 + 255) & ~255u;
         for (int f = 0; f < FRAMES; f++) { D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)S.pitch * h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -391,7 +405,7 @@ static std::string pvGet(const JObj& o) {   // {"c":"pv","since":Nummer} → all
 static void pvRecord() {   // im Bildtakt: fällige Quellen klein zeichnen und in einen freien Lesepuffer kopieren
   gPvFrame++; const float black[4] = {0, 0, 0, 1};
   for (int n = 0; n < PV_N; n++) { PvSlot& S = gPv[n]; if (!S.on || !S.tex.r || (gPvFrame % S.div) != (uint64_t)S.phase) continue;
-    int k = -1; for (int f = 0; f < FRAMES; f++) if (!S.fv[f] && S.rb[f]) { k = f; break; } if (k < 0) continue;
+    int k = -1; for (int f = 0; f < FRAMES; f++) if (!S.fv[f] && S.rb[f]) { k = f; break; } if (k < 0) { gPvCNoBuf[n]++; continue; } gPvCRec[n]++;
     barrier(S.tex.r, S.tex.st, D3D12_RESOURCE_STATE_RENDER_TARGET); cl->ClearRenderTargetView(rtv(RTV_PV0 + n), black, 0, nullptr);
     if (S.which == -1 || S.which == -2) draw(rtv(RTV_PV0 + n), S.w, S.h, (S.which == -2 ? pvw : pgm).srv, psoTexNoBlend, 0, 0, 1, 1, 1, -1, 0); else drawSrc(S.tex, S.which, 1, -1);
     barrier(S.tex.r, S.tex.st, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -402,10 +416,13 @@ static void pvRecord() {   // im Bildtakt: fällige Quellen klein zeichnen und i
 static void pvAfterSignal(UINT64 v) { for (auto& S : gPv) for (int f = 0; f < FRAMES; f++) if (S.fv[f] == UINT64_MAX) S.fv[f] = v; }
 static void pvCheck() {   // fertige Lesepuffer an den JPEG-Faden geben
   const UINT64 done = fence->GetCompletedValue();
-  for (auto& S : gPv) for (int f = 0; f < FRAMES; f++) { if (!S.fv[f] || S.fv[f] == UINT64_MAX || S.fv[f] > done || !S.rb[f]) continue; S.fv[f] = 0; if (!S.on) continue;
+  for (int sn = 0; sn < PV_N; sn++) { PvSlot& S = gPv[sn]; for (int f = 0; f < FRAMES; f++) { if (!S.fv[f] || S.fv[f] == UINT64_MAX || S.fv[f] > done || !S.rb[f]) continue; S.fv[f] = 0; if (!S.on) continue;
     uint8_t* p = nullptr; D3D12_RANGE r = {0, (SIZE_T)S.pitch * S.h}; if (FAILED(S.rb[f]->Map(0, &r, (void**)&p)) || !p) continue;
-    static uint64_t pvJobSq = 0; PvJob J; J.which = S.which; J.w = S.w; J.h = S.h; J.sq = ++pvJobSq; J.px.resize((size_t)S.w * S.h * 4); for (int y = 0; y < S.h; y++) memcpy(&J.px[(size_t)y * S.w * 4], p + (size_t)y * S.pitch, (size_t)S.w * 4);
+    static uint64_t pvJobSq = 0; PvJob J; J.which = S.which; J.w = S.w; J.h = S.h; J.slot = sn; J.sq = ++pvJobSq; J.px.resize((size_t)S.w * S.h * 4); for (int y = 0; y < S.h; y++) memcpy(&J.px[(size_t)y * S.w * 4], p + (size_t)y * S.pitch, (size_t)S.w * 4);
     D3D12_RANGE none = {0, 0}; S.rb[f]->Unmap(0, &none);
-    { std::lock_guard<std::mutex> l(gPvM); bool rp = false; for (auto& q : gPvQ) if (q.which == J.which && q.w == J.w && q.h == J.h) { q = std::move(J); rp = true; gPvDrop++; break; }   // gleiche Quelle wartet noch: durch das neue Bild ersetzen
-      if (!rp) { while (gPvQ.size() > 24) { gPvQ.pop_front(); gPvDrop++; } gPvQ.push_back(std::move(J)); } } gPvCv.notify_one(); }
+    { std::lock_guard<std::mutex> l(gPvM); bool rp = false; for (auto& q : gPvQ) if (q.which == J.which && q.w == J.w && q.h == J.h) { if (q.slot >= 0 && q.slot < PV_N) gPvCDropQ[q.slot]++; q = std::move(J); rp = true; gPvDrop++; break; }   // gleiche Quelle wartet noch: durch das neue Bild ersetzen
+      if (!rp) { while (gPvQ.size() > 24) { gPvQ.pop_front(); gPvDrop++; } gPvQ.push_back(std::move(J)); } } gPvCv.notify_one(); } }
 }
+/* R11-3: stats – je bestelltem Vorschaubild Soll und Zähler */
+static std::string pvStatJson() { std::string a = "["; bool f = true; for (int n = 0; n < PV_N; n++) { const PvSlot& S = gPv[n]; if (!S.on) continue; if (!f) a += ","; f = false;
+    a += JW().n("src", S.which).n("w", S.w).n("soll", gPvWant[n]).n("rec", (double)gPvCRec[n].load()).n("noBuf", (double)gPvCNoBuf[n].load()).n("enc", (double)gPvCEnc[n].load()).n("dropQ", (double)gPvCDropQ[n].load()).n("sent", (double)gPvCSent[n].load()).n("dropP", (double)gPvCDropP[n].load()).done(); } return a + "]"; }

@@ -581,13 +581,18 @@ const PVP = { sock: null, subs: new Set(), n: 0 };
 ipcMain.on('fz-pvsub', (e, on) => { const wc = e.sender; if (on) { if (!PVP.subs.has(wc)) wc.once('destroyed', () => PVP.subs.delete(wc)); PVP.subs.add(wc); } else PVP.subs.delete(wc); pvpTick(); });
 function pvpTick() { const want = !!ENG.sock && PVP.subs.size > 0;
   if (!want) { if (PVP.sock) { try { PVP.sock.destroy(); } catch (e) {} PVP.sock = null; } return; } if (PVP.sock) return;
-  const s = require('net').connect('\\\\.\\pipe\\' + ENG_PIPE + '-pv'); PVP.sock = s; let buf = Buffer.alloc(0);
-  s.on('data', d => { buf = buf.length ? Buffer.concat([buf, d]) : d;
+  const s = require('net').connect('\\\\.\\pipe\\' + ENG_PIPE + '-pv'); PVP.sock = s; PVP.last = 0; let buf = Buffer.alloc(0);
+  s.on('data', d => { buf = buf.length ? Buffer.concat([buf, d]) : d; { const tn = Date.now(); if (PVP.last && tn - PVP.last > 400) { PVP.gapN = (PVP.gapN || 0) + 1; if (tn - (PVP.gapLog || 0) > 5000) { PVP.gapLog = tn; log('Regie-Vorschau: ' + (tn - PVP.last) + ' ms kein Bild über die Bild-Pipe (Hauptprozess zuletzt ' + (PVP.lagMax || 0) + ' ms beschäftigt)'); PVP.lagMax = 0; } } PVP.last = tn; }
     while (buf.length >= 16) { if (buf.toString('ascii', 0, 4) !== 'FZP1') { buf = Buffer.alloc(0); try { s.destroy(); } catch (e) {} return; } const n = buf.readUInt32LE(12); if (buf.length < 16 + n) break;
       const w = buf.readInt32LE(4), sq = buf.readUInt32LE(8), j = Buffer.from(buf.subarray(16, 16 + n)); buf = buf.subarray(16 + n); PVP.n++;
       for (const wc of PVP.subs) { try { if (!wc.isDestroyed()) wc.send('fz-pv', { w, s: sq, j }); } catch (e) {} } } });
   const end = () => { if (PVP.sock === s) PVP.sock = null; }; s.on('error', end); s.on('close', end); }
 setInterval(pvpTick, 1000);
+/* 2.8.6 (Fable R11-3): Blockaden der Regie-Vorschau eingrenzen. Die Vorschaubilder laufen durch den Hauptprozess der App; ist er beschäftigt
+   (z. B. mit einem gleichzeitigen Aufruf, der wartet), stauen sie sich. Gemessen wird, wie viel später als geplant ein 50-ms-Wecker kommt.
+   Ab 250 ms eine Log-Zeile mit Uhrzeit (höchstens alle 5 s). */
+{ let t = Date.now(); setInterval(() => { const n = Date.now(), lag = n - t - 50; t = n; if (lag > (PVP.lagMax || 0)) PVP.lagMax = lag;
+    if (lag > 250 && PVP.subs.size && n - (PVP.lagLog || 0) > 5000) { PVP.lagLog = n; log('Regie-Vorschau: Hauptprozess der App war ' + lag + ' ms beschäftigt – so lange kam kein Vorschaubild im Fenster an'); } }, 50); }
 const ASRG = require('./asrgpu')({ app, log, svcStart, svcStop, winq, gpu: () => GPU });   // Spracherkennung auf der Grafikkarte (Dienst unter dem Kern)
 ipcMain.handle('fz-asrg', async (e, c) => { c = c || {}; if (c.c === 'install') return ASRG.install(); if (c.c === 'stop') { ASRG.stop(); return { ok: true }; }
   if (c.c === 'start') { if (!(await ASRG.up())) return Object.assign(ASRG.status(), { ok: false }); const r = ASRG.start(e.sender, c); asrTap(); return r; } return ASRG.status(); });

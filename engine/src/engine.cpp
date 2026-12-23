@@ -1242,6 +1242,7 @@ static void histRecord() {   // Programmbild in den Ring (nach compose), danach 
 }
 
 /* ---------- Takt-Schleife ---------- */
+static std::wstring w8(const std::string& s);   /* steht weiter unten (views.h) */
 /* 2.8.5 (Fable N2): Momentaufnahme der Ausgänge – nur aus der Takt-Schleife aufrufen */
 static int gSnapWins() { std::lock_guard<std::mutex> l(gSnapM); return gSnap.nWins; }
 static void snapUpdate() { LoopSnap S; std::string a = "["; bool f = true;

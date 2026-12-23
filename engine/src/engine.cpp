@@ -507,6 +507,7 @@ static std::atomic<double> gBeatDummy{0}; static std::atomic<bool> gNot{false}; 
 /* 2.8.1 Polster: Vor einem Umbau, der Windows/Treiber kurz festhalten kann (Bildschirmmodus, Monitor-Fenster, SDI-Ausgang freigeben, Format),
    legen die Zubringer aller SDI-Ausgänge vorab Wiederholungen des letzten Bildes (Ton still) auf die Karte. Die Karte läuft dadurch nie leer
    und muss nicht neu einrasten – schlimmstenfalls steht das Bild einen Moment. */
+static std::mutex gDlClM; static std::set<int> gDlClosing;   // SDI-Anschlüsse, die gerade im Hintergrund freigegeben werden
 static std::atomic<double> gBraceUntil{0}; static std::atomic<uint64_t> gBraceN{0};
 static void brace(const char* why, double sec = 0.6) { gBraceUntil = qnow() + sec; gBraceN++; logf("Polster für SDI: %s", why); Sleep(30); }   // kurz warten: Zubringer füllen auf
 static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
@@ -657,7 +658,6 @@ static void dlClose(DlOut* O) { if (O->fth.joinable()) { O->fstop = true; Releas
 /* 2.8.1: SDI-Ausgang freigeben, ohne den Takt anzuhalten. Die Takt-Schleife nimmt ihn nur aus der Liste; Karte anhalten (das kann im Treiber
    dauern und andere Anschlüsse derselben Karte kurz festhalten) passiert in einem eigenen Faden, die Puffer gibt die Schleife später frei,
    wenn die Grafikkarte sicher fertig ist. */
-static std::mutex gDlClM; static std::set<int> gDlClosing;
 static void dlCloseAsync(DlOut* O) {
   doutFree(O->dly); const UINT64 fv = fenceVal + 1; { std::lock_guard<std::mutex> l(gDlClM); gDlClosing.insert(O->dev); }
   std::thread([O, fv] {

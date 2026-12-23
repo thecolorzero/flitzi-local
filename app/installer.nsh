@@ -51,3 +51,36 @@
   !insertmacro fzRulesDel
   !insertmacro fzRulesOld
 !macroend
+
+; 2.8.6 (Runde 11): Installer machte weiter, obwohl Flitzi noch lief („Weiter“ gedrückt).
+; Jetzt: Erst weiter, wenn kein Flitzi-Prozess mehr läuft. Knopf „Flitzi jetzt beenden“ (OK), sonst Abbruch.
+; Ersetzt die Standard-Prüfung von electron-builder (die nur fragt, aber nicht nachprüft).
+!macro customCheckAppRunning
+  StrCpy $R8 0
+  fzChkLoop:
+    nsExec::ExecToStack `powershell -NoProfile -NonInteractive -Command "@(Get-Process -Name 'Flitzi Local','flitzi-engine','flitzi-local' -ErrorAction SilentlyContinue).Count"`
+    Pop $R0
+    Pop $R1
+    IntOp $R2 $R1 + 0
+    IntCmp $R2 0 fzChkDone fzChkDone 0
+    IntOp $R8 $R8 + 1
+    IntCmp $R8 4 fzChkFail 0 fzChkFail
+    IfSilent fzChkKill
+    IntCmp $R8 1 0 fzChkKill fzChkKill
+    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Flitzi Local läuft noch.$\r$\n$\r$\nLäuft gerade eine Sendung? Beenden stoppt alle Ausgänge (SDI, Monitore, Stream, Aufnahme).$\r$\n$\r$\nOK = Flitzi jetzt beenden und weiter installieren$\r$\nAbbrechen = Installation abbrechen" IDOK fzChkKill
+    Quit
+  fzChkKill:
+    DetailPrint "Flitzi wird beendet …"
+    nsExec::Exec 'taskkill /F /T /IM "Flitzi Local.exe"'
+    Pop $R0
+    nsExec::Exec 'taskkill /F /T /IM flitzi-engine.exe'
+    Pop $R0
+    nsExec::Exec 'taskkill /F /T /IM flitzi-local.exe'
+    Pop $R0
+    Sleep 2500
+    Goto fzChkLoop
+  fzChkFail:
+    MessageBox MB_OK|MB_ICONSTOP "Flitzi Local ließ sich nicht beenden. Bitte den Rechner neu starten und die Installation dann noch einmal starten."
+    Quit
+  fzChkDone:
+!macroend

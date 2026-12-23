@@ -36,6 +36,15 @@ function wav(file, sec, hz, db, silence) {   // 48 kHz Stereo 16 Bit, vorne Stil
   await call({ c: 'jcfg', slot: 0, mode: 0, end: 0 }); await call({ c: 'jplay', slot: 0 }); await sleep(300); await call({ c: 'jstop' }); await sleep(200);
   J = await slot(0); ok(!J.play, 'Alle stopp'); await sleep(1500); L = await lvl(); ok(L < -45, 'Danach still (' + L + ', Anzeige fällt langsam ab)');
   await call({ c: 'jvol', mute: 1 }); await call({ c: 'jplay', slot: 0 }); await sleep(1500); L = await lvl(); ok(L < -60, 'Jingle-Kanal stumm (' + L + ')'); await call({ c: 'jstop' }); await call({ c: 'jvol', mute: 0 });
+  // 2.8.6: „PGM-Ton leiser, solange ein Jingle läuft“ – der Testton (Farbbalken) muss gedrückt werden, die Jingle-Palette nicht
+  await call({ c: 'audio', tone: true }); await sleep(800); const others = async () => { const S = await call({ c: 'mixstate' }); return (S.chans || []).filter(x => x.src !== 5000 && x.lvl > -60); };
+  let O = await others(); ok(O.length > 0, 'Anderer Kanal mit Pegel für den Ducking-Test (' + O.map(x => x.src).join(',') + ')');
+  await call({ c: 'jcfg', slot: 0, mode: 0, end: 0, fout: 0.2 }); await call({ c: 'jvol', duck: 1, duckDb: -12 }); await call({ c: 'jplay', slot: 0 }); await sleep(900);
+  O = await others(); let S5 = ((await call({ c: 'mixstate' })).chans || []).find(x => x.src === 5000) || {};
+  ok(O.length && O.every(x => x.duck < -8), 'Jingle läuft: anderer Ton gedrückt (' + O.map(x => x.duck).join(',') + ' dB)'); ok(!(S5.duck < -1), 'Jingle selbst wird nicht gedrückt (' + S5.duck + ')');
+  const JS = await call({ c: 'jstate' }); ok(JS.duck === true && JS.duckDb === -12 && JS.ducking === true, 'jstate meldet Ducking an');
+  await call({ c: 'jstop' }); await sleep(1800); O = ((await call({ c: 'mixstate' })).chans || []).filter(x => x.src !== 5000 && x.lvl > -60); ok(O.length && O.every(x => x.duck > -2), 'Nach dem Jingle wieder voll (' + O.map(x => x.duck).join(',') + ')');
+  await call({ c: 'jvol', duck: 0 }); await call({ c: 'jplay', slot: 0 }); await sleep(900); O = await others(); ok(O.every(x => x.duck > -2), 'Schalter aus: kein Ducking'); await call({ c: 'jstop' }); await call({ c: 'audio', tone: false });
   const bad = await call({ c: 'jload', slot: 2, file: path.join(TMP, 'gibt-es-nicht.wav') }); await sleep(800); ok((await slot(2)).state === 'Fehler', 'Fehlende Datei meldet Fehler');
   ok((await call({ c: 'hello' })).ok, 'Maschine läuft');
   aud.destroy(); await call({ c: 'quit' }); await sleep(600); try { eng.kill(); } catch (e) {}

@@ -6,6 +6,7 @@
 #include "dsp.h"
 static const int MIX_G = 4, MIX_A = 4, BUS_G0 = 9001, BUS_A0 = 9101;   // Ziele für Ducking: Gruppen 9001–9004, Aux 9101–9104
 /* Kanal: Eingangsstufe (Trim, Phase, Mono/Stereo) → Kanalzug → Pan → Fader. vca/mgMute kommen von VCA und Mute-Gruppen der Oberfläche. */
+static std::atomic<bool> gJinDuckOn{false}, gJinPlaying{false}; static std::atomic<float> gJinDuckDb{-12.f};   // Jingle-Ducking (2.8.6)
 struct ChanCfg { fzdsp::StripCfg fx; int group = -1; float send[MIX_A] = {-90, -90, -90, -90}; bool pre[MIX_A] = {}; std::string name; int ver = 0;
   float trim = 0; bool phase = false; int mode = 0; float pan = 0; float vca = 0; bool mgMute = false; bool am = false; };   // am: im Automix (Dugan-Prinzip)   // mode: 0 Stereo, 1 Mono (L+R), 2 nur links, 3 nur rechts
 /* Aux: normale Mischung aus Sends oder N-1 (alles außer einer Quelle). n1mode 0 = wie Sendung (folgt den Fadern), 1 = eigene Mischung aus den Sends.
@@ -84,6 +85,10 @@ static void busFinish(float* M, int N, float masterFader) {
   std::map<int, std::pair<double, double>> tm; auto times = [&](const fzdsp::StripCfg& c) { for (int t : c.duckTargets) { auto& p = tm[t]; p.first = std::max(p.first, c.duckAtk); p.second = std::max(p.second, c.duckRel); } };
   for (auto& kv : gChan) { duckFrom(kv.second.st.cfg, kv.second.st.activity); if (kv.second.st.cfg.duck) times(kv.second.st.cfg); }
   for (int g = 0; g < MIX_G; g++) { duckFrom(gGrp[g].st.cfg, gGrp[g].st.activity); if (gGrp[g].st.cfg.duck) times(gGrp[g].st.cfg); }
+  /* 2.8.6: „PGM-Ton leiser, solange ein Jingle läuft“ – alle Kanalzüge außer der Jingle-Palette (5000) gehen um gJinDuckDb runter,
+     solange ein Jingle hörbar läuft (Einsatz 80 ms, zurück 700 ms). Schalter und Tiefe über jvol {duck, duckDb}. */
+  if (gJinDuckOn.load() && gJinPlaying.load()) { float tg = fzdsp::db2g(gJinDuckDb.load());
+    for (auto& kv : gChan) { if (kv.first == 5000) continue; auto w = want.find(kv.first); if (w == want.end() || tg < w->second) want[kv.first] = tg; auto& p = tm[kv.first]; p.first = std::max(p.first, 80.0); p.second = std::max(p.second, 700.0); } }
   double per = N / fzdsp::SR * 1000.0; auto step = [&](float& cur, int id) { auto w = want.find(id); float tg = w == want.end() ? 1.f : w->second; auto t = tm.find(id); double atk = t != tm.end() ? t->second.first : 150, rel = t != tm.end() ? t->second.second : 600;
     double ms = tg < cur ? atk : rel; double a = std::exp(-per / std::max(1.0, ms)); cur = (float)(tg + (cur - tg) * a); };
   for (auto& kv : gChan) step(kv.second.duck, kv.first); for (int g = 0; g < MIX_G; g++) step(gGrp[g].duck, BUS_G0 + g);

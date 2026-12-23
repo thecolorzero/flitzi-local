@@ -54,11 +54,12 @@ static void jinGo(int k) { Jingle& J = gJin[k]; if (J.state != 2) return;
 /* im Takt: alle laufenden Jingles in den Jingle-Kanal */
 static void jinMix(int N) {
   std::vector<float> t((size_t)N * 2, 0.f); bool any;
-  { std::lock_guard<std::mutex> l(gJinM); any = gJinAny; if (!any) return;
+  { std::lock_guard<std::mutex> l(gJinM); any = gJinAny; if (!any) { gJinPlaying = false; return; }
     for (int k = 0; k < JIN_N; k++) { Jingle& J = gJin[k]; if (!J.play || J.state != 2) continue; size_t e = jinEnd(J), st = jinStart(J); float g = fzdsp::db2g(J.gainDb + (J.normOn ? J.norm : 0));
       for (int i = 0; i < N; i++) { if (J.pos >= e) { if (J.mode == 1 && e > st) J.pos = st; else { J.play = false; break; } }
         if (J.env < J.envT) J.env = std::min(J.envT, J.env + (J.envStep > 0 ? J.envStep : 1.f)); else if (J.env > J.envT) { J.env = std::max(J.envT, J.env - (J.envStep > 0 ? J.envStep : 1.f)); if (J.env <= 0) { J.play = false; break; } }
-        float a = g * J.env; t[2 * i] += J.s[J.pos * 2] * a; t[2 * i + 1] += J.s[J.pos * 2 + 1] * a; J.pos++; } } }
+        float a = g * J.env; t[2 * i] += J.s[J.pos * 2] * a; t[2 * i + 1] += J.s[J.pos * 2 + 1] * a; J.pos++; } }
+    bool pl = false; for (int k = 0; k < JIN_N; k++) if (gJin[k].play && gJin[k].state == 2 && gJin[k].envT > 0) { pl = true; break; } gJinPlaying = pl && !gJinMute && gJinVol > 0; }
   busIn(SRC_JIN, t.data(), N, gJinMute ? 0.f : gJinVol); }
 
 static std::string jinJson(int k, bool wave) { const Jingle& J = gJin[k]; size_t st = jinStart(J), e = jinEnd(J); double pos = J.play ? J.pos / 48000.0 : 0, left = J.play ? (e > J.pos ? (e - J.pos) / 48000.0 : 0) : 0;
@@ -80,7 +81,8 @@ static std::string jinHandle(const std::string& c, const JObj& o) {
     if (jnum(o, "up", 0)) { if (J.mode == 2) jinFade(J, std::max(0.05, J.fout)); return JW().b("ok", true).done(); }   // Taste losgelassen (Modus „solange gedrückt“)
     if (J.state != 2) return JW().b("ok", false).t("error", J.state == 1 ? "lädt noch" : "Platz ist leer").done(); jinGo(k); return JW().b("ok", true).b("play", J.play).done(); }
   if (c == "jstop" || c == "jfade") { double sec = c == "jstop" ? 0 : jnum(o, "ms", -1) / 1000.0; for (int q = 0; q < JIN_N; q++) if (!one || q == k) jinFade(gJin[q], c == "jstop" ? 0 : (sec >= 0 ? sec : std::max(0.3, gJin[q].fout))); return JW().b("ok", true).done(); }
-  if (c == "jvol") { if (o.count("gain")) gJinVol = jnum(o, "gain", 0) <= -89 ? 0.f : fzdsp::db2g(jnum(o, "gain", 0)); if (o.count("mute")) gJinMute = jnum(o, "mute", 0) != 0; return JW().b("ok", true).done(); }
+  if (c == "jvol") { if (o.count("gain")) gJinVol = jnum(o, "gain", 0) <= -89 ? 0.f : fzdsp::db2g(jnum(o, "gain", 0)); if (o.count("mute")) gJinMute = jnum(o, "mute", 0) != 0;
+    if (o.count("duck")) gJinDuckOn = jnum(o, "duck", 0) != 0; if (o.count("duckDb")) gJinDuckDb = (float)std::max(-40.0, std::min(0.0, jnum(o, "duckDb", -12))); return JW().b("ok", true).done(); }
   if (c == "jstate") { bool wv = jnum(o, "wave", 0) != 0; std::string a = "["; bool f = true; for (int q = 0; q < JIN_N; q++) { if (gJin[q].state == 0 && !(one && q == k)) continue; if (one && q != k) continue; if (!f) a += ","; f = false; a += jinJson(q, wv); }
-    return JW().b("ok", true).n("src", SRC_JIN).n("gain", std::lround(fzdsp::g2db(gJinVol) * 10) / 10.0).b("mute", gJinMute).k("slots").raw(a + "]").done(); }
+    return JW().b("ok", true).n("src", SRC_JIN).n("gain", std::lround(fzdsp::g2db(gJinVol) * 10) / 10.0).b("mute", gJinMute).b("duck", gJinDuckOn.load()).n("duckDb", gJinDuckDb.load()).b("ducking", gJinPlaying.load()).k("slots").raw(a + "]").done(); }
   return JW().b("ok", false).t("error", "unbekannt").done(); }

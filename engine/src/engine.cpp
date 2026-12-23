@@ -475,7 +475,7 @@ static std::mutex gInM;
 static Tex pgm, pvw;
 static std::atomic<int> gPgm{SRC_BLACK}, gPvw{SRC_BLACK};
 static int tFrom = SRC_BLACK, tTo = SRC_BLACK, tKind = 0; static double tDur = 0, tT0 = 0; static bool tOn = false;
-struct Win { Crop crop; int id = 0, slot = 0, monitor = 0, which = 0; bool master = false, dead = false; HWND hwnd = nullptr; IDXGISwapChain3* sc = nullptr; IDXGIOutput* out = nullptr; HANDLE wait = nullptr; double lastVb = 0, period = 0; int delay = 0; DOut dly;   /* which: 0 Program, 1 Vorschau, 2 Fill (Grafik), 3 Key (Alpha) */ ID3D12Resource* bb[3] = {}; D3D12_RESOURCE_STATES st[3] = {}; int w = 0, h = 0; UINT lastPC = 0, lastRC = 0; uint64_t glitches = 0; std::wstring modeDev; };   // modeDev: hier hat die Maschine das Format des Monitors gesetzt (beim Schließen zurück)
+struct Win { Crop crop; int id = 0, slot = 0, monitor = 0, which = 0; bool master = false, dead = false; HWND hwnd = nullptr; IDXGISwapChain3* sc = nullptr; IDXGIOutput* out = nullptr; HANDLE wait = nullptr; double lastVb = 0, period = 0; int delay = 0; DOut dly;   /* which: 0 Program, 1 Vorschau, 2 Fill (Grafik), 3 Key (Alpha) */ ID3D12Resource* bb[3] = {}; D3D12_RESOURCE_STATES st[3] = {}; int w = 0, h = 0; UINT lastPC = 0, lastRC = 0; uint64_t glitches = 0; std::wstring modeDev; bool owe = false; uint64_t skipP = 0; };   // modeDev: hier hat die Maschine das Format des Monitors gesetzt (beim Schließen zurück)
 static std::map<int, Win*> gWins; static int gWinId = 0;
 /* Ausgangs-Nummer: beim Wiederherstellen dieselbe wie vorher (die App kennt die Ausgänge unter ihrer Nummer), sonst die nächste freie */
 static bool idUsed(int id);
@@ -504,8 +504,13 @@ static const ABlk* aBlk(int64_t tick);
 /* ---------- Notbetrieb: hängt die Takt-Schleife (Treiber, Grafikkarte), füttert ein eigener Faden die SDI-Ausgänge weiter – Standbild oder Notbild, Ton still ---------- */
 static std::atomic<double> gBeat{0}, gTickT{0}; static bool gClkFb = false; static int* gClkFail = nullptr; static int gWantKind = 0, gWantDev = -1;   // gewählter Taktgeber (1 = SDI-Buchse gWantDev, 2 = Monitor gWantDev); bleibt, auch wenn der Ausgang kurz weg ist   // gTickT: Zeitpunkt des letzten Takts (Bildwechsel des Taktgebers)
 static std::atomic<double> gBeatDummy{0}; static std::atomic<bool> gNot{false}; static std::atomic<uint64_t> gNotN{0}, gNotFr{0}; static std::atomic<int> gNotMode{0};   // 0 Standbild, 1 Notbild, 2 Schwarz
+/* 2.8.1 Polster: Vor einem Umbau, der Windows/Treiber kurz festhalten kann (Bildschirmmodus, Monitor-Fenster, SDI-Ausgang freigeben, Format),
+   legen die Zubringer aller SDI-Ausgänge vorab Wiederholungen des letzten Bildes (Ton still) auf die Karte. Die Karte läuft dadurch nie leer
+   und muss nicht neu einrasten – schlimmstenfalls steht das Bild einen Moment. */
+static std::atomic<double> gBraceUntil{0}; static std::atomic<uint64_t> gBraceN{0};
+static void brace(const char* why, double sec = 0.6) { gBraceUntil = qnow() + sec; gBraceN++; logf("Polster für SDI: %s", why); Sleep(30); }   // kurz warten: Zubringer füllen auf
 static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
-static Tex* srcTex(int which, int delay, DOut& dd) { if (which > SRC_VIEW0 && which <= SRC_VIEW0 + 12) return viewTex(which); if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
+static Tex* srcTex(int which, int delay, DOut& dd) { if (which == SRC_BLACK) return nullptr;   /* 2.8.1: Ausgang „Nichts (aus)“ = schwarz, Signal läuft weiter */ if (which > SRC_VIEW0 && which <= SRC_VIEW0 + 12) return viewTex(which); if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
   if (plIsSrc(which)) return plTex(which);   // 2000+k: Medien-Player direkt
   if (which == 1) return &pvw; if (which == 4) return gClean.r ? &gClean : nullptr; if (which == 2) return gFill.r ? &gFill : nullptr; if (which == 3) return gKey.r ? &gKey : nullptr; if (delay + gCompF <= 0) return &pgm; return dd.ok ? &dd.t : nullptr; }
 
@@ -616,6 +621,7 @@ static std::string dlOpen(DlOut* O) {
   if (O->dev < 0 || O->dev >= (int)gIn.size()) return "Anschluss gibt es nicht";
   if (gIn[O->dev]->open) return "Anschluss ist gerade als Eingang offen";
   if (gIdentRun) return "„Ausgänge erkennen“ läuft noch – in ein paar Sekunden nochmal";
+  { std::lock_guard<std::mutex> l(gDlClM); if (gDlClosing.count(O->dev)) return "Anschluss wird gerade freigegeben – in einer Sekunde nochmal"; }
   if (gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&O->out) != S_OK || !O->out) return "Anschluss kann nicht ausgeben (Desktop Video Setup: als Ausgang einstellen)";
   gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkStatus, (void**)&O->st);
   { IDeckLinkAttributes* at = nullptr; BOOL ok = FALSE; if (gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkAttributes, (void**)&at) == S_OK && at) { at->GetFlag(BMDDeckLinkSupportsClockTimingAdjustment, &ok); at->Release(); }   // Karte kann ihren Ausgabetakt fein nachführen?
@@ -648,6 +654,23 @@ static void dlClose(DlOut* O) { if (O->fth.joinable()) { O->fstop = true; Releas
   for (RbFrame* F : O->rbf) { if (F->rb) { F->rb->Unmap(0, nullptr); F->rb->Release(); } delete F; } O->rbf.clear(); O->lastSent = nullptr; for (auto& x : O->slotF) x = nullptr;
   for (auto& b : O->rb) rel(b); rel(O->uyvy.r); if (O->cfg) { O->cfg->SetInt(bmdDeckLinkConfigClockTimingAdjustment, 0); } rel(O->cfg); O->ppmOk = false; rel(O->st); rel(O->out); if (O->cb) { O->cb->Release(); O->cb = nullptr; } if (O->tick) CloseHandle(O->tick); O->tick = nullptr; if (O->feed) CloseHandle(O->feed); O->feed = nullptr; if (O->pushEv) CloseHandle(O->pushEv); O->pushEv = nullptr;
 }
+/* 2.8.1: SDI-Ausgang freigeben, ohne den Takt anzuhalten. Die Takt-Schleife nimmt ihn nur aus der Liste; Karte anhalten (das kann im Treiber
+   dauern und andere Anschlüsse derselben Karte kurz festhalten) passiert in einem eigenen Faden, die Puffer gibt die Schleife später frei,
+   wenn die Grafikkarte sicher fertig ist. */
+static std::mutex gDlClM; static std::set<int> gDlClosing;
+static void dlCloseAsync(DlOut* O) {
+  doutFree(O->dly); const UINT64 fv = fenceVal + 1; { std::lock_guard<std::mutex> l(gDlClM); gDlClosing.insert(O->dev); }
+  std::thread([O, fv] {
+    if (O->fth.joinable()) { O->fstop = true; if (O->feed) ReleaseSemaphore(O->feed, 1, nullptr); if (O->pushEv) SetEvent(O->pushEv); O->fth.join(); }
+    if (O->out && O->aOn) { O->out->DisableAudioOutput(); O->aOn = false; }
+    if (O->out) { BMDTimeValue t = 0; O->out->StopScheduledPlayback(0, &t, O->scale); O->out->SetScheduledFrameCompletionCallback(nullptr); O->out->DisableVideoOutput(); }
+    { std::lock_guard<std::mutex> l(O->m); for (auto* f : O->free) f->Release(); O->free.clear(); }
+    if (O->cfg) O->cfg->SetInt(bmdDeckLinkConfigClockTimingAdjustment, 0); rel(O->cfg); rel(O->st); rel(O->out); if (O->cb) { O->cb->Release(); O->cb = nullptr; }
+    if (O->tick) CloseHandle(O->tick); O->tick = nullptr; if (O->feed) CloseHandle(O->feed); O->feed = nullptr; if (O->pushEv) CloseHandle(O->pushEv); O->pushEv = nullptr;
+    const int dv = O->dev, id = O->id; logf("SDI-Ausgang %d freigegeben (Takt lief weiter)", id);
+    std::lock_guard<std::mutex> l(gLaterM); gLater.push_back({nullptr, -1, fv, [O, dv] {
+      for (RbFrame* F : O->rbf) { if (F->rb) { F->rb->Unmap(0, nullptr); F->rb->Release(); } delete F; } O->rbf.clear(); for (auto& b : O->rb) rel(b); rel(O->uyvy.r); delete O;
+      std::lock_guard<std::mutex> l2(gDlClM); gDlClosing.erase(dv); }}); }).detach(); }
 static bool dlRefLocked(DlOut* O) { if (!O || !O->st) return false; LONGLONG v = 0; return SUCCEEDED(O->st->GetFlag(bmdDeckLinkStatusReferenceSignalLocked, (BOOL*)&v)) && v; }
 // Programm → UYVY auf der GPU → Rücklesepuffer (Bild n), Bild n-1 an die Karte
 static void dlRecord() {
@@ -731,7 +754,7 @@ static void dlSend() {   // Takt-Schleife: fertige Bilder (Grafikkarte durch) in
         while ((int)O->rq.size() > gOutLat) { O->rq.pop_front(); O->skip++; } }   // Karte dauerhaft langsamer als der Takt: ältestes Bild fällt weg
       if (O->pushEv) SetEvent(O->pushEv); } }   // Zubringer sofort wecken: neues Bild kann zur Karte   // höchstens 2 wartend: Spielraum für Schwankungen, kaum Latenz   // Karte langsamer als der Takt: ältestes Bild fällt weg
 }
-static bool dlFeedOne(DlOut* O) {   // ein Bild an die Karte (sm hält der Aufrufer)
+static bool dlFeedOne(DlOut* O, bool quiet = false) {   // ein Bild an die Karte (sm hält der Aufrufer); quiet: Polster-Wiederholung, Ton still
   IDeckLinkVideoFrame* send = nullptr; int64_t ft = -1; bool rpt = false;
   auto cardFrame = [&]() -> IDeckLinkMutableVideoFrame* { std::lock_guard<std::mutex> l(O->m); if (O->free.empty()) return nullptr; auto* f = O->free.back(); O->free.pop_back(); return f; };
   if (gNot && gNotMode != 0) { auto* f = cardFrame(); if (!f) return false; void* d = nullptr; f->GetBytes(&d); notFill(O, (uint8_t*)d); send = f; }   // Notbetrieb: Notbild / Schwarz
@@ -741,7 +764,7 @@ static bool dlFeedOne(DlOut* O) {   // ein Bild an die Karte (sm hält der Aufru
     else if (O->zc) { F->pend++; send = F; O->lastSent = F; }
     else { auto* f = cardFrame(); if (!f) { O->dropped++; return false; } void* d = nullptr; f->GetBytes(&d); for (int y = 0; y < O->h; y++) memcpy((uint8_t*)d + (size_t)y * O->rowB, F->p + (size_t)y * O->pitch, (size_t)O->rowB); send = f; O->lastSent = F; } }
   if (gNot) gNotFr++;
-  int64_t at = ft >= 0 ? ft : (rpt ? O->aTick : -1); O->aTick = at < 0 ? O->aTick : at;   // Ton = Ton genau dieses Bildes (Wiederholung: gleicher Ton, Notbild/Schwarz: Stille)
+  int64_t at = ft >= 0 ? ft : (rpt && !quiet ? O->aTick : -1); O->aTick = at < 0 ? O->aTick : at;   // Ton = Ton genau dieses Bildes (Wiederholung: gleicher Ton, Notbild/Schwarz: Stille)
   dlSchedOne(O, send, at); return true; }
 /* Takt-Nachführung (Software-PLL, nur wenn die Karte frei läuft und nicht selbst Taktgeber ist):
    Bei jedem gezeigten Bild der Karte wird die Phase gegen den Takt der Maschine gemessen (Hochpräzisions-Uhr). Die Steigung der Phase
@@ -772,13 +795,17 @@ static void dlFeed(DlOut* O) {   // Zubringer: läuft im Takt der Karte (Rückru
      Nur wenn die Karte bis auf ein Bild leer zu laufen droht, wird das letzte Bild wiederholt. So übersteht SDI eine Stockung von bis zu
      (Latenz − 1) Bildern ohne Wiederholung und ohne Auslassung. */
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-  while (!O->fstop) { HANDLE hs[2] = {O->feed, O->pushEv}; DWORD w = WaitForMultipleObjects(2, hs, FALSE, 200); if (w == WAIT_TIMEOUT) continue; if (O->fstop) break;
+  /* 2.8.1: Der Zubringer verlässt sich nicht mehr allein auf die Rückrufe der Karte (die bei einem Umbau an einem anderen Anschluss derselben Karte
+     ausbleiben können): spätestens jedes halbe Bild schaut er selbst nach dem Füllstand. */
+  const DWORD toMs = (DWORD)std::max(4.0, std::min(20.0, (double)O->dur / (double)O->scale * 500));
+  while (!O->fstop) { HANDLE hs[2] = {O->feed, O->pushEv}; DWORD w = WaitForMultipleObjects(2, hs, FALSE, toMs); if (O->fstop) break;
     const bool comp = w == WAIT_OBJECT_0;
     std::lock_guard<std::mutex> sl(O->sm); const int lat = gOutLat; unsigned buf = 0; O->out->GetBufferedVideoFrameCount(&buf);
+    const bool br = qnow() < gBraceUntil; const int tgt = br ? lat + (int)std::ceil(0.4 * (double)O->scale / (double)O->dur) : lat;   // Polster: ca. 0,4 s Vorlauf
     if (buf == 0) { O->under++; O->latMiss++; BMDTimeValue hw = 0; double sp = 0; O->out->GetScheduledStreamTime(O->scale, &hw, &sp); O->next = hw + O->dur * lat;   // Karte leer (darf nicht vorkommen): neu ansetzen
       static thread_local ULONGLONG lastLog = 0; ULONGLONG nm = GetTickCount64(); if (nm - lastLog > 5000) { lastLog = nm; logf("SDI %s: Karte war leer – neu angesetzt (Latenz %d)", O->name.c_str(), lat); } }
-    for (int g = 0; (int)buf < lat && g < 8; g++) { if (O->rq.empty() && buf > 1 && O->lastSent) break;   // noch Vorlauf: auf das neue Bild warten statt wiederholen
-      if (!dlFeedOne(O)) break; buf++; }
+    for (int g = 0; (int)buf < tgt && g < 8 + tgt; g++) { if (!br && O->rq.empty() && buf > 1 && O->lastSent) break;   // noch Vorlauf: auf das neue Bild warten statt wiederholen
+      if (!dlFeedOne(O, br && O->rq.empty())) break; buf++; }
     if (comp) dlSteer(O); }
 }
 static void notFill(DlOut* O, uint8_t* d) {   // Bild für den Notbetrieb: Notbild (passende Größe), sonst letztes Bild, sonst Schwarz
@@ -1154,7 +1181,7 @@ static void renderLoop() {
       for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->hwnd || W->monitor < 0 || W->monitor >= (int)MM.size()) continue; RECT wr = {}; GetWindowRect(W->hwnd, &wr); const RECT& mr = MM[W->monitor].r;
         if (wr.left != mr.left || wr.top != mr.top || wr.right != mr.right || wr.bottom != mr.bottom) { std::string e; flushGpu(); winClose(W); if (!winOpen(W, e)) { logf("Ausgang %d: Monitor %d nicht mehr da (%s)", W->id, W->monitor + 1, e.c_str()); W->dead = true; } else logf("Ausgang %d: Monitor %d hat sich geändert, neu angelegt (%dx%d)", W->id, W->monitor + 1, W->w, W->h); } } }
     // Takt: Monitor-Bildwechsel des Master-Ausgangs – sonst Präzisions-Uhr
-    DlOut* D = dlMaster(); Win* M = D ? nullptr : master(); const double per = (double)gFpsD / gFpsN; bool fly = false;   // bei Halbbildern (1080i50) ist gFpsN = 25 Vollbilder
+    DlOut* D = dlMaster(); Win* M = nullptr;   /* 2.8.1: kein Monitor als Taktgeber */ const double per = (double)gFpsD / gFpsN; bool fly = false;   // bei Halbbildern (1080i50) ist gFpsN = 25 Vollbilder
     /* Taktgeber wie eingestellt. Fällt er aus (Karte liefert keine Takte mehr, Monitor weg), übernimmt bis zu seiner Rückkehr der Ersatz
        in fester Reihenfolge: SDI mit Referenz → anderer SDI-Ausgang → Monitor-Ausgang → interne Präzisions-Uhr. */
     { static int failN = 0; static bool inFb = false; static void* lastClk = nullptr; DlOut* setD = D; Win* setM = M;
@@ -1164,7 +1191,7 @@ static void renderLoop() {
       if (!setOk || failN >= 3) { if (!inFb) { inFb = true; } D = nullptr; M = nullptr;
         for (auto& kv : gDl) { DlOut* x = kv.second; if (x != setD && !x->dead && x->out && dlRefLocked(x)) { D = x; break; } }
         if (!D) for (auto& kv : gDl) { DlOut* x = kv.second; if (x != setD && !x->dead && x->out) { D = x; break; } }
-        if (!D) for (auto& kv : gWins) { Win* w = kv.second; if (w != setM && !w->dead && w->sc) { M = w; break; } } }
+        /* 2.8.1: kein Ersatz-Takt vom Monitor – ohne SDI läuft die Uhr der Maschine */ }
       void* clk = D ? (void*)D : (void*)M; if (clk != lastClk) { if (M) M->lastVb = 0;   /* gerade erst Taktgeber: alte Zeit zählt nicht als Aussetzer */ if (D) while (WaitForSingleObject(D->tick, 0) == WAIT_OBJECT_0) {}   // aufgestaute Takte verwerfen (sonst kurzer Bildsturm)
         if (inFb && clk != (void*)setD && clk != (void*)setM) logf("Taktgeber ausgefallen – Ersatz-Takt kommt jetzt von %s", D ? ("SDI " + std::to_string(D->dev + 1)).c_str() : M ? ("Monitor " + std::to_string(M->monitor + 1)).c_str() : "interner Uhr"); lastClk = clk; }
       gClkFb = inFb; gClkFail = &failN; }
@@ -1188,7 +1215,11 @@ static void renderLoop() {
     uploadInputs(); inHist(); st(); gfxUpload(); ggTickPv(); st(); plTick(); k3Tick(); if (gDbg) dbgDrain(); st(); ndiTick(); st(); amixTick(); st(); compose(); lutProgram(); fillKey(); viewsRecord(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); pvRecord(); readbackRecord(); if (gDbg) dbgDrain(); st();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
-    for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue; W->sc->Present(0, 0);
+    for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue;
+      /* 2.8.1: Monitore bremsen den Takt nie. Ist beim Monitor gerade kein Platz frei (Fernseher rastet neu ein, Modus-Wechsel), wird dieses Bild
+         für ihn ausgelassen – SDI, Aufnahme und Streams laufen ungestört weiter (wie vMix: Monitore bekommen Bilder, geben aber keinen Takt). */
+      if (!W->owe && W->wait && WaitForSingleObject(W->wait, 0) != WAIT_OBJECT_0) { W->skipP++; continue; }
+      HRESULT ph = W->sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT); if (ph == DXGI_ERROR_WAS_STILL_DRAWING) { W->owe = true; W->skipP++; continue; } W->owe = false;
       /* verpasste Bilder zählt der Takt selbst (WaitForVBlank), siehe oben */ }
     queue->Signal(fence, ++fenceVal); frameFence[fi] = fenceVal; if (gRb.fv == UINT64_MAX) gRb.fv = fenceVal; pvAfterSignal(fenceVal); fi = (fi + 1) % FRAMES;
     st(); { static const char* N[] = {"GPU-Warten", "Lesen/Senden", "Eingänge", "Grafik", "Player", "NDI", "Ton", "Mischen", "Verlauf/Fenster", "Ausgänge", "Abschicken/Present"};
@@ -1317,11 +1348,11 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (MM[mon].primary) return JW().b("ok", false).t("error", "Das ist der Arbeitsmonitor – Flitzi stellt ihn nicht um").done();
       int fw = (int)jnum(o, "w", 1920), fh = (int)jnum(o, "h", 1080), fz = (int)jnum(o, "hz", 50); std::wstring dn = w8(MM[mon].name);
       if (MM[mon].pw != fw || MM[mon].ph != fh || MM[mon].hz != fz) { DEVMODEW dm = {}; dm.dmSize = sizeof dm; dm.dmPelsWidth = fw; dm.dmPelsHeight = fh; dm.dmDisplayFrequency = fz; dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        LONG rc = ChangeDisplaySettingsExW(dn.c_str(), &dm, nullptr, CDS_FULLSCREEN, nullptr);   // CDS_FULLSCREEN: gilt nur, solange die Maschine läuft – Windows stellt danach selbst zurück
+        brace("Bildschirmmodus wird umgestellt", 1.0); LONG rc = ChangeDisplaySettingsExW(dn.c_str(), &dm, nullptr, CDS_FULLSCREEN, nullptr);   // CDS_FULLSCREEN: gilt nur, solange die Maschine läuft – Windows stellt danach selbst zurück
         if (rc != DISP_CHANGE_SUCCESSFUL) return JW().b("ok", false).t("error", "Der Monitor kann dieses Format nicht").done();
         logf("Monitor %d auf %dx%d @ %d Hz gestellt", mon + 1, fw, fh, fz); mdev = dn; Sleep(300); } } { auto MM = monitors(); if (mon >= 0 && mon < (int)MM.size()) logf("Monitor-Ausgang %d: %s, Fenster %dx%d, Grafikkarte %dx%d @ %d Hz", mon + 1, MM[mon].name.c_str(), (int)(MM[mon].r.right - MM[mon].r.left), (int)(MM[mon].r.bottom - MM[mon].r.top), MM[mon].pw, MM[mon].ph, MM[mon].hz); }
     post([=] { Win* W = new Win(); W->id = id; W->monitor = mon; W->which = which; W->modeDev = mdev; int slot = 0; for (bool f = true; f; ) { f = false; for (auto& kv : gWins) if (kv.second->slot == slot) { slot++; f = true; } } W->slot = slot;
-      const bool ms2 = ms || (gWantKind == 2 && gWantDev == mon && !dlMaster() && !master()); if (ms2) { for (auto& kv : gWins) kv.second->master = false; for (auto& kv : gDl) kv.second->master = false; gWantKind = 2; gWantDev = mon; } W->master = ms2; std::string e; if (!winOpen(W, e)) { logf("%s", e.c_str()); delete W; return; } gWins[id] = W; });
+      (void)ms; W->master = false;   /* 2.8.1 (Cihan 23.12.): Monitore geben nie den Takt vor – nur SDI/Referenz, sonst die Uhr der Maschine */ std::string e; if (!winOpen(W, e)) { logf("%s", e.c_str()); delete W; return; } gWins[id] = W; });
     return r.n("win", id).done(); }
   if (c == "outlat") { if (o.count("lat")) { int v = (int)jnum(o, "lat", 3); gOutLat = std::max(1, std::min(8, v)); logf("In-to-Out-Latenz SDI: %d Bilder", (int)gOutLat); } return r.n("lat", gOutLat).done(); }
   if (c == "view") return viewCmd(o);
@@ -1331,10 +1362,10 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "pv") return pvGet(o);
   if (c == "dlident") { int sec = std::max(3, std::min(60, (int)jnum(o, "sec", 15))); return r.k("list").raw(dlIdent(sec)).done(); }
   if (c == "dlouts") { std::string a = "["; bool f = true; for (size_t i = 0; i < gIn.size(); i++) { IDeckLinkOutput* o = nullptr; if (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) == S_OK && o) { o->Release(); if (!f) a += ","; f = false; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("busyIn", gIn[i]->open).done(); } } return r.k("list").raw(a + "]").done(); }
-  if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = (int)jnum(o, "src", 0); sr = sr > SRC_VIEW0 && sr <= SRC_VIEW0 + 12 ? sr : std::max(0, std::min(4, sr)); bool ms = jnum(o, "master", 0) != 0; int id = wantId(o); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
-    post([&] { bool ms2 = ms || (gWantKind == 1 && gWantDev == dv && !dlMaster() && !master()); DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms2; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms2) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; gWantKind = 1; gWantDev = dv; /* Meldung kommt einmal aus der Takt-Schleife („Taktgeber … wieder da“) */ } gDl[id] = O; } else delete O; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
+  if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = (int)jnum(o, "src", 0); sr = sr == SRC_BLACK || (sr > SRC_VIEW0 && sr <= SRC_VIEW0 + 12) ? sr : std::max(0, std::min(4, sr)); bool ms = jnum(o, "master", 0) != 0; int id = wantId(o); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
+    post([&] { bool ms2 = ms || (gWantKind == 1 && gWantDev == dv && !dlMaster()); DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms2; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms2) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; gWantKind = 1; gWantDev = dv; /* Meldung kommt einmal aus der Takt-Schleife („Taktgeber … wieder da“) */ } gDl[id] = O; } else delete O; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
     std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(10), [&] { return d; }); if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.n("win", id).done(); }
-  if (c == "dlclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gDl.find(id); if (it != gDl.end()) { dlClose(it->second); delete it->second; gDl.erase(it); } }); return r.done(); }
+  if (c == "dlclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); brace("SDI-Ausgang wird freigegeben"); post([=] { auto it = gDl.find(id); if (it != gDl.end()) { DlOut* O = it->second; gDl.erase(it); dlCloseAsync(O); } }); return r.done(); }
   if (c == "map") {   // Feed-Mapping: win (Fenster/SDI) oder ndi (NDI-Sender); x, y, w, h (Anteile der Leinwand), mode 0 einpassen / 1 füllen / 2 1:1
     Crop C; C.x = (float)jnum(o, "x", 0); C.y = (float)jnum(o, "y", 0); C.w = (float)jnum(o, "w", 1); C.h = (float)jnum(o, "h", 1); C.mode = std::max(0, std::min(2, (int)jnum(o, "mode", 0)));
     if (C.w <= 0 || C.h <= 0 || C.x < 0 || C.y < 0 || C.x + C.w > 1.0001f || C.y + C.h > 1.0001f) return JW().b("ok", false).t("error", "Ausschnitt liegt nicht auf der Leinwand").done();
@@ -1346,7 +1377,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("under", (double)kv.second->under).n("latMiss", (double)kv.second->latMiss).n("rep", (double)kv.second->rep).n("skip", (double)kv.second->skip).n("aJump", (double)kv.second->aJump).n("ppm", kv.second->ppm.load()).b("ppmOk", kv.second->ppmOk).n("lat", gOutLat).b("direct", kv.second->zc).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
     for (auto& kv : gEnc) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "enc").b("conn", kv.second->conn).n("sent", (double)kv.second->sent).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).done(); }
     return r.n("wantKind", gWantKind).n("wantDev", gWantDev).k("list").raw(a + "]").done(); }
-  if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }
+  if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); brace("Monitor-Ausgang wird entfernt"); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }
   if (c == "enc") {   // Encoder-Ausgang anlegen → Antwort: Pipe-Name, aus der ffmpeg das Bild liest (UYVY, Projektformat)
     int sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(4, sr0)); int id = wantId(o); std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
     bool w10 = jnum(o, "bits", 8) == 10; bool v10 = false;
@@ -1372,7 +1403,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "luts") { std::string a = "["; for (int k = 0; k < LUT_N; k++) { const Lut& L = gLut[k]; if (!L.on && L.err.empty()) continue; if (a.size() > 1) a += ","; a += JW().n("i", k == LUT_PGM ? -1 : k).t("file", L.file).n("size", L.n).n("mix", L.mix).t("error", L.err).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "indelay") { int i = (int)jnum(o, "i", -1); double ms = jnum(o, "ms", 0), per = 1000.0 * gFpsD / gFpsN; int fr = std::max(0, std::min(dlyMaxFrames(), (int)std::lround(ms / per)));
     if (i < 0 || i >= (int)gIn.size() || i > 15) return JW().b("ok", false).t("error", "Eingang gibt es nicht").done(); gIn[i]->delay = fr; return r.n("frames", fr).n("ms", fr * per).n("max", dlyMaxFrames() * per).done(); }
-  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(4, sr0)); logf("Ausgang %d zeigt jetzt Quelle %d", id, sr); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr; }); return r.done(); }
+  if (c == "src") { int id = (int)jnum(o, "out", jnum(o, "id", 0)), sr0 = (int)jnum(o, "src", 0), sr = sr0 == SRC_BLACK || (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(4, sr0)); logf("Ausgang %d zeigt jetzt Quelle %d", id, sr); post([=] { if (gWins.count(id)) gWins[id]->which = sr; if (gDl.count(id)) gDl[id]->src = sr == 1 ? 0 : sr; if (gEnc.count(id)) gEnc[id]->src = sr == 1 ? 0 : sr == SRC_BLACK ? 0 : sr; }); return r.done(); }
   if (c == "gfx") {   // Grafik-Ebene an/aus, Deckkraft; Antwort: Name der Grafik-Pipe
     if (o.count("on")) gG.on = jnum(o, "on", 0) != 0; if (o.count("alpha")) gG.alpha = (float)std::max(0.0, std::min(1.0, jnum(o, "alpha", 1)));
     if (o.count("clear")) { gfxWrite(0, 0, 0, 0, gW, gH, nullptr, true); gGG.on = false; std::lock_guard<std::mutex> l(gGG.m); gGG.latest = gGG.drawn = -1; }
@@ -1384,9 +1415,17 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     int id = (int)jnum(o, "out", jnum(o, "id", 0)); double ms = jnum(o, "ms", 0); double per = 1000.0 * gFpsD / gFpsN; int fr = (int)std::lround(std::max(0.0, ms) / per); if (fr > dlyMaxFrames()) fr = dlyMaxFrames();
     post([=] { if (gWins.count(id)) gWins[id]->delay = fr; if (gDl.count(id)) gDl[id]->delay = fr; if (gEnc.count(id)) gEnc[id]->delay = fr; });
     return r.n("frames", fr).n("ms", fr * per).n("max", dlyMaxFrames() * per).done(); }
-  if (c == "master") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); post([=] { gWantKind = 0; gWantDev = -1; for (auto& kv : gWins) { kv.second->master = kv.first == id; if (kv.first == id) { gWantKind = 2; gWantDev = kv.second->monitor; } } for (auto& kv : gDl) { kv.second->master = kv.first == id; if (kv.first == id) { gWantKind = 1; gWantDev = kv.second->dev; } } }); return r.done(); }
+  if (c == "master") {   /* Taktgeber wählen: nur ein SDI-Ausgang (id) oder id 0 = Uhr der Maschine. Monitore nie (2.8.1). */
+    int id = (int)jnum(o, "out", jnum(o, "id", 0)); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
+    post([&] { if (id && gWins.count(id)) e = "Monitore geben keinen Takt vor – Sync geht nur über einen SDI-Ausgang (oder Referenz)";
+      else if (id && !gDl.count(id)) e = "Ausgang gibt es nicht";
+      else { gWantKind = 0; gWantDev = -1; for (auto& kv : gWins) kv.second->master = false; for (auto& kv : gDl) { kv.second->master = kv.first == id; if (kv.first == id) { gWantKind = 1; gWantDev = kv.second->dev; } }
+        logf("Taktgeber: %s", id ? ("SDI " + std::to_string(gWantDev + 1)).c_str() : "Uhr der Maschine"); }
+      std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
+    std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(5), [&] { return d; }); if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.done(); }
   if (c == "format") { int w = (int)jnum(o, "w", 1920), h = (int)jnum(o, "h", 1080), f = (int)jnum(o, "fps", 50), dd = (int)jnum(o, "den", 1); bool in = jnum(o, "inter", 0) != 0; int bits = o.count("bits") ? (jnum(o, "bits", 8) == 16 ? 16 : jnum(o, "bits", 8) == 10 ? 10 : 8) : gBits;
-    post([=] { flushGpu(); bool bch = bits != gBits; bool ch = (w != gW || h != gH || f != gFpsN || dd != gFpsD || in != gInter || bch); gW = w; gH = h; gFpsN = f; gFpsD = dd; gInter = in;
+    { bool chg = (w != gW || h != gH || f != gFpsN || dd != gFpsD || in != gInter || bits != gBits); if (chg && !gDl.empty()) brace("Format wird umgestellt"); }
+    post([=] { bool bch = bits != gBits; bool ch = (w != gW || h != gH || f != gFpsN || dd != gFpsD || in != gInter || bch); if (ch) flushGpu(); gW = w; gH = h; gFpsN = f; gFpsD = dd; gInter = in;
       if (bch) { gBits = bits; gMixFmt = bits == 16 ? DXGI_FORMAT_R16G16B16A16_FLOAT : bits == 10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM; gDlyGen++; logf("Verarbeitung jetzt %s", bits == 16 ? "16 Bit Gleitkomma" : bits == 10 ? "10 Bit" : "8 Bit");
         for (auto& kv : gWins) { Win* W = kv.second; doutFree(W->dly); if (!W->sc || W->dead) continue; for (auto& b : W->bb) rel(b); DXGI_SWAP_CHAIN_DESC1 sd = {}; W->sc->GetDesc1(&sd);
           if (FAILED(W->sc->ResizeBuffers(3, W->w, W->h, bits >= 10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, sd.Flags))) logf("Ausgang %d: 10-Bit-Fenster geht nicht", W->id); winRtvs(W); }
@@ -1395,7 +1434,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (ch) for (auto& kv : gEnc) { encFreeGpu(kv.second); encOpen(kv.second); }
       if (ch) for (auto& kv : gDl) { DlOut* O = kv.second; bool ms = O->master; int dv = O->dev; dlClose(O); O->master = ms; O->dev = dv; O->next = 0; std::string e = dlOpen(O); if (!e.empty()) { logf("SDI-Ausgang %d: %s", O->id, e.c_str()); O->dead = true; } } mkTex(pgm, w, h, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); mkTex(pvw, w, h, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); }); return r.done(); }
   if (c == "stats") { { PROCESS_MEMORY_COUNTERS pm = {}; if (GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof pm)) r.n("memMB", std::round(pm.WorkingSetSize / 1048576.0)); } std::lock_guard<std::mutex> l(gSM); r.t("queuePrio", gQueuePrio).n("fps", gS.fps).n("target", (double)gFpsN / gFpsD).n("cpuMs", gS.cpuMs).n("cpuMsMax", gS.cpuMsMax).n("gpuMs", gS.gpuMs).n("gpuMsMax", gS.gpuMsMax)
-      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gWins.size()).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).n("bits", gBits); sysJson(r); return r.done(); }
+      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gWins.size()).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("sdiUnder", [] { double n = 0; for (auto& kv : gDl) n += (double)kv.second->under; return n; }()).n("sdiRep", [] { double n = 0; for (auto& kv : gDl) n += (double)kv.second->rep; return n; }()).n("monSkip", [] { double n = 0; for (auto& kv : gWins) n += (double)kv.second->skipP; return n; }()).n("braceN", (double)gBraceN).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).n("bits", gBits); sysJson(r); return r.done(); }
   if (c == "thumb" || c == "probe") { int which = (int)jnum(o, "which", -1), w = (int)jnum(o, "w", 320), h = (int)jnum(o, "h", 180); auto it = o.find("pts"); std::vector<double> pts = it != o.end() ? it->second.a : std::vector<double>();
     w = std::max(16, std::min(1920, w)); h = std::max(9, std::min(1080, h)); bool probe = c == "probe";
     post([=] { if (gRb.pending) { reply(JW().b("ok", false).t("error", "beschäftigt").done()); return; } gRb.pending = true; gRb.fv = 0; gRb.which = which; gRb.w = w; gRb.h = h;

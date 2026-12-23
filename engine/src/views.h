@@ -403,6 +403,6 @@ static void pvCheck() {   // fertige Lesepuffer an den JPEG-Faden geben
     uint8_t* p = nullptr; D3D12_RANGE r = {0, (SIZE_T)S.pitch * S.h}; if (FAILED(S.rb[f]->Map(0, &r, (void**)&p)) || !p) continue;
     PvJob J; J.which = S.which; J.w = S.w; J.h = S.h; J.px.resize((size_t)S.w * S.h * 4); for (int y = 0; y < S.h; y++) memcpy(&J.px[(size_t)y * S.w * 4], p + (size_t)y * S.pitch, (size_t)S.w * 4);
     D3D12_RANGE none = {0, 0}; S.rb[f]->Unmap(0, &none);
-    { std::lock_guard<std::mutex> l(gPvM); bool rp = false; for (auto& q : gPvQ) if (q.which == J.which) { q = std::move(J); rp = true; gPvDrop++; break; }   // gleiche Quelle wartet noch: durch das neue Bild ersetzen
+    { std::lock_guard<std::mutex> l(gPvM); bool rp = false; for (auto& q : gPvQ) if (q.which == J.which && q.w == J.w && q.h == J.h) { q = std::move(J); rp = true; gPvDrop++; break; }   // gleiche Quelle wartet noch: durch das neue Bild ersetzen
       if (!rp) { while (gPvQ.size() > 24) { gPvQ.pop_front(); gPvDrop++; } gPvQ.push_back(std::move(J)); } } gPvCv.notify_one(); }
 }

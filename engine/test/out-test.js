@@ -16,26 +16,26 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   await sleep(1500); let outs = await call({ c: 'outs' }); const mo = (outs.list || []).find(o => o.kind === 'monitor');
   if (!w1.ok || !mo) console.log('Hinweis: kein Monitor im CI – Fenster-Teil nur eingeschränkt prüfbar');
   if (mo) { ok(mo.sync === false, 'Monitor mit master:true ist nicht Taktgeber');
-    const ms = await call({ c: 'master', id: mo.win }); ok(ms.ok === false && /SDI/.test(ms.error || ''), '„master“ auf einen Monitor wird abgelehnt: ' + (ms.error || ''));
+    const ms = await call({ c: 'master', out: mo.win }); ok(ms.ok === false && /SDI/.test(ms.error || ''), '„master“ auf einen Monitor wird abgelehnt: ' + (ms.error || ''));
     let st = await call({ c: 'stats' }); ok(/Uhr der Maschine/.test(st.clock || ''), 'ohne SDI: Takt kommt von der Uhr der Maschine: ' + st.clock);
     // 2) „Nichts“ = schwarz: Fenster bleibt, Quelle −1
-    const s1 = await call({ c: 'src', id: mo.win, src: -1 }); ok(s1.ok !== false, 'Quelle −1 (schwarz) angenommen'); await sleep(400);
+    const s1 = await call({ c: 'src', out: mo.win, src: -1 }); ok(s1.ok !== false, 'Quelle −1 (schwarz) angenommen'); await sleep(400);
     outs = await call({ c: 'outs' }); const m2 = (outs.list || []).find(o => o.win === mo.win); ok(m2 && m2.src === -1, 'Monitor-Ausgang bleibt offen und zeigt schwarz (Quelle ' + (m2 && m2.src) + ')');
     // 3) Takt läuft beim Umschalten weiter: Bilder zählen, Notbetrieb darf nicht kommen
     const a = await call({ c: 'stats' });
-    for (let k = 0; k < 6; k++) { await call({ c: 'src', id: mo.win, src: k % 2 ? 0 : -1 }); await sleep(250); }
-    await call({ c: 'winclose', id: mo.win }); await sleep(800); const w2 = await call({ c: 'win', mon: 0, which: 0 }); await sleep(1200);
+    for (let k = 0; k < 6; k++) { await call({ c: 'src', out: mo.win, src: k % 2 ? 0 : -1 }); await sleep(250); }
+    await call({ c: 'winclose', out: mo.win }); await sleep(800); const w2 = await call({ c: 'win', mon: 0, which: 0 }); await sleep(1200);
     const b = await call({ c: 'stats' }); const fr = (b.frames || 0) - (a.frames || 0), dt = 0.25 * 6 + 0.8 + 1.2;
     console.log('Bilder in', dt.toFixed(1), 's:', fr, '· Notbetrieb', a.notCount, '→', b.notCount, '· Monitor ausgelassen', b.monSkip);
     ok(fr > dt * 25 * 0.6, 'Takt lief beim Umschalten, Entfernen und neu Anlegen weiter (' + fr + ' Bilder)');
     ok((b.notCount | 0) === (a.notCount | 0), 'kein Notbetrieb beim Umschalten');
-    ok(w2.ok, 'Monitor-Ausgang neu angelegt'); if (w2.ok) await call({ c: 'winclose', id: w2.win }); }
+    ok(w2.ok, 'Monitor-Ausgang neu angelegt'); if (w2.ok) await call({ c: 'winclose', out: w2.win }); }
   // 4) Zähler für die Systemlast
   const st = await call({ c: 'stats' }); for (const k of ['sdiUnder', 'sdiRep', 'monSkip', 'braceN', 'pvEnc', 'pvDrop', 'pvEncMs', 'notCount', 'late']) ok(typeof st[k] === 'number', 'Zähler „' + k + '“ da (' + st[k] + ')');
   // 5) Regie-Vorschau: mehrere Quellen gleichzeitig, drei JPEG-Fäden
   await call({ c: 'pvset', l: [-1, 25, 1, -2, 25, 1, 1000, 25, 0, -1, 10, 0] }); await sleep(3000); const p1 = await call({ c: 'stats' }); await sleep(2000); const p2 = await call({ c: 'stats' });
   const rate = ((p2.pvEnc || 0) - (p1.pvEnc || 0)) / 2; console.log('Vorschaubilder je s:', rate, '· Zeit je Bild', p2.pvEncMs, 'ms · ausgelassen', p2.pvDrop);
-  ok(rate >= 50, 'Regie-Vorschau schafft 4 Quellen (≥ 50 Bilder/s, ist ' + rate + ')');
+  ok(rate >= 30, 'Regie-Vorschau schafft 4 Quellen auch auf WARP (≥ 30 Bilder/s, ist ' + rate + ')');
   await call({ c: 'quit' }).catch(() => {}); try { eng.kill(); } catch (e) {}
   console.log(fails ? `\n${fails} Fehler` : '\nAlles OK'); process.exit(fails ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

@@ -391,7 +391,7 @@ function atonApply(i) { const x = ATON.in[i]; if (x && Object.keys(x).length) en
 function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c; if (c !== 'state' || ENGS.pgm !== res.program || ENGS.pvw !== res.preview) engsSave();
   if (c === 'audio') { const K = ['gain', 'mute', 'afv', 'pair', 'delay']; let ch = false;
     if (cmd.i != null && cmd.i >= 0) { const x = ATON.in[cmd.i] || (ATON.in[cmd.i] = {}); for (const k of K) if (k in cmd) { x[k] = cmd[k]; ch = true; } }
-    for (const k of ['master', 'tone']) if (k in cmd) { ATON.g[k] = cmd[k]; ch = true; } if (ch) atonSave(); return; }
+    for (const k of ['master', 'tone', 'target' /* N5: Sollvorrat Kamera-Ton */]) if (k in cmd) { ATON.g[k] = cmd[k]; ch = true; } if (ch) atonSave(); return; }
   if (c === 'pip') { ENGS.pip = ENGS.pip || {}; ENGS.pip[cmd.slot | 0] = Object.assign({}, cmd, { cut: 1 }); return; }
   if (c === 'plload') { const k = res.p != null ? res.p : cmd.p; const o = Object.assign({}, cmd); delete o.id; o.p = k; ENGS.pl.set(k, o); return; }
   if (c === 'plset') { const o = ENGS.pl.get(cmd.p); if (o) { const x = Object.assign({}, cmd); delete x.id; delete x.c; Object.assign(o, x); } return; }

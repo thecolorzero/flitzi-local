@@ -34,6 +34,7 @@
 #include <cstdio>
 #include "DeckLinkAPI.h"
 #include "json.h"
+#include "aresync.h"
 
 #define FZ_VERSION "0.14.1"
 template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
@@ -435,7 +436,7 @@ struct In {
   IDeckLinkVideoInputFrame* inFlight[FRAMES] = {};
   Ring ring; DOut dout; std::atomic<int> delay{0};
   // Ton: 48 kHz, 32 bit, 16 Kanäle von der Karte; genutzt wird ein Stereo-Paar (automatisch das erste mit Signal oder fest gewählt)
-  std::mutex am; std::vector<float> aq; size_t ard = 0; double aph = 0, aI = 0, arate = 1; bool arun = false; int ach = 0;   /* aph/aI/arate: Angleichung der Abtastrate an den Takt (2.8.3) */ std::atomic<int> apair{-1}; int adet = 0; std::atomic<float> again{1}; std::atomic<bool> amute{false}, afv{true}; std::atomic<int> adelay{0};
+  std::mutex am; AResync ar; std::vector<float> apk; int ach = 0;   /* ar: Ton-Puffer mit Angleichung an den Takt der Maschine (2.8.5, aresync.h) · apk: Zwischenablage für ein Paket */ std::atomic<int> apair{-1}; int adet = 0; std::atomic<float> again{1}; std::atomic<bool> amute{false}, afv{true}; std::atomic<int> adelay{0};
   std::vector<float> adl; size_t adw = 0; float pkL = 0, pkR = 0; float pairPk[8] = {};
   // Blitz-Messung (Kamera gegen Kamera): je ankommendem Bild Ankunftszeit + Helligkeit von 8×8 Feldern
   std::atomic<bool> fm{false}; std::mutex fmm; std::vector<std::pair<double, std::array<uint8_t, 64>>> fmv;   // Delay je Eingang: Ring im Takt der Maschine, bis 3 s
@@ -469,9 +470,9 @@ HRESULT Cb::VideoInputFrameArrived(IDeckLinkVideoInputFrame* v, IDeckLinkAudioIn
     if (p && n > 0) { float pk[8] = {}; for (long k = 0; k < n; k++) for (int q = 0; q < np && q < 8; q++) { float L = std::fabs(s[k * C + 2 * q] / 2147483648.0f); if (L > pk[q]) pk[q] = L; }
       for (int q = 0; q < np && q < 8; q++) in_->pairPk[q] = std::max(pk[q], in_->pairPk[q] * 0.95f);
       int pr = in_->apair; if (pr < 0) { if (pk[in_->adet] < 0.001f) for (int q = 0; q < np && q < 8; q++) if (pk[q] > 0.003f) { in_->adet = q; break; } pr = in_->adet; } pr = std::min(pr, np - 1);
-      std::lock_guard<std::mutex> l(in_->am); auto& Q = in_->aq; if (in_->ard > 48000) { Q.erase(Q.begin(), Q.begin() + in_->ard); in_->ard = 0; }
-      for (long k = 0; k < n; k++) { Q.push_back(s[k * C + 2 * pr] / 2147483648.0f); Q.push_back(s[k * C + 2 * pr + 1] / 2147483648.0f); }
-      if (Q.size() - in_->ard > 48000 * 2) in_->ard = Q.size() - 48000 * 2;   // mehr als 1 s Vorrat: Älteres verwerfen
+      std::lock_guard<std::mutex> l(in_->am); auto& Q = in_->apk; Q.resize((size_t)n * 2);
+      for (long k = 0; k < n; k++) { Q[(size_t)k * 2] = s[k * C + 2 * pr] / 2147483648.0f; Q[(size_t)k * 2 + 1] = s[k * C + 2 * pr + 1] / 2147483648.0f; }
+      in_->ar.push(Q.data(), (size_t)n, qnow());   /* 2.8.5 (Fable N5): Puffer, Aufräumen und „mehr als 1 s: Älteres verwerfen“ macht der Baustein */
     } }
   if (!v) return S_OK; in_->frames++; bool sig = !(v->GetFlags() & bmdFrameHasNoInputSource); in_->signal = sig; if (!sig) return S_OK; in_->lastSig = qnow();
   if (in_->fm) { void* bp = nullptr; v->GetBytes(&bp); int W = (int)v->GetWidth(), H = (int)v->GetHeight(); long rb = v->GetRowBytes();
@@ -543,6 +544,7 @@ static std::atomic<double> gBeatDummy{0}; static std::atomic<bool> gNot{false}; 
 /* 2.8.1 Polster: Umbauten, die Windows/Treiber kurz festhalten können (Bildschirmmodus, Monitor-Fenster, SDI-Ausgang, Kamera-Eingang, Format),
    werden angekündigt. Bleibt die Takt-Schleife dabei stehen, legen die Zubringer aller SDI-Ausgänge Wiederholungen des letzten Bildes (Ton still)
    mit ca. 0,4 s Vorlauf auf die Karte. Die Karte läuft nie leer und muss nicht neu einrasten – schlimmstenfalls steht das Bild einen Moment. */
+static std::atomic<double> gAinTarget{3.0}; static std::atomic<uint64_t> gAinReseat{0};   /* N5: Sollvorrat des Kamera-Tons in Bildern · neu angesetzt (mit Überblendung) */
 static std::atomic<uint64_t> gAinFill{0}, gAinTrim{0}, gSdiUnderT{0}, gSdiRepT{0}, gMonSkipT{0}, gSdiLateT{0};   /* 2.8.3: Zähler nur steigend (Ausgang entfernen setzt nichts zurück) */ static std::atomic<int> gDlN{0};   // Kamera-Ton: Stille eingefügt / gekürzt (sollte im Betrieb 0 bleiben)
 static std::mutex gDlClM; static std::set<int> gDlClosing;   // SDI-Anschlüsse, die gerade im Hintergrund freigegeben werden
 static std::atomic<double> gBraceUntil{0}; static std::atomic<uint64_t> gBraceN{0};
@@ -572,7 +574,7 @@ static std::string openInput(int i) {
   I->al = new Alloc(I); I->in->SetVideoInputFrameMemoryAllocator(I->al); I->cb = new Cb(I); I->in->SetCallback(I->cb);
   BMDDisplayMode modes[] = {bmdModeHD1080i50, bmdModeHD1080p50, bmdModeHD1080p25, bmdModeHD720p50, bmdModeHD1080p5994, bmdModeHD1080i5994, bmdMode4K2160p50, bmdMode4K2160p25};
   I->pf = gBits >= 10 ? bmdFormat10BitYUV : bmdFormat8BitYUV; HRESULT hr = E_FAIL; for (BMDDisplayMode m : modes) { hr = I->in->EnableVideoInput(m, I->pf, bmdVideoInputEnableFormatDetection); if (hr == S_OK) { I->cur = m; break; } }
-  if (hr == S_OK) { I->ach = 0; for (int c : {16, 8, 2}) if (I->in->EnableAudioInput(bmdAudioSampleRate48kHz, bmdAudioSampleType32bitInteger, c) == S_OK) { I->ach = c; break; } { std::lock_guard<std::mutex> l(I->am); I->aq.clear(); I->ard = 0; I->arun = false; I->aph = 0; I->aI = 0; } }
+  if (hr == S_OK) { I->ach = 0; for (int c : {16, 8, 2}) if (I->in->EnableAudioInput(bmdAudioSampleRate48kHz, bmdAudioSampleType32bitInteger, c) == S_OK) { I->ach = c; break; } { std::lock_guard<std::mutex> l(I->am); I->ar.reset(); } }
   if (hr != S_OK || I->in->StartStreams() != S_OK) { I->in->DisableVideoInput(); I->in->SetCallback(nullptr); rel(I->in); I->cb->Release(); I->cb = nullptr; I->al->Release(); I->al = nullptr; I->status = "belegt"; return I->err = "Eingang lässt sich nicht öffnen – belegt (Kamera-Kachel der Regie mit „DeckLink direkt“, vMix/OBS) oder als Ausgang eingestellt?"; }
   I->open = true; I->status = "offen"; I->err = ""; logf("Eingang %d offen", i); return "";
 }
@@ -1113,22 +1115,10 @@ static void amixTick(bool stall) {   /* stall: Aufruf aus dem Wächter, während
   double exact = 48000.0 * gFpsD / gFpsN + gAacc; int N = (int)exact; gAacc = exact - N; ABlk& B = gAH[gTick % AH_N]; B.tick = gTick; B.s.assign((size_t)N * 2, 0.f); float* M = B.s.data();
   std::vector<float> tmp((size_t)N * 2);
   for (In* I : gIn) { if (!I->open || I->ach < 2) { I->pkL *= 0.8f; I->pkR *= 0.8f; continue; }
-    /* 2.8.3 (Prüfung Fable B1): Kamera-Ton an den Takt der Maschine angleichen. Läuft die Kamera frei (eigener Quarz), wird die Abtastrate
-       fein nachgeregelt (höchstens ±0,3 %, unhörbar), sodass immer ca. 3 Bilder Ton im Vorrat liegen. Kein Weglaufen gegen das Bild, keine
-       Sprünge, keine Stille-Löcher. Gelesen wird mit 4-Punkt-Interpolation (Hermite). */
-    { std::lock_guard<std::mutex> l(I->am); const size_t A = (I->aq.size() - I->ard) / 2; const double T = (double)N * 3;
-      if (!I->arun) { if ((double)A >= T) { I->arun = true; I->aph = 0; I->aI = 0; I->arate = 1; if ((double)A > T * 2) I->ard = I->aq.size() - (size_t)T * 2; } }   // erst starten, wenn genug Vorrat da ist
-      else if ((double)A > T * 12) { I->ard = I->aq.size() - (size_t)T * 2; I->aph = 0; gAinTrim++; }   // Notfall (z. B. nach Hänger): auf Sollvorrat
-      const size_t A2 = (I->aq.size() - I->ard) / 2;
-      if (I->arun) { const double err = ((double)A2 - T) / T; I->aI = std::max(-0.003, std::min(0.003, I->aI + err * 2e-5)); I->arate = 1 + std::max(-0.003, std::min(0.003, err * 0.0008 + I->aI));
-        const double need = I->aph + N * I->arate + 2; if ((double)A2 < need) { I->arun = false; std::fill(tmp.begin(), tmp.end(), 0.f); gAinFill++; }   // zu wenig: Stille, neu anlaufen
-        else { const float* q = I->aq.data() + I->ard; const bool hasPrev = I->ard >= 2;
-          auto X = [&](long i, int c) -> float { if (i < 0) return hasPrev ? q[-2 + c] : q[c]; return q[i * 2 + c]; };
-          double pos = I->aph; for (int k = 0; k < N; k++, pos += I->arate) { const long i = (long)pos; const float t = (float)(pos - i);
-            for (int c = 0; c < 2; c++) { const float y0 = X(i - 1, c), y1 = X(i, c), y2 = X(i + 1, c), y3 = X(i + 2, c);
-              const float a = (-y0 + 3 * y1 - 3 * y2 + y3) * 0.5f, b = y0 - 2.5f * y1 + 2 * y2 - 0.5f * y3, cc = (y2 - y0) * 0.5f; tmp[(size_t)k * 2 + c] = ((a * t + b) * t + cc) * t + y1; } }
-          const size_t used = (size_t)pos; I->aph = pos - (double)used; I->ard += used * 2; } }
-      else std::fill(tmp.begin(), tmp.end(), 0.f); }
+    /* 2.8.5 (Fable N5): Kamera-Ton an den Takt der Maschine angleichen – siehe aresync.h. Im Band (Soll ± 5 ms) wird 1:1 gelesen, außerhalb sanft
+       nachgeführt (24-Punkt-Filter), nach einem Hänger mit Überblendung neu angesetzt. Sollvorrat einstellbar (audio … target, Standard 3 Bilder). */
+    { std::lock_guard<std::mutex> l(I->am); AResync& R = I->ar; const uint64_t f0 = R.fill, t0 = R.trim, r0 = R.reseat;
+      R.pull(tmp.data(), N, gAinTarget.load() * (double)N, qnow()); gAinFill += R.fill - f0; gAinTrim += R.trim - t0; gAinReseat += R.reseat - r0; }
     int dms = I->adelay; if (dms > 0) { size_t L = (size_t)48000 * 2 * 21; if (I->adl.size() != L) { I->adl.assign(L, 0.f); I->adw = 0; } size_t ds = (size_t)dms * 96;
       for (size_t k = 0; k < tmp.size(); k++) { I->adl[I->adw] = tmp[k]; size_t rp = (I->adw + L - (ds & ~(size_t)1)) % L; tmp[k] = I->adl[rp]; I->adw = (I->adw + 1) % L; } } else if (!I->adl.empty()) std::vector<float>().swap(I->adl);
     float g = I->amute ? 0.f : I->again.load(), pl = 0, pr = 0; for (int k = 0; k < N; k++) { pl = std::max(pl, std::fabs(tmp[2 * k] * g)); pr = std::max(pr, std::fabs(tmp[2 * k + 1] * g)); }
@@ -1440,6 +1430,9 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "monwant") {   /* 2.8.5 (Fable R10-3): Format „Setzen“ in der Regie – die Maschine merkt sich das neue Wunschformat dieses Monitors (stellt selbst nichts um) */
     int mon = (int)jnum(o, "mon", -1), fw = (int)jnum(o, "w", 0), fh = (int)jnum(o, "h", 0), fz = (int)jnum(o, "hz", 0); auto MM = monitors(); std::wstring dn = mon >= 0 && mon < (int)MM.size() ? w8(MM[mon].name) : L"";
     post([=] { for (auto& kv : gWins) { Win* W = kv.second; if (W->monitor != mon || W->dead) continue; W->mW = fw; W->mH = fh; W->mHz = fz; if (!dn.empty()) { W->mName = dn; W->modeDev = dn; } W->fixN = 0; W->fixAt = 0; } }); logf("Monitor %d: Wunschformat %dx%d @ %d Hz gemerkt", mon + 1, fw, fh, fz); return r.done(); }
+  if (c == "aresim") {   /* 2.8.5 (Fable N5): Simulation der Ton-Angleichung für den Test (rechnet Modellzeit, keine echte Zeit) */
+    AResimOut s = aresim(jnum(o, "ppm", 20), std::max(1.0, std::min(8000.0, jnum(o, "sec", 600))), std::max(24, std::min(60, (int)jnum(o, "fps", 50))), std::max(1.0, std::min(8.0, jnum(o, "target", 3))), jnum(o, "hangAt", 0), jnum(o, "hangSec", 0));
+    return r.n("fill", (double)s.fill).n("trim", (double)s.trim).n("reseat", (double)s.reseat).n("corr", (double)s.corr).n("blocks", (double)s.blocks).n("minMs", s.minMs).n("maxMs", s.maxMs).n("maxStep", s.maxStep).n("maxStepAfter", s.maxStepAfter).n("rateMin", s.rateMin).n("rateMax", s.rateMax).n("oneToOne", s.oneToOne).done(); }
   if (c == "brace") { brace("von der Regie angekündigt", std::max(0.2, std::min(3.0, jnum(o, "sec", 1.0)))); return r.done(); }   /* 2.8.5 (Fable R10-1): Regie kündigt einen Umbau an (z. B. Format „Setzen“) */
   if (c == "hang") { gHangMs = std::max(0, std::min(20000, (int)jnum(o, "ms", 1000))); return r.done(); }   // Test: Takt-Schleife absichtlich anhalten
   if (c == "notbild") {   // Notbetrieb einstellen: mode 0 Standbild, 1 Notbild (Datei mit UYVY in Projektgröße), 2 Schwarz
@@ -1457,6 +1450,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (o.count("delay")) I->adelay = std::max(0, std::min(20000, (int)jnum(o, "delay", 0))); }
     if (o.count("master")) gAMaster = (float)std::pow(10.0, std::max(-90.0, std::min(12.0, jnum(o, "master", 0))) / 20);
     if (o.count("tone")) gTone = jnum(o, "tone", 1) != 0;
+    if (o.count("target")) { gAinTarget = std::max(1.0, std::min(8.0, jnum(o, "target", 3))); logf("Kamera-Ton: Sollvorrat %.1f Bilder", gAinTarget.load()); }   /* 2.8.5 (Fable N5) */
     auto db = [](float v) { return v > 1e-5f ? 20 * std::log10(v) : -100.0f; };
     std::string a = "["; for (size_t k = 0; k < gIn.size(); k++) { In* I = gIn[k]; if (k) a += ","; std::string pp = "["; for (int q = 0; q < std::min(8, I->ach / 2); q++) { if (q) pp += ","; pp += jn(std::lround(db(I->pairPk[q]))); } pp += "]";
       a += JW().n("i", (double)k).n("ch", I->ach).n("pair", I->apair).n("det", I->adet).n("gain", std::lround(db(I->again) * 10) / 10.0).b("mute", I->amute).b("afv", I->afv).n("delay", I->adelay).n("L", std::lround(db(I->pkL))).n("R", std::lround(db(I->pkR))).k("pairs").raw(pp).done(); }
@@ -1576,7 +1570,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (ch) for (auto& kv : gEnc) { encFreeGpu(kv.second); encOpen(kv.second); }
       if (ch) for (auto& kv : gDl) { DlOut* O = kv.second; bool ms = O->master; int dv = O->dev; dlClose(O); O->master = ms; O->dev = dv; O->next = 0; std::string e = dlOpen(O); if (!e.empty()) { logf("SDI-Ausgang %d: %s", O->id, e.c_str()); O->dead = true; } } mkTex(pgm, w, h, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); mkTex(pvw, w, h, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); }); return r.done(); }
   if (c == "stats") { { PROCESS_MEMORY_COUNTERS pm = {}; if (GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof pm)) r.n("memMB", std::round(pm.WorkingSetSize / 1048576.0)); } std::lock_guard<std::mutex> l(gSM); r.t("queuePrio", gQueuePrio).n("fps", gS.fps).n("target", (double)gFpsN / gFpsD).n("cpuMs", gS.cpuMs).n("cpuMsMax", gS.cpuMsMax).n("gpuMs", gS.gpuMs).n("gpuMsMax", gS.gpuMsMax)
-      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gSnapWins()).n("modeFix", (double)gModeFixN.load()).n("winRe", (double)gWinReN.load()).n("stallBlk", (double)gStallBlk.load()).b("notLong", gNotLong).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("sdiUnder", (double)gSdiUnderT).n("feedGapMs", gFeedGapNow.exchange(0) / 1000.0).n("feedGapMaxMs", gFeedGapMax.load() / 1000.0).n("schedMs", gSchedNow.exchange(0) / 1000.0).n("schedMaxMs", gSchedMax.load() / 1000.0).n("sdiRep", (double)gSdiRepT).n("monSkip", (double)gMonSkipT).n("sdiLate", (double)gSdiLateT).n("braceN", (double)gBraceN).n("ainFill", (double)gAinFill).n("ainTrim", (double)gAinTrim).n("pvEnc", (double)gPvEnc).n("pvDrop", (double)gPvDrop).n("pvEncMs", gPvEncUs / 1000.0).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).n("bits", gBits); sysJson(r); return r.done(); }
+      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gSnapWins()).n("modeFix", (double)gModeFixN.load()).n("winRe", (double)gWinReN.load()).n("stallBlk", (double)gStallBlk.load()).b("notLong", gNotLong).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("sdiUnder", (double)gSdiUnderT).n("feedGapMs", gFeedGapNow.exchange(0) / 1000.0).n("feedGapMaxMs", gFeedGapMax.load() / 1000.0).n("schedMs", gSchedNow.exchange(0) / 1000.0).n("schedMaxMs", gSchedMax.load() / 1000.0).n("sdiRep", (double)gSdiRepT).n("monSkip", (double)gMonSkipT).n("sdiLate", (double)gSdiLateT).n("braceN", (double)gBraceN).n("ainReseat", (double)gAinReseat.load()).n("ainTarget", gAinTarget.load()).n("ainFill", (double)gAinFill).n("ainTrim", (double)gAinTrim).n("pvEnc", (double)gPvEnc).n("pvDrop", (double)gPvDrop).n("pvEncMs", gPvEncUs / 1000.0).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).n("bits", gBits); sysJson(r); return r.done(); }
   if (c == "thumb" || c == "probe") { int which = (int)jnum(o, "which", -1), w = (int)jnum(o, "w", 320), h = (int)jnum(o, "h", 180); auto it = o.find("pts"); std::vector<double> pts = it != o.end() ? it->second.a : std::vector<double>();
     w = std::max(16, std::min(1920, w)); h = std::max(9, std::min(1080, h)); bool probe = c == "probe";
     post([=] { if (gRb.pending) { reply(JW().b("ok", false).t("error", "beschäftigt").done()); return; } gRb.pending = true; gRb.fv = 0; gRb.which = which; gRb.w = w; gRb.h = h;

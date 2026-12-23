@@ -62,6 +62,19 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     const e = await call({ c: 'stats' }); ok(e.notLong === false && !e.notbetrieb, 'danach wieder Normalbetrieb');
     const mwq = await call({ c: 'monwant', mon: 0, w: 1280, h: 720, hz: 50 }); ok(mwq.ok !== false, 'Wunschformat eines Monitors lässt sich melden („monwant“)'); ok(typeof e.modeFix === 'number' && typeof e.winRe === 'number', 'Zähler „Format wiederhergestellt“ und „Fenster neu angelegt“ da (' + e.modeFix + ' / ' + e.winRe + ')');
     const br = await call({ c: 'brace', sec: 1 }); ok(br.ok !== false, 'Regie kann einen Umbau ankündigen („brace“)'); }
+  // 2.8.5 (Fable N5): Ton-Angleichung als Simulation – ±20 und ±50 ppm über 2 Stunden Modellzeit, dazu ein Hänger. Keine Lücke, nichts verworfen, Vorrat im Band.
+  { const long = o => new Promise(r => { const i = ++id; W.set(i, r); const b = Object.assign({}, o); b.id = i; ctl.write(JSON.stringify(b) + '\n'); setTimeout(() => { if (W.has(i)) { W.delete(i); r({ ok: false, error: 'Zeit' }); } }, 240000); });
+    const lim = 0.5 * 2 * Math.PI * 1000 / 48000 * 1.25;   // größter Schritt zwischen zwei Proben eines sauberen 1-kHz-Tons (+25 %)
+    for (const ppm of [20, -20, 50, -50]) { const t0 = Date.now(); const s = await long({ c: 'aresim', ppm, sec: 7200, fps: 50 }); console.log('Ton-Angleichung', ppm, 'ppm, 2 h:', JSON.stringify(s), '·', Date.now() - t0, 'ms');
+      ok(s.ok && s.fill === 0 && s.trim === 0 && s.reseat === 0, ppm + ' ppm über 2 h: keine Lücke, nichts verworfen, nie neu angesetzt');
+      ok(s.ok && s.maxStep <= lim, ppm + ' ppm: kein Sprung im Ton (größter Schritt ' + (s.maxStep || 0).toFixed(4) + ', erlaubt ' + lim.toFixed(4) + ')');
+      ok(s.ok && s.minMs > -8 && s.maxMs < 8, ppm + ' ppm: Vorrat bleibt im Band (' + (s.minMs || 0).toFixed(1) + ' … ' + (s.maxMs || 0).toFixed(1) + ' ms um das Soll)');
+      ok(s.ok && Math.abs(s.rateMax - 1) <= 0.00051 && Math.abs(s.rateMin - 1) <= 0.00051, ppm + ' ppm: Rate bleibt ruhig (höchstens 500 ppm)'); }
+    const z = await long({ c: 'aresim', ppm: 0, sec: 600, fps: 50 }); ok(z.ok && z.oneToOne > 0.999 && z.corr === 0, 'gleicher Takt: Ton wird durchgehend 1:1 gelesen, ohne Rechnung');
+    const h = await long({ c: 'aresim', ppm: 50, sec: 600, fps: 50, hangAt: 300, hangSec: 0.4 }); console.log('Ton-Angleichung mit Hänger 0,4 s:', JSON.stringify(h));
+    ok(h.ok && h.reseat === 1 && h.fill === 0, 'nach einem Hänger von 0,4 s wird genau einmal neu angesetzt, ohne Stille-Loch');
+    ok(h.ok && h.maxStepAfter <= lim && h.maxStep <= lim, 'das Neuansetzen knackt nicht (Überblendung; größter Schritt ' + (h.maxStepAfter || 0).toFixed(4) + ')');
+    const tg = await call({ c: 'audio', target: 4 }); const st5 = await call({ c: 'stats' }); ok(st5.ainTarget === 4, 'Sollvorrat einstellbar (jetzt ' + st5.ainTarget + ' Bilder)'); await call({ c: 'audio', target: 3 }); void tg; }
   // 2.8.5 (Fable N2): Takt-Schleife hängt 6 s – der Steuerkanal muss trotzdem sofort antworten und den Notbetrieb melden
   { await call({ c: 'ovl', layer: 0, src: -1, sec: 0 }); await call({ c: 'pvset', l: [] }); await sleep(500); const before = await call({ c: 'outs' });
     await call({ c: 'hang', ms: 6000 }); await sleep(1500); let worst = 0, okN = 0, not = false;

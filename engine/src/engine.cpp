@@ -36,7 +36,7 @@
 #include "json.h"
 #include "aresync.h"
 
-#define FZ_VERSION "0.14.1"
+#define FZ_VERSION "0.15.0"
 template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 static std::string narrow(const wchar_t* w) { if (!w) return ""; int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr); std::string s(n > 0 ? n - 1 : 0, '\0'); if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr); return s; }
 static std::string bstr(BSTR b) { std::string s = narrow(b); if (b) SysFreeString(b); return s; }
@@ -581,6 +581,19 @@ static void enumDeckLink() {
   IDeckLinkIterator* it = nullptr; if (FAILED(CoCreateInstance(CLSID_CDeckLinkIterator, nullptr, CLSCTX_ALL, IID_IDeckLinkIterator, (void**)&it)) || !it) { logf("DeckLink-Treiber nicht gefunden"); return; }
   IDeckLink* d = nullptr; while (it->Next(&d) == S_OK) { In* I = new In(); I->idx = (int)gIn.size(); I->dl = d; BSTR n = nullptr; d->GetDisplayName(&n); I->name = bstr(n); gIn.push_back(I); } rel(it); logf("DeckLink: %zu Anschlüsse", gIn.size());
 }
+/* 2.8.6 (Fable R11-5): Warum lässt sich ein Anschluss nicht als Eingang öffnen? Der echte Grund statt pauschal „belegt“.
+   Rückgabe: kurzes Wort für die Liste (status) und ein Satz (why). */
+static bool dlUsedOut(int i);
+static void inWhy(In* I, HRESULT hr, std::string& status, std::string& why) {
+  if (dlUsedOut(I->idx)) { status = "Ausgang"; why = "Dieser Anschluss läuft gerade als SDI-Ausgang – als Eingang erst, wenn der Ausgang entfernt ist"; return; }
+  IDeckLinkStatus* st = nullptr; LONGLONG dup = 0; bool inact = false; if (I->dl->QueryInterface(IID_IDeckLinkStatus, (void**)&st) == S_OK && st) { if (st->GetInt(bmdDeckLinkStatusDuplexMode, &dup) == S_OK && dup == bmdDuplexStatusInactive) inact = true; st->Release(); }
+  IDeckLinkAttributes* at = nullptr; LONGLONG io = -1, pair = 0; if (I->dl->QueryInterface(IID_IDeckLinkAttributes, (void**)&at) == S_OK && at) { at->GetInt(BMDDeckLinkVideoIOSupport, &io); at->GetInt(BMDDeckLinkPairedDevicePersistentID, &pair); at->Release(); }
+  std::string partner; if (pair) for (In* J : gIn) { if (J == I) continue; IDeckLinkAttributes* a2 = nullptr; LONGLONG pid = 0; if (J->dl->QueryInterface(IID_IDeckLinkAttributes, (void**)&a2) == S_OK && a2) { if (a2->GetInt(BMDDeckLinkPersistentID, &pid) == S_OK && pid == pair) partner = J->name; a2->Release(); } }
+  if (inact) { status = "abgeschaltet"; why = "Dieser Anschluss ist auf der Karte abgeschaltet: Je zwei Anschlüsse bilden ein Paar" + (partner.empty() ? std::string("") : " (Partner: " + partner + ")") + ", und der Partner läuft als Ein- und Ausgang zugleich. Umstellen in Blackmagic Desktop Video Setup (Connector Mapping)"; return; }
+  if (io >= 0 && !(io & bmdDeviceSupportsCapture)) { status = "nur Ausgang"; why = "Dieser Anschluss kann in der jetzigen Karten-Einstellung nur ausgeben (Blackmagic Desktop Video Setup)"; return; }
+  char hx[16]; snprintf(hx, sizeof hx, "0x%08lX", (unsigned long)hr);
+  if (hr == E_ACCESSDENIED) { status = "belegt"; why = std::string("Ein anderes Programm benutzt diesen Anschluss (vMix, OBS, Media Express, Kamera-Kachel mit „DeckLink direkt“)") + (partner.empty() ? "" : " oder sein Partner-Anschluss " + partner + " läuft als Ausgang"); return; }
+  status = "Fehler"; why = std::string("Die Karte hat den Eingang abgelehnt (Code ") + hx + ")" + (partner.empty() ? "" : " – der Partner-Anschluss " + partner + " teilt sich die Einheit, läuft er als Ausgang, geht hier kein Eingang"); }
 static std::string openInput(int i) {
   if (i < 0 || i >= (int)gIn.size()) return "Eingang gibt es nicht"; In* I = gIn[i]; if (I->open) return "";
   if (I->dl->QueryInterface(IID_IDeckLinkInput, (void**)&I->in) != S_OK || !I->in) { I->status = "Fehler"; return I->err = "Anschluss ist kein Eingang (Desktop Video Setup prüfen)"; }
@@ -588,7 +601,7 @@ static std::string openInput(int i) {
   BMDDisplayMode modes[] = {bmdModeHD1080i50, bmdModeHD1080p50, bmdModeHD1080p25, bmdModeHD720p50, bmdModeHD1080p5994, bmdModeHD1080i5994, bmdMode4K2160p50, bmdMode4K2160p25};
   I->pf = gBits >= 10 ? bmdFormat10BitYUV : bmdFormat8BitYUV; HRESULT hr = E_FAIL; for (BMDDisplayMode m : modes) { hr = I->in->EnableVideoInput(m, I->pf, bmdVideoInputEnableFormatDetection); if (hr == S_OK) { I->cur = m; break; } }
   if (hr == S_OK) { I->ach = 0; for (int c : {16, 8, 2}) if (I->in->EnableAudioInput(bmdAudioSampleRate48kHz, bmdAudioSampleType32bitInteger, c) == S_OK) { I->ach = c; break; } { std::lock_guard<std::mutex> l(I->am); I->ar.reset(); } }
-  if (hr != S_OK || I->in->StartStreams() != S_OK) { I->in->DisableVideoInput(); I->in->SetCallback(nullptr); rel(I->in); I->cb->Release(); I->cb = nullptr; I->al->Release(); I->al = nullptr; I->status = "belegt"; return I->err = "Eingang lässt sich nicht öffnen – belegt (Kamera-Kachel der Regie mit „DeckLink direkt“, vMix/OBS) oder als Ausgang eingestellt?"; }
+  if (hr != S_OK || I->in->StartStreams() != S_OK) { I->in->DisableVideoInput(); I->in->SetCallback(nullptr); rel(I->in); I->cb->Release(); I->cb = nullptr; I->al->Release(); I->al = nullptr; std::string stt, why; inWhy(I, hr == S_OK ? E_FAIL : hr, stt, why); I->status = stt; logf("Eingang %d (%s) lässt sich nicht öffnen: %s", i, I->name.c_str(), why.c_str()); return I->err = why; }
   I->open = true; I->status = "offen"; I->err = ""; logf("Eingang %d offen", i); return "";
 }
 static void teardown(In* I, IDeckLinkInput* in, Cb* cb, Alloc* al) {
@@ -779,6 +792,7 @@ static void identDraw(uint8_t* d, int w, int h, int rowB, int n, const std::stri
       double R = (R0 + R1) / 2, G = (G0 + G1) / 2, B = (B0 + B1) / 2;
       o[x * 2] = (uint8_t)std::lround(128 - 0.1006 * R - 0.3386 * G + 0.4392 * B); o[x * 2 + 1] = Y(R0, G0, B0); o[x * 2 + 2] = (uint8_t)std::lround(128 + 0.4392 * R - 0.3989 * G - 0.0403 * B); o[x * 2 + 3] = Y(R1, G1, B1); } }
   SelectObject(dc, ob); DeleteObject(bm); DeleteDC(dc); }
+static bool dlUsedOut(int i) { std::lock_guard<std::mutex> l(gSnapM); return gSnap.dlDevs.count(i) > 0; }   /* R11-5: läuft dieser Anschluss gerade als SDI-Ausgang? */
 static std::string dlIdent(int secs) {
   if (gIdentRun.exchange(true)) return "[]";
   static const COLORREF C[8] = {RGB(200, 40, 40), RGB(30, 120, 220), RGB(30, 160, 80), RGB(220, 140, 20), RGB(140, 60, 200), RGB(20, 160, 170), RGB(210, 60, 140), RGB(110, 110, 120)};
@@ -1275,6 +1289,7 @@ static void pipDraw(Tex& dst) {
     if (round) { gEx[0] = P.x * dst.w; gEx[1] = P.y * dst.h; gEx[2] = P.w * dst.w; gEx[3] = P.h * dst.h; gEx[4] = P.r * dst.h; gEx[5] = P.bw * dst.h; gEx[8] = P.bc[0]; gEx[9] = P.bc[1]; gEx[10] = P.bc[2]; gEx[11] = 1; }
     draw(rtv(dst.rtv), dst.w, dst.h, T->srv, round ? psoPip : psoTex, P.x, P.y, P.w, P.h, P.a, -1, 0); } }
 #include "sysmon.h"
+static std::atomic<double> gPlKeepUntil{0};   /* R11-8: bis dahin startet ein am Ende stehender Clip nicht von vorn (cut/take mit keep) */
 #include "player.h"
 #include "audio_dev.h"
 #include "asio_host.h"
@@ -1489,8 +1504,10 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   std::string c = jstr(o, "c"); JW r; r.b("ok", true);
   if (c == "hello") { { wchar_t me[MAX_PATH] = L""; GetModuleFileNameW(nullptr, me, MAX_PATH); r.n("pid", (double)GetCurrentProcessId()).t("exe", narrow(me)); } r.t("version", FZ_VERSION).b("player", ffAvailable()).t("gpu", gGpuName).b("warp", gWarp).n("inputs", (double)gIn.size()).t("luid", std::to_string((long)gLuid.HighPart) + "," + std::to_string((unsigned long)gLuid.LowPart)).n("vendor", gGpuVen).n("device", gGpuDev).n("vramMB", gVramTotalMB); return r.done(); }
   if (c == "adapters") return r.k("list").raw(adapterList()).done();
-  if (c == "inputs") { std::string a = "["; for (size_t i = 0; i < gIn.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("open", gIn[i]->open).b("sig", gIn[i]->open && gIn[i]->hasImg && inSig(gIn[i])).done(); } return r.k("list").raw(a + "]").done(); }
-  if (c == "open") { int i = (int)jnum(o, "i", -1); std::string e; std::mutex mm; std::condition_variable cv; bool d = false; if (gDlN > 0) brace("Kamera-Eingang wird geöffnet");
+  if (c == "inputs") { std::string a = "["; for (size_t i = 0; i < gIn.size(); i++) { if (i) a += ","; const bool bo = dlUsedOut((int)i); a += JW().n("i", (double)i).t("name", gIn[i]->name).b("open", gIn[i]->open).b("sig", gIn[i]->open && gIn[i]->hasImg && inSig(gIn[i])).b("busyOut", bo).b("can", !bo).t("status", bo ? "Ausgang" : gIn[i]->open ? "offen" : gIn[i]->status).t("why", bo ? "läuft als SDI-Ausgang" : gIn[i]->open ? "" : gIn[i]->err).done(); }   /* R11-5: busyOut/can – belegte Ausgänge nicht als Eingang anbieten */ return r.k("list").raw(a + "]").done(); }
+  if (c == "open") { int i = (int)jnum(o, "i", -1); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
+    if (dlUsedOut(i)) return JW().b("ok", false).t("status", "Ausgang").t("error", "Dieser Anschluss läuft gerade als SDI-Ausgang – als Eingang erst, wenn der Ausgang entfernt ist").done();   /* R11-5 */
+    if (gDlN > 0) brace("Kamera-Eingang wird geöffnet");
     (void)d; if (!onLoop([&] { e = openInput(i); })) return JW().b("ok", false).t("error", "Maschine wird beendet").done();   /* 2.8.5 (Fable N2): wartet sicher, gibt beim Beenden auf */
     if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.done(); }
   if (c == "close") { int i = (int)jnum(o, "i", -1); brace("Kamera-Eingang wird geschlossen"); post([=] { closeInput(i); }); return r.done(); }
@@ -1567,8 +1584,8 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "svcstart" || c == "svcstop" || c == "svcin" || c == "svclist") return svcHandle(c, o);
   if (c == "asrsrc") { if (o.count("src")) gAsrSrc = std::max(-1, std::min(63, (int)jnum(o, "src", -1))); return r.n("src", gAsrSrc.load()).b("conn", gAsrConn).done(); }   // Erkennungs-Ton: -1 Programm, sonst Eingang
   if (c == "pvw") { gPvw = (int)jnum(o, "src", -1); return r.done(); }
-  if (c == "cut") { int s = (int)jnum(o, "src", -1); post([=] { tOn = false; gPgm = s; }); return r.done(); }
-  if (c == "take") { int tr = (int)jnum(o, "tr", 0); double sec = jnum(o, "sec", 0); post([=] { takeTo(gPvw, tr, sec); }); return r.done(); }
+  if (c == "cut") { int s = (int)jnum(o, "src", -1); if (jnum(o, "keep", 0) != 0) gPlKeepUntil = qnow() + 1.0; post([=] { tOn = false; gPgm = s; }); return r.done(); }
+  if (c == "take") { int tr = (int)jnum(o, "tr", 0); double sec = jnum(o, "sec", 0); if (jnum(o, "keep", 0) != 0) gPlKeepUntil = qnow() + sec + 1.0; post([=] { takeTo(gPvw, tr, sec); }); return r.done(); }
   if (c == "adevs" || c == "ain" || c == "amon") return adHandle(c, o);
   if (c == "asiolist" || c == "asio" || c == "asiopanel") return asioHandle(c, o);
   if (c == "strip" || c == "bus" || c == "mastercfg" || c == "mixstate" || c == "solo" || c == "talk" || c == "spec") return mixHandle(c, o);
@@ -1613,7 +1630,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "pvset") return pvSet(o);
   if (c == "pv") return pvGet(o);
   if (c == "dlident") { int sec = std::max(3, std::min(60, (int)jnum(o, "sec", 15))); return r.k("list").raw(dlIdent(sec)).done(); }
-  if (c == "dlouts") { std::string a = "["; bool f = true; for (size_t i = 0; i < gIn.size(); i++) { IDeckLinkOutput* o = nullptr; if (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) == S_OK && o) { o->Release(); if (!f) a += ","; f = false; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("busyIn", gIn[i]->open).done(); } } return r.k("list").raw(a + "]").done(); }
+  if (c == "dlouts") { std::string a = "["; bool f = true; for (size_t i = 0; i < gIn.size(); i++) { IDeckLinkOutput* o = nullptr; if (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) == S_OK && o) { o->Release(); if (!f) a += ","; f = false; const bool bo = dlUsedOut((int)i); a += JW().n("i", (double)i).t("name", gIn[i]->name).b("busyIn", gIn[i]->open).b("busyOut", bo).b("can", !bo && !gIn[i]->open).done(); }   /* R11-5: busyOut/can – schon laufende Ausgänge nicht noch einmal anbieten */ } return r.k("list").raw(a + "]").done(); }
   if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = (int)jnum(o, "src", 0); sr = sr == SRC_BLACK || (sr > SRC_VIEW0 && sr <= SRC_VIEW0 + 12) ? sr : std::max(0, std::min(4, sr)); bool ms = jnum(o, "master", 0) != 0; int id = wantId(o); std::string e; std::mutex mm; std::condition_variable cv; bool d = false; if (gDlN > 0) brace("SDI-Ausgang wird angelegt");
     (void)d; if (!onLoop([&] { bool ms2 = ms || (gWantKind == 1 && gWantDev == dv && !dlMaster()); DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms2; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms2) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; gWantKind = 1; gWantDev = dv; /* Meldung kommt einmal aus der Takt-Schleife („Taktgeber … wieder da“) */ } gDl[id] = O; } else delete O; })) return JW().b("ok", false).t("error", "Maschine wird beendet").done(); if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.n("win", id).done(); }
   if (c == "dlclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); brace("SDI-Ausgang wird freigegeben"); post([=] { auto it = gDl.find(id); if (it != gDl.end()) { DlOut* O = it->second; gDl.erase(it); dlCloseAsync(O); } }); return r.done(); }

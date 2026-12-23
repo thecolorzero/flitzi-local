@@ -34,6 +34,12 @@ const f = n => path.join(TMP, n);
   ok(aPeak > 0.05, 'Clip-Ton in der Maschinen-Summe (Spitze ' + aPeak.toFixed(3) + ')');
   await sleep(2600); const s2 = await pl(0); console.log('am Ende', JSON.stringify(s2)); ok(s2.state === 'ende', 'HOLD am Clip-Ende');
   ok(s2.under < 15, 'kaum Nachlade-Lücken (' + s2.under + ')');
+  // 2.8.6 (Fable R11-8): Ein am Ende stehender Clip startet nur bei einem echten neuen Einsatz von vorn – nicht nach FTB und nicht nach einem kurzen Umschalten
+  { await call({ c: 'cut', src: -1 }); await sleep(900); await call({ c: 'cut', src: 2000 }); await sleep(500); const a = await pl(0); ok(a.state === 'ende', 'Schwarz und zurück (FTB): Clip bleibt am Ende stehen (' + a.state + ')');
+    await call({ c: 'cut', src: 1000 }); await sleep(150); await call({ c: 'cut', src: 2000 }); await sleep(500); const b = await pl(0); ok(b.state === 'ende', 'nur einen Augenblick vom Programm: bleibt stehen (' + b.state + ')');
+    await call({ c: 'cut', src: 1000 }); await sleep(1200); await call({ c: 'cut', src: 2000, keep: 1 }); await sleep(500); const c = await pl(0); ok(c.state === 'ende', 'cut mit keep: bleibt stehen (' + c.state + ')');
+    await call({ c: 'cut', src: 1000 }); await sleep(1200); await call({ c: 'cut', src: 2000 }); await sleep(700); const d = await pl(0); ok(d.state === 'läuft' && d.pos < 1.6, 'echter neuer Einsatz nach anderem Programm: startet von vorn (' + d.state + ', ' + d.pos + ')');
+    await sleep(3000); ok((await pl(0)).state === 'ende', 'läuft wieder bis zum Ende'); }
 
   // 1b) Runde 7: beendeten Clip neu starten – „Von vorn“ (seek 0 + play) und erneut cue + play (wie CUT auf gelaufenen Clip)
   await call({ c: 'plseek', p: 0, t: 0 }); await call({ c: 'plplay', p: 0 }); await sleep(1200); const r1 = await pl(0); console.log('Von vorn', JSON.stringify(r1));

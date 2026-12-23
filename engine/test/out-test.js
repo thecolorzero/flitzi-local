@@ -56,6 +56,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     ok(m.notLong === false && b.notLong === false, 'unter 2 s gilt der Stillstand als kurz: Standbild mit Ton, kein Notbild');
     await call({ c: 'hang', ms: 3000 }); await sleep(2500); const l = await call({ c: 'stats' }); ok(l.notLong === true, 'ab 2 s gilt der Stillstand als lang (Notbild/Schwarz je nach Einstellung)'); await sleep(1500);
     const e = await call({ c: 'stats' }); ok(e.notLong === false && !e.notbetrieb, 'danach wieder Normalbetrieb');
+    const mwq = await call({ c: 'monwant', mon: 0, w: 1280, h: 720, hz: 50 }); ok(mwq.ok !== false, 'Wunschformat eines Monitors lässt sich melden („monwant“)'); ok(typeof e.modeFix === 'number' && typeof e.winRe === 'number', 'Zähler „Format wiederhergestellt“ und „Fenster neu angelegt“ da (' + e.modeFix + ' / ' + e.winRe + ')');
     const br = await call({ c: 'brace', sec: 1 }); ok(br.ok !== false, 'Regie kann einen Umbau ankündigen („brace“)'); }
   // 2.8.5 (Fable N2): Takt-Schleife hängt 6 s – der Steuerkanal muss trotzdem sofort antworten und den Notbetrieb melden
   { await call({ c: 'ovl', layer: 0, src: -1, sec: 0 }); await call({ c: 'pvset', l: [] }); await sleep(500); const before = await call({ c: 'outs' });

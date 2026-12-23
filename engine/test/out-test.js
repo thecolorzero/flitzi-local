@@ -48,7 +48,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   for (const src of [2007, 0, 6000]) { await call({ c: 'ovl', layer: 0, src, sec: 0 }); await sleep(400); const s3 = await call({ c: 'stats' }); ok(s3.ok, 'Ebene mit Quelle ' + src + ' ohne Bild: Maschine läuft weiter'); }
   await call({ c: 'ovl', layer: 0, src: -1, sec: 0 });
   // 4) Zähler für die Systemlast
-  const st = await call({ c: 'stats' }); for (const k of ['sdiUnder', 'sdiRep', 'monSkip', 'braceN', 'pvEnc', 'pvDrop', 'pvEncMs', 'notCount', 'late', 'sdiLate', 'ainFill', 'ainTrim']) ok(typeof st[k] === 'number', 'Zähler „' + k + '“ da (' + st[k] + ')');
+  const st = await call({ c: 'stats' }); for (const k of ['feedGapMs', 'feedGapMaxMs', 'schedMs', 'schedMaxMs', 'sdiUnder', 'sdiRep', 'monSkip', 'braceN', 'pvEnc', 'pvDrop', 'pvEncMs', 'notCount', 'late', 'sdiLate', 'ainFill', 'ainTrim']) ok(typeof st[k] === 'number', 'Zähler „' + k + '“ da (' + st[k] + ')');
   // 5) Regie-Vorschau: mehrere Quellen gleichzeitig, drei JPEG-Fäden
   await call({ c: 'pvset', l: [-1, 25, 1, -2, 25, 1, 1000, 25, 0, -1, 10, 0] }); await sleep(3000); const p1 = await call({ c: 'stats' }); await sleep(2000); const p2 = await call({ c: 'stats' });
   const rate = ((p2.pvEnc || 0) - (p1.pvEnc || 0)) / 2; console.log('Vorschaubilder je s:', rate, '· Zeit je Bild', p2.pvEncMs, 'ms · ausgelassen', p2.pvDrop);

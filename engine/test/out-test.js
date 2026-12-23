@@ -17,7 +17,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   if (!w1.ok || !mo) console.log('Hinweis: kein Monitor im CI – Fenster-Teil nur eingeschränkt prüfbar');
   if (mo) { ok(mo.sync === false, 'Monitor mit master:true ist nicht Taktgeber');
     const ms = await call({ c: 'master', id: mo.win }); ok(ms.ok === false && /SDI/.test(ms.error || ''), '„master“ auf einen Monitor wird abgelehnt: ' + (ms.error || ''));
-    let st = await call({ c: 'stats' }); ok(/Uhr/.test(st.clock || ''), 'Takt kommt von der Uhr der Maschine: ' + st.clock);
+    let st = await call({ c: 'stats' }); ok(/Uhr der Maschine/.test(st.clock || ''), 'ohne SDI: Takt kommt von der Uhr der Maschine: ' + st.clock);
     // 2) „Nichts“ = schwarz: Fenster bleibt, Quelle −1
     const s1 = await call({ c: 'src', id: mo.win, src: -1 }); ok(s1.ok !== false, 'Quelle −1 (schwarz) angenommen'); await sleep(400);
     outs = await call({ c: 'outs' }); const m2 = (outs.list || []).find(o => o.win === mo.win); ok(m2 && m2.src === -1, 'Monitor-Ausgang bleibt offen und zeigt schwarz (Quelle ' + (m2 && m2.src) + ')');

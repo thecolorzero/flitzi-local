@@ -502,7 +502,7 @@ static float gMpkL = 0, gMpkR = 0; static double gTonePh = 0; static std::mutex 
 static std::mutex gAsrM; static std::deque<std::vector<float>> gAsrQ; static std::condition_variable gAsrCv; static std::atomic<bool> gAsrConn{false}; static std::atomic<int> gAsrSrc{-1}; static std::vector<float> gAsrBlk;
 static const ABlk* aBlk(int64_t tick);
 /* ---------- Notbetrieb: hängt die Takt-Schleife (Treiber, Grafikkarte), füttert ein eigener Faden die SDI-Ausgänge weiter – Standbild oder Notbild, Ton still ---------- */
-static std::atomic<double> gBeat{0}, gTickT{0}; static bool gClkFb = false; static int* gClkFail = nullptr; static int gWantKind = 0, gWantDev = -1;   // gewählter Taktgeber (1 = SDI-Buchse gWantDev, 2 = Monitor gWantDev); bleibt, auch wenn der Ausgang kurz weg ist   // gTickT: Zeitpunkt des letzten Takts (Bildwechsel des Taktgebers)
+static std::atomic<double> gBeat{0}, gTickT{0}; static bool gClkFb = false, gClkAuto = false; static std::atomic<void*> gClkD{nullptr};   // gClkD: SDI-Ausgang, der gerade den Takt gibt static int* gClkFail = nullptr; static int gWantKind = 0, gWantDev = -1;   // gewählter Taktgeber (1 = SDI-Buchse gWantDev, 2 = Monitor gWantDev); bleibt, auch wenn der Ausgang kurz weg ist   // gTickT: Zeitpunkt des letzten Takts (Bildwechsel des Taktgebers)
 static std::atomic<double> gBeatDummy{0}; static std::atomic<bool> gNot{false}; static std::atomic<uint64_t> gNotN{0}, gNotFr{0}; static std::atomic<int> gNotMode{0};   // 0 Standbild, 1 Notbild, 2 Schwarz
 /* 2.8.1 Polster: Umbauten, die Windows/Treiber kurz festhalten können (Bildschirmmodus, Monitor-Fenster, SDI-Ausgang, Kamera-Eingang, Format),
    werden angekündigt. Bleibt die Takt-Schleife dabei stehen, legen die Zubringer aller SDI-Ausgänge Wiederholungen des letzten Bildes (Ton still)
@@ -781,7 +781,7 @@ static void dlSteer(DlOut* O) {
   double n = (double)O->wN, den = n * O->sxx - O->sx * O->sx; double slope = den > 0 ? (n * O->sxy - O->sx * O->sy) / den : 0;   // s/s
   double err = slope * 1e6;   // ppm: > 0 = Karte zeigt ihre Bilder immer später gegen den Takt = Karte langsamer
   O->wT = 0; O->phU = 0; O->phLast = -1;
-  bool steer = O->ppmOk && !O->master && !dlRefLocked(O);
+  bool steer = O->ppmOk && !O->master && (void*)O != gClkD.load() && !dlRefLocked(O);
   if (!steer) { if (O->ppm != 0 && O->cfg) { O->ppm = 0; O->ppmAcc = 0; O->cfg->SetInt(bmdDeckLinkConfigClockTimingAdjustment, 0); } return; }
   if (std::fabs(O->lastDelta) > 8 && std::fabs(err) > std::fabs(O->lastErr) * 1.3 && (err > 0) == (O->lastErr > 0)) { O->ppmSign = -O->ppmSign; O->ppmAcc = 0; logf("SDI %s: Richtung der Takt-Nachführung umgedreht", O->name.c_str()); }   // Karte reagiert andersherum
   double delta = O->ppmSign * err * 0.7; double na = std::max(-127.0, std::min(127.0, O->ppmAcc + delta)); O->lastDelta = na - O->ppmAcc; O->lastErr = err; O->ppmAcc = na;
@@ -1196,6 +1196,11 @@ static void renderLoop() {
         for (auto& kv : gDl) { DlOut* x = kv.second; if (x != setD && !x->dead && x->out && dlRefLocked(x)) { D = x; break; } }
         if (!D) for (auto& kv : gDl) { DlOut* x = kv.second; if (x != setD && !x->dead && x->out) { D = x; break; } }
         /* 2.8.1: kein Ersatz-Takt vom Monitor – ohne SDI läuft die Uhr der Maschine */ }
+      /* 2.8.1 (Cihan 23.12.): Sync gibt es nur bei SDI. Ist keiner ausdrücklich gewählt, aber ein SDI-Ausgang da, nimmt die Maschine automatisch
+         einen SDI-Ausgang (mit Referenz zuerst) – erst ohne jeden SDI-Ausgang läuft sie auf ihrer eigenen Uhr. */
+      gClkAuto = false; if (!D && gWantKind == 0) { for (auto& kv : gDl) { DlOut* x = kv.second; if (!x->dead && x->out && dlRefLocked(x)) { D = x; break; } }
+        if (!D) for (auto& kv : gDl) { DlOut* x = kv.second; if (!x->dead && x->out) { D = x; break; } } gClkAuto = D != nullptr; }
+      gClkD = D;
       void* clk = D ? (void*)D : (void*)M; if (clk != lastClk) { if (M) M->lastVb = 0;   /* gerade erst Taktgeber: alte Zeit zählt nicht als Aussetzer */ if (D) while (WaitForSingleObject(D->tick, 0) == WAIT_OBJECT_0) {}   // aufgestaute Takte verwerfen (sonst kurzer Bildsturm)
         if (inFb && clk != (void*)setD && clk != (void*)setM) logf("Taktgeber ausgefallen – Ersatz-Takt kommt jetzt von %s", D ? ("SDI " + std::to_string(D->dev + 1)).c_str() : M ? ("Monitor " + std::to_string(M->monitor + 1)).c_str() : "interner Uhr"); lastClk = clk; }
       gClkFb = inFb; gClkFail = &failN; }
@@ -1238,7 +1243,7 @@ static void renderLoop() {
       SYSTEM_INFO sinfo; GetSystemInfo(&sinfo); pk0 = pk; pu0 = pu; si0 = si; sk0 = sk; su0 = su;
       uint64_t gl = 0; for (auto& kv : gWins) gl += kv.second->glitches; for (auto& kv : gDl) gl += kv.second->late + kv.second->dropped;
       std::lock_guard<std::mutex> l(gSM); gS.fps = n / dt; gS.cpuMs = n ? sumC / n : 0; gS.cpuMsMax = mxC; gS.gpuMs = gN ? sumG / gN : 0; gS.gpuMsMax = mxG; gS.frames += n; gS.late += late; gS.glitches = gl;
-      gS.cpuProc = sysT > 0 ? proc / sysT * 100 : 0; gS.cpuSys = sysT > 0 ? (sysT - idle) / sysT * 100 : 0; gS.clock = (D ? "SDI " + std::to_string(D->dev + 1) : M ? "Monitor " + std::to_string(M->monitor + 1) : std::string("Uhr")) + (gClkFb ? " (Ersatz)" : ""); gS.free = flyN > 0; gS.ref = D ? (dlRefLocked(D) ? 1 : 0) : -1; flyN = 0;
+      gS.cpuProc = sysT > 0 ? proc / sysT * 100 : 0; gS.cpuSys = sysT > 0 ? (sysT - idle) / sysT * 100 : 0; gS.clock = (D ? "SDI " + std::to_string(D->dev + 1) : M ? "Monitor " + std::to_string(M->monitor + 1) : std::string("Uhr der Maschine")) + (gClkFb ? " (Ersatz)" : gClkAuto ? " (automatisch)" : ""); gS.free = flyN > 0; gS.ref = D ? (dlRefLocked(D) ? 1 : 0) : -1; flyN = 0;
       n = 0; sumC = mxC = sumG = mxG = 0; gN = 0; late = 0;
       std::lock_guard<std::mutex> l2(gInM); for (In* I : gIn) { uint64_t f = I->frames, dr = I->dropped; I->rate = (f - I->lf) / dt; I->dropRate = (dr - I->ld) / dt; I->lf = f; I->ld = dr; } }
   }
@@ -1378,7 +1383,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (nd >= 0) { std::lock_guard<std::mutex> l(gNdiOutM); auto n = gNdiOut.find(nd); if (n != gNdiOut.end()) n->second->crop = C; } });
     return r.done(); }
   if (c == "outs") { std::string a = "["; bool f = true; for (auto& kv : gWins) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "monitor").n("mon", kv.second->monitor).b("sync", kv.second->master).n("hz", kv.second->period > 0 ? 1 / kv.second->period : 0).n("dropped", (double)kv.second->glitches).n("delay", kv.second->delay).n("src", kv.second->which).n("w", kv.second->w).n("h", kv.second->h).k("crop").raw(cropJson(kv.second->crop)).done(); }
-    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("under", (double)kv.second->under).n("latMiss", (double)kv.second->latMiss).n("rep", (double)kv.second->rep).n("skip", (double)kv.second->skip).n("aJump", (double)kv.second->aJump).n("ppm", kv.second->ppm.load()).b("ppmOk", kv.second->ppmOk).n("lat", gOutLat).b("direct", kv.second->zc).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
+    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("clock", (void*)kv.second == gClkD.load()).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("under", (double)kv.second->under).n("latMiss", (double)kv.second->latMiss).n("rep", (double)kv.second->rep).n("skip", (double)kv.second->skip).n("aJump", (double)kv.second->aJump).n("ppm", kv.second->ppm.load()).b("ppmOk", kv.second->ppmOk).n("lat", gOutLat).b("direct", kv.second->zc).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
     for (auto& kv : gEnc) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "enc").b("conn", kv.second->conn).n("sent", (double)kv.second->sent).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).done(); }
     return r.n("wantKind", gWantKind).n("wantDev", gWantDev).k("list").raw(a + "]").done(); }
   if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); brace("Monitor-Ausgang wird entfernt"); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }

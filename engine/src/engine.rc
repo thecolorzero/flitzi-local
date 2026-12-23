@@ -1,8 +1,8 @@
 // Versionsangaben der Videomaschine: so steht sie im Task-Manager und in der Windows-Firewall als „Flitzi Local Videomaschine“ (nicht als unbekanntes Programm)
 #include <winver.h>
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,13,0,0
- PRODUCTVERSION 0,13,0,0
+ FILEVERSION 0,14,0,0
+ PRODUCTVERSION 0,14,0,0
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
 BEGIN
@@ -15,8 +15,8 @@ BEGIN
       VALUE "ProductName", "Flitzi Local"
       VALUE "InternalName", "flitzi-engine"
       VALUE "OriginalFilename", "flitzi-engine.exe"
-      VALUE "FileVersion", "0.13.0"
-      VALUE "ProductVersion", "0.13.0"
+      VALUE "FileVersion", "0.14.0"
+      VALUE "ProductVersion", "0.14.0"
       VALUE "LegalCopyright", "diefarbenull"
     END
   END

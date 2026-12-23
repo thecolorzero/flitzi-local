@@ -513,7 +513,7 @@ static std::string k3Handle(const std::string& c, const JObj& o, std::function<v
   JW r; r.b("ok", true); int k = (int)jnum(o, "k", jnum(o, "out", 0)); if (k < 0 || k >= K3_N) return JW().b("ok", false).t("error", "Kulisse 0–3").done();   K3Scene& S = gK3[k];   // „k“ (nicht „id“: das ist die Anfrage-Nummer) K3Scene& S = gK3[k];
   if (c == "k3load") {   // { id, file } – lädt im Hintergrund, Antwort wenn fertig
     std::string file = jstr(o, "file"); if (file.empty()) return JW().b("ok", false).t("error", "Datei fehlt").done();
-    { std::mutex mm; std::condition_variable cv; bool d = false, ok = false; post([&] { ok = k3Init(); std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); }); std::unique_lock<std::mutex> l(mm); cv.wait_for(l, std::chrono::seconds(20), [&] { return d; });
+    { std::mutex mm; std::condition_variable cv; bool d = false, ok = false; post([&] { ok = k3Init(); std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); }); std::unique_lock<std::mutex> l(mm); while (!cv.wait_for(l, std::chrono::seconds(20), [&] { return d; })) logf("Steuerkanal wartet auf die Takt-Schleife …") /* 2.8.3 (Fable B6): nie vor dem Ende zurückkehren – der Auftrag nutzt Werte auf diesem Stapel */;
       if (!ok) return JW().b("ok", false).t("error", k3Err.empty() ? "3D läuft auf dieser Grafikkarte nicht" : k3Err).done(); }
     S.loading++; std::thread([k, file, reply] { K3Scene& S = gK3[k]; std::shared_ptr<K3Data> D; double t0 = qnow(); std::string e = k3Load(file, D); S.loading--;
       if (!e.empty()) { S.err = e; reply(JW().b("ok", false).t("error", e).done()); return; }

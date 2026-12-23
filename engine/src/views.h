@@ -366,8 +366,7 @@ static void pvThreadStart() {
   if (gPvThread.exchange(true)) return;
   for (int t = 0; t < 3; t++) std::thread([] { CoInitializeEx(nullptr, COINIT_MULTITHREADED); while (gRun) { PvJob J; { std::unique_lock<std::mutex> l(gPvM); gPvCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gPvQ.empty() || !gRun; }); if (gPvQ.empty()) continue; J = std::move(gPvQ.front()); gPvQ.pop_front(); }
       const double t0 = qnow(); std::vector<uint8_t> jpg; if (!wicJpeg(J.px.data(), J.w, J.h, 0.82f, jpg)) continue; gPvEnc++; gPvEncUs = (uint64_t)((qnow() - t0) * 1e6);
-      { std::lock_guard<std::mutex> l(gPvM); uint64_t& L = gPvLastSq[(int64_t)J.which * 8192 + J.w]; if (J.sq <= L) { gPvDrop++; continue; } L = J.sq; }   // ein neueres Bild dieser Quelle war schneller fertig
-      pvPipePush(J.which, jpg); if (gPvPipeConn && !gPvJsonWanted) continue;   // eigene Bild-Pipe: kein Base64 über den Steuerkanal
+      { std::lock_guard<std::mutex> l(gPvM); uint64_t& L = gPvLastSq[(int64_t)J.which * 8192 + J.w]; if (J.sq <= L) { gPvDrop++; continue; } L = J.sq; pvPipePush(J.which, jpg); }   // 2.8.3 (Fable B14): prüfen und einreihen unter derselben Sperre if (gPvPipeConn && !gPvJsonWanted) continue;   // eigene Bild-Pipe: kein Base64 über den Steuerkanal
       std::string s; b64(jpg.data(), jpg.size(), s);
       std::lock_guard<std::mutex> l(gPvOutM); PvPic& P = gPvOut[J.which]; P.seq = ++gPvSeq; P.b64.swap(s); } }).detach(); }
 

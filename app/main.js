@@ -279,13 +279,14 @@ function engStart() {
      if (!h || !h.ok || String(h.exe || '').toLowerCase() !== mine) { log('Unter dem Pipe-Namen läuft eine andere Videomaschine (' + ((h && h.exe) || 'alte Version') + ') – wird beendet'); try { ENG.sock.write('{"c":"quit","id":0}\n'); } catch (e) {}
        const op = h && h.pid; try { ENG.sock.destroy(); } catch (e) {} ENG.sock = null; const t0 = Date.now(); while (Date.now() - t0 < 16000 && (op ? pAlive(op) : await pipeUp(ENG_PIPE))) await pSleep(300);
        if (op && pAlive(op)) try { process.kill(op); } catch (e) {} ENG.starting = null; return engStart().then(ok, no); }
-     ENG.pid = h.pid; ENG.adopted = true; ENG.idle = true; try { const z = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); ENG.idle = !(z && z.fmt); } catch (e) {} log('Videomaschine lief nach einem Absturz der Oberfläche weiter – übernommen'); try { await engRaw({ c: 'parent', pid: process.pid }); } catch (e) {}
-     try { const o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); if (o && o.gfx) { GFX.cfg = o.gfx; setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 500); } else if (o && o.fmt) log('Grafik-Ebene fehlt im gespeicherten Zustand – die Oberfläche legt sie beim Start neu an'); } catch (e) {}
+     ENG.pid = h.pid; ENG.adopted = true; ENG.idle = true; { const z = engsRead(); ENG.idle = !(z && z.fmt); } log('Videomaschine lief nach einem Absturz der Oberfläche weiter – übernommen'); try { await engRaw({ c: 'parent', pid: process.pid }); } catch (e) {}
+     try { const o = engsRead(); if (o && o.gfx) { GFX.cfg = o.gfx; setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 500); } else if (o && o.fmt) log('Grafik-Ebene fehlt im gespeicherten Zustand – die Oberfläche legt sie beim Start neu an'); } catch (e) {}
      setTimeout(() => strAdopt().catch(() => {}), 800); engEvent({ t: 'adopt' }); ok(); }, () => {
     ENG.idle = !ENGS.fmt;
     const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : []), { windowsHide: true, stdio: 'ignore', detached: true }); ENG.fatal = '';   /* detached: sonst hängt Node (libuv) die Maschine an einen Job, der sie beim Beenden der App mitreißt – „Ausgänge weiterlaufen lassen“ ging deshalb nie (Runde 6) */
     ENG.proc = p; ENG.pid = p.pid; log('Videomaschine gestartet (pid ' + p.pid + ')'); setTimeout(() => { try { showProf().engineStarted(); } catch (e) {} }, 500);
     p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
+      if (code === 87) { log('Grafikkarte war ausgefallen (Treiber-Reset) – Videomaschine startet neu und stellt die Einrichtung wieder her'); engEvent({ t: 'warn', text: 'Grafikkarte war kurz weg (Treiber-Reset). Die Videomaschine startet neu – SDI ist ein paar Sekunden aus.' }); }
       if (code === 3) { ENG.fatal = 'Die eingestellte Grafikkarte (' + (HWS.adapterName || HWS.adapter) + ') ist nicht da. Einstellungen → Grafikkarte.'; log(ENG.fatal); engEvent({ t: 'fatal', error: ENG.fatal }); return; }   // kein stilles Ausweichen
       if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } });
     engConnect(60).then(ok, e => { ENG.starting = null; no(e); });
@@ -299,10 +300,18 @@ const ENGS_FILE = () => path.join(app.getPath('userData'), 'maschine-zustand.jso
 /* gewählten Taktgeber aus der Maschine übernehmen (er kann auch automatisch zurückkommen, z. B. SDI 5 neu angelegt) – Ersatz-Takt wird nie gespeichert */
 async function engsWant() { if (!ENG.sock) return; try { const r = await engRaw({ c: 'outs' }, 1500); if (!r || !r.ok || r.wantKind == null) return; const K = r.wantKind | 0, D = r.wantDev | 0;
   for (const w of ENGS.wins.values()) w.master = K === 2 && w.mon === D; for (const d of ENGS.dls.values()) d.master = K === 1 && d.dev === D; } catch (e) {} }
+/* 2.8.3 (Fable B11): Zustand der Maschine sicher schreiben – mit App-Version, über eine Zwischendatei (Stromausfall lässt nie eine leere Datei),
+   vorige Fassung bleibt als .bak. Hat eine NEUERE Version gespeichert, überschreibt diese (ältere) App die Datei nicht, sondern legt eine eigene Kopie an. */
+const semv = v => String(v || '0').split('.').map(n => +n || 0).reduce((a, n) => a * 1000 + n, 0);
+let ENGS_OLDWARN = false;
+function engsWrite(o) { o.app = app.getVersion(); const f = ENGS_FILE(); let cur = null; try { cur = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) {}
+  if (cur && cur.app && semv(cur.app) > semv(o.app)) { if (!ENGS_OLDWARN) { ENGS_OLDWARN = true; log('Maschinen-Zustand stammt von der neueren Version ' + cur.app + ' – diese App (' + o.app + ') überschreibt ihn nicht, sondern speichert daneben'); } fs.writeFileSync(f + '.v' + o.app + '.json', JSON.stringify(o)); return; }
+  const tmp = f + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(o)); try { if (fs.existsSync(f)) fs.copyFileSync(f, f + '.bak'); } catch (e) {} fs.renameSync(tmp, f); }
+function engsRead() { const f = ENGS_FILE(); for (const x of [f, f + '.bak']) { try { const o = JSON.parse(fs.readFileSync(x, 'utf8')); if (o && typeof o === 'object') { if (x !== f) log('Maschinen-Zustand war beschädigt – nehme die vorige Fassung (.bak)'); return o; } } catch (e) {} } return null; }
 function engsSave() { clearTimeout(engsT); engsT = setTimeout(async () => { await engsWant(); try {
   const o = ENGS.fmt ? { fmt: ENGS.fmt, inputs: [...ENGS.inputs], indl: [...ENGS.indl], lut: [...ENGS.lut], wins: [...ENGS.wins], dls: [...ENGS.dls], pgm: ENGS.pgm, pvw: ENGS.pvw, pl: [...ENGS.pl], ovl: ENGS.ovl, gfx: GFX.cfg || null } : { fmt: null };
-  fs.writeFileSync(ENGS_FILE(), JSON.stringify(o)); } catch (e) {} }, 400); }
-async function engsAuto() { let o = null; try { o = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); } catch (e) { return; } if (!o || !o.fmt || !engExe() || (ENG.sock && !ENG.idle)) return;
+  engsWrite(o); } catch (e) {} }, 400); }
+async function engsAuto() { let o = null; o = engsRead(); if (!o) return; if (!o || !o.fmt || !engExe() || (ENG.sock && !ENG.idle)) return;
   ENGS.fmt = o.fmt; for (const i of o.inputs || []) ENGS.inputs.add(i); for (const [k, v] of o.indl || []) ENGS.indl.set(k, v); for (const [k, v] of o.lut || []) ENGS.lut.set(k, v);
   for (const [k, v] of o.wins || []) ENGS.wins.set(k, v); for (const [k, v] of o.dls || []) ENGS.dls.set(k, v); ENGS.pgm = o.pgm; ENGS.pvw = o.pvw; for (const [k, v] of o.pl || []) ENGS.pl.set(k, v); ENGS.ovl = o.ovl || {}; if (o.gfx) GFX.cfg = o.gfx;
   log('Start: Einrichtung der Videomaschine wird wiederhergestellt (Format, Eingänge, Ausgänge)'); try { await engStart(); ENG.idle = false; if (!ENG.adopted) await engRestore(); engEvent({ t: 'restart', n: 0, restored: true, auto: true }); } catch (e) { log('Videomaschine Autostart: ' + e.message); } }
@@ -794,7 +803,7 @@ let SETUP_LAST = '';
    Jetzt kommt der letzte bekannte Stand der Oberfläche mit – beim ersten Mal aus der neuesten Sicherung, die einen hat. */
 let SETUP_UI = null;
 function setupLastUi() { if (SETUP_UI) return SETUP_UI; for (const f of setupList().slice(0, 60)) { try { const o = JSON.parse(fs.readFileSync(path.join(SETUP_DIR(), f), 'utf8')); if (o && o.regie) return (SETUP_UI = o.regie); } catch (e) {} } return null; }
-function setupSave(ui, why) { try { fs.mkdirSync(SETUP_DIR(), { recursive: true }); if (ui) SETUP_UI = ui; else ui = setupLastUi(); let eng = null; try { eng = JSON.parse(fs.readFileSync(ENGS_FILE(), 'utf8')); } catch (e) {}
+function setupSave(ui, why) { try { fs.mkdirSync(SETUP_DIR(), { recursive: true }); if (ui) SETUP_UI = ui; else ui = setupLastUi(); let eng = engsRead();
   const sig = require('crypto').createHash('sha1').update(String(ui || '') + JSON.stringify(eng)).digest('hex'); if (sig === SETUP_LAST) return { ok: true, same: true }; SETUP_LAST = sig;
   const d = new Date(), p2 = n => String(n).padStart(2, '0'), ts = d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '-' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds());
   const f = 'einrichtung-' + ts + '-v' + app.getVersion() + '.json'; fs.writeFileSync(path.join(SETUP_DIR(), f), JSON.stringify({ v: 1, app: app.getVersion(), ui: UIV ? UIV.stand + ' · ' + UIV.app : '', at: d.toISOString(), why: why || '', regie: ui || null, maschine: eng }));
@@ -810,7 +819,7 @@ ipcMain.handle('fz-setup', async (e, c) => { c = c || {};
       setupSave(null, 'vor dem Wiederherstellen'); log('Maschinen-Einrichtung wird wiederhergestellt aus ' + c.f + ' – Maschine startet neu');
       ENG.want = false; GFX.cfg = null; try { gfxClose(); } catch (x) {} clearTimeout(engsT); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.indl.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pl.clear(); ENGS.lut.clear(); ENGS.ovl = {};
       const pid = ENG.pid; try { ENG.sock && ENG.sock.write('{"c":"quit","id":0}\n'); } catch (x) {} const t0 = Date.now(); while (pid && pAlive(pid) && Date.now() - t0 < 16000) await pSleep(200); if (pid && pAlive(pid)) try { process.kill(pid); } catch (x) {}
-      fs.writeFileSync(ENGS_FILE(), JSON.stringify(j.maschine)); ENG.starting = null; ENG.adopted = false; ENG.sock = null; await pSleep(300);
+      engsWrite(Object.assign({}, j.maschine)); ENG.starting = null; ENG.adopted = false; ENG.sock = null; await pSleep(300);
       await kernUp(); await engsAuto(); engEvent({ t: 'restart', n: 0, restored: true }); return { ok: true }; } catch (x) { return { ok: false, error: x.message }; } }
   return { ok: false, error: 'unbekannt' }; });
 /* beim Start und dann alle 10 min: Maschinen-Teil sichern (die Oberfläche schickt ihren Teil selbst) */

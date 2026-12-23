@@ -5,6 +5,10 @@ const { spawn } = require('child_process'); const net = require('net'); const pa
 const TMP = process.env.RUNNER_TEMP || '.'; const PIPE = 'fzout'; const sleep = ms => new Promise(r => setTimeout(r, ms));
 let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m); if (!c) fails++; };
 (async () => {
+  // 2.8.5 (Fable N4): ohne „--warp“ weicht die Maschine nie still auf den Software-Zeichner aus – ohne Grafikkarte (CI) endet sie mit Code 4
+  { const p = spawn(path.resolve('flitzi-engine.exe'), ['--pipe', PIPE + 'n4', '--log', path.join(TMP, 'eng-n4.log')], { stdio: 'ignore' }); const code = await new Promise(r => { const k = setTimeout(() => r('läuft'), 8000); p.on('exit', c => { clearTimeout(k); r(c); }); });
+    if (code === 'läuft') { console.log('Hinweis: dieser Rechner hat eine echte Grafikkarte – Maschine läuft ohne --warp (Fall „Code 4“ hier nicht prüfbar)'); try { p.kill(); } catch (e) {} await sleep(1500); }
+    else ok(code === 4, 'ohne Grafikkarte und ohne --warp: Start endet mit Code 4 statt still auf Software zu laufen (Code ' + code + ')'); }
   const eng = spawn(path.resolve('flitzi-engine.exe'), ['--pipe', PIPE, '--warp', '--log', path.join(TMP, 'eng-out.log')], { stdio: 'ignore' }); await sleep(2000);
   const ctl = net.connect('\\\\.\\pipe\\' + PIPE); await new Promise((r, x) => { ctl.once('connect', r); ctl.once('error', x); });
   let buf = '', id = 0; const W = new Map(); ctl.setEncoding('utf8'); ctl.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const o = JSON.parse(l); if (W.has(o.id)) { W.get(o.id)(o); W.delete(o.id); } } catch (e) {} } });

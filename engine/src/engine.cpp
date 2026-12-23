@@ -72,6 +72,8 @@ static ID3D12PipelineState* psoPip = nullptr;   // Bild-im-Bild mit runden Ecken
 static ID3D12RootSignature* rootSig = nullptr; static ID3D12PipelineState *psoTex = nullptr, *psoYuv = nullptr, *psoBars = nullptr, *psoTexNoBlend = nullptr, *psoToUyvy = nullptr, *psoToV210 = nullptr, *psoV210In = nullptr, *psoNv12 = nullptr, *psoYcocg = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr; static UINT srvInc = 0, rtvInc = 0;
 static ID3D12QueryHeap* tsHeap = nullptr; static ID3D12Resource* tsBuf = nullptr; static UINT64 tsFreq = 1;
+static bool gAllowWarp = false;   /* Selbsttest (--test): Software-Zeichner erlaubt, das ist keine Sendung */
+static bool gNoGpu = false;   /* N4: Start ohne brauchbare Grafikkarte abgebrochen */
 static std::string gGpuName; static bool gWarp = false; static IDXGIAdapter3* gAd3 = nullptr; static UINT gGpuVen = 0, gGpuDev = 0; static LUID gLuid = {}; static double gVramTotalMB = 0;
 static int gW = 1920, gH = 1080, gFpsN = 50, gFpsD = 1;
 
@@ -267,7 +269,11 @@ static bool initGpu(std::string& err, bool forceWarp) {
     if (!ad) { err = "Die gewählte Grafikkarte ist nicht da (Einstellungen → Grafikkarte)"; return false; }
     if (FAILED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev))) { err = "Die gewählte Grafikkarte startet Direct3D 12 nicht"; rel(ad); return false; } }
   else if (!forceWarp) { fac->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter1), (void**)&ad);
+    if (ad) { DXGI_ADAPTER_DESC1 d0; ad->GetDesc1(&d0); if (d0.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) { ad->Release(); ad = nullptr; } }   /* N4: Windows bietet ohne Karte den „Basic Render Driver“ an – das ist auch nur Software */
     if (ad && FAILED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev))) rel(ad); }
+  /* 2.8.5 (Fable N4): Nie still auf den Software-Zeichner (WARP) ausweichen. Ohne „--warp“ endet der Start mit Fehlercode 4 – die App versucht es weiter,
+     bis die richtige Karte wieder da ist (nach einem Treiber-Neustart dauert das ein paar Sekunden). */
+  if (!dev && !forceWarp && !gAllowWarp) { rel(ad); gNoGpu = true; err = "Keine Grafikkarte startet Direct3D 12 (der Software-Zeichner läuft nur mit --warp)"; return false; }
   if (!dev) { rel(ad); fac->EnumWarpAdapter(__uuidof(IDXGIAdapter1), (void**)&ad); if (!ad || FAILED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev))) { err = "Direct3D 12 startet nicht"; rel(ad); return false; } gWarp = true; }
   DXGI_ADAPTER_DESC1 ad1; ad->GetDesc1(&ad1); gGpuName = narrow(ad1.Description); gLuid = ad1.AdapterLuid; gVramTotalMB = (double)(ad1.DedicatedVideoMemory >> 20); gGpuVen = ad1.VendorId; gGpuDev = ad1.DeviceId; ad->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&gAd3); rel(ad);
   /* Sendungs-Warteschlange: höchste Priorität der Grafikkarte (Echtzeit – verdrängt alles andere, auch fremde Programme), sonst hoch.
@@ -1340,7 +1346,7 @@ static void renderLoop() {
     /* 2.8.3 (Prüfung Fable B2): Ausfall der Grafikkarte (Treiber-Reset, TDR) erkennen. Sonst liefe die Schleife scheinbar weiter und SDI zeigte
        ein Standbild, ohne dass jemand es merkt. Bei Ausfall: protokollieren und mit eigenem Code beenden – die App startet die Maschine neu
        und stellt die Einrichtung wieder her. */
-    if ((n & 7) == 0) { const HRESULT dr = dev->GetDeviceRemovedReason(); if (dr != S_OK) { logf("GRAFIKKARTE AUSGEFALLEN (0x%08lx) – Maschine beendet sich, die App startet sie neu", (unsigned long)dr); dredLog(); logDrain(); ExitProcess(87); } }
+    if ((n & 7) == 0) { const HRESULT dr = dev->GetDeviceRemovedReason(); if (dr != S_OK) { logf("GRAFIKKARTE AUSGEFALLEN (0x%08lx) – Maschine beendet sich, die App startet sie neu", (unsigned long)dr); dredLog(); logDrain(); TerminateProcess(GetCurrentProcess(), 87);   /* 2.8.5 (Fable N4): sofort enden, ohne Aufräumen in Treiber-DLLs (ExitProcess konnte dort hängen bleiben) */ } }
     st(); { static const char* N[] = {"GPU-Warten", "Lesen/Senden", "Eingänge", "Grafik", "Player", "NDI", "Ton", "Mischen", "Verlauf/Fenster", "Ausgänge", "Abschicken/Present"};
       double tot = (stT[stI - 1] - t0) * 1000; static double lastLog = 0; static int quiet = 0;
       if (tot > per * 1500) { if (qnow() - lastLog > 2) { std::string d; std::vector<std::pair<double, int>> v; for (int i = 1; i < stI && i - 1 < 11; i++) v.push_back({(stT[i] - stT[i - 1]) * 1000, i - 1});
@@ -1711,7 +1717,7 @@ int wmain(int argc, wchar_t** argv) {
   SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
   SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);   // kein Standby, kein Bildschirm-Aus, solange die Maschine läuft
   { PROCESS_POWER_THROTTLING_STATE pt = {}; pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION; pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED; pt.StateMask = 0; SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt); }
-  std::string err; if (!initGpu(err, warp)) { printf("Fehler: %s\n", err.c_str()); logf("Fehler: %s", err.c_str()); return gAdWant ? 3 : 2; }   // 3 = gewählte Karte fehlt: App startet nicht endlos neu
+  gAllowWarp = test; std::string err; if (!initGpu(err, warp)) { printf("Fehler: %s\n", err.c_str()); logf("Fehler: %s", err.c_str()); return gNoGpu ? 4 : gAdWant ? 3 : 2; }   // 3 = gewählte Karte fehlt: App startet nicht endlos neu
   std::thread(sysmonThread).detach(); std::thread(asioWatch).detach();
   logf("Grafikkarte: %s", gGpuName.c_str()); printf("Grafikkarte: %s\n", gGpuName.c_str());
   if (test) { gW = 640; gH = 360; gFpsN = 25; } mkTex(pgm, gW, gH, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); mkTex(pvw, gW, gH, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);

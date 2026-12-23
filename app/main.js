@@ -271,6 +271,9 @@ function engConnect(tries) { return new Promise((ok, no) => { const net = requir
     s.on('data', d => { ENG.buf += d; let i; while ((i = ENG.buf.indexOf('\n')) >= 0) { const line = ENG.buf.slice(0, i); ENG.buf = ENG.buf.slice(i + 1); let o; try { o = JSON.parse(line); } catch (e) { continue; } const w = ENG.wait.get(o.id); if (w) { ENG.wait.delete(o.id); clearTimeout(w.t); w.ok(o); } } });
     s.on('close', () => { ENG.sock = null; if (ENG.adopted) { ENG.adopted = false; ENG.starting = null; if (ENG.want && ENG.restarts < 20) { ENG.restarts++; log('Übernommene Maschine ist weg – starte neu'); setTimeout(() => engStart().then(() => engRestore()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } } for (const w of ENG.wait.values()) { clearTimeout(w.t); w.ok({ ok: false, error: 'Verbindung zur Maschine getrennt' }); } ENG.wait.clear(); }); ok(); });
   s.once('error', () => { if (n <= 0) return no(new Error('Maschine antwortet nicht')); setTimeout(() => go(n - 1), 150); }); }; go(tries); }); }
+/* 2.8.5 (Fable N4): Nach einem Neustart wegen der Grafikkarte ins Log schreiben, auf welcher Karte die Maschine jetzt läuft */
+async function engGpuBack() { if (!ENG.gpuLost) return; const h = await engRaw({ c: 'hello' }, 2000).catch(() => null); const sec = ((Date.now() - ENG.gpuLost) / 1000).toFixed(1);
+  log('Videomaschine läuft wieder nach ' + sec + ' s – Grafikkarte: ' + ((h && h.gpu) || '?') + (h && h.warp ? ' (SOFTWARE-ZEICHNER!)' : '')); ENG.gpuLost = 0; ENG.gpuTry = 0; ENG.fatal = ''; }
 function engStart() {
   if (ENG.starting) return ENG.starting; const exe = engExe(); if (!exe) return Promise.reject(new Error('Videomaschine fehlt in dieser App-Version'));
   ENG.want = true; ENG.starting = new Promise((ok, no) => {
@@ -283,12 +286,18 @@ function engStart() {
      try { const o = engsRead(); if (o && o.gfx) { GFX.cfg = o.gfx; setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 500); } else if (o && o.fmt) log('Grafik-Ebene fehlt im gespeicherten Zustand – die Oberfläche legt sie beim Start neu an'); } catch (e) {}
      setTimeout(() => strAdopt().catch(() => {}), 800); engEvent({ t: 'adopt' }); ok(); }, () => {
     ENG.idle = !ENGS.fmt;
-    const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : []), { windowsHide: true, stdio: 'ignore', detached: true }); ENG.fatal = '';   /* detached: sonst hängt Node (libuv) die Maschine an einen Job, der sie beim Beenden der App mitreißt – „Ausgänge weiterlaufen lassen“ ging deshalb nie (Runde 6) */
+    const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : [], process.env.FLITZI_WARP ? ['--warp'] : [] /* N4: Software-Zeichner nur noch ausdrücklich (Umgebungsvariable FLITZI_WARP=1) */), { windowsHide: true, stdio: 'ignore', detached: true }); if (!ENG.gpuLost) ENG.fatal = '';   /* detached: sonst hängt Node (libuv) die Maschine an einen Job, der sie beim Beenden der App mitreißt – „Ausgänge weiterlaufen lassen“ ging deshalb nie (Runde 6) */
     ENG.proc = p; ENG.pid = p.pid; log('Videomaschine gestartet (pid ' + p.pid + ')'); setTimeout(() => { try { showProf().engineStarted(); } catch (e) {} }, 500);
     p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
-      if (code === 87) { log('Grafikkarte war ausgefallen (Treiber-Reset) – Videomaschine startet neu und stellt die Einrichtung wieder her'); engEvent({ t: 'warn', text: 'Grafikkarte war kurz weg (Treiber-Reset). Die Videomaschine startet neu – SDI ist ein paar Sekunden aus.' }); }
+      if (code === 87) { ENG.gpuLost = Date.now(); ENG.gpuTry = 0; log('Grafikkarte war ausgefallen (Treiber-Reset) – Videomaschine startet neu und stellt die Einrichtung wieder her'); engEvent({ t: 'warn', text: 'Grafikkarte war kurz weg (Treiber-Reset). Die Videomaschine startet neu – SDI ist ein paar Sekunden aus.' }); }
+      /* 2.8.5 (Fable N4): Nach einem Ausfall der Grafikkarte ist die richtige Karte oft erst nach einigen Sekunden wieder da. Bis zu 30 s jede Sekunde neu versuchen
+         (Code 3 = eingestellte Karte fehlt, Code 4 = gar keine Karte mit Direct3D 12) – nie still auf den Software-Zeichner ausweichen. */
+      if ((code === 3 || code === 4) && ENG.want && ENG.gpuLost && Date.now() - ENG.gpuLost < 30000) { ENG.gpuTry = (ENG.gpuTry | 0) + 1; log('Grafikkarte ist noch nicht wieder da – Versuch ' + ENG.gpuTry + ', nächster in 1 s');
+        setTimeout(() => engStart().then(() => engRestore()).then(() => engGpuBack()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 1000); return; }
+      if (code === 4) { ENG.fatal = 'Keine Grafikkarte mit Direct3D 12 gefunden. Die Videomaschine startet nicht auf dem Software-Zeichner. Treiber prüfen – Flitzi versucht es weiter.'; log(ENG.fatal); engEvent({ t: 'fatal', error: ENG.fatal });
+        if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engGpuBack()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 3000); } return; }
       if (code === 3) { ENG.fatal = 'Die eingestellte Grafikkarte (' + (HWS.adapterName || HWS.adapter) + ') ist nicht da. Einstellungen → Grafikkarte.'; log(ENG.fatal); engEvent({ t: 'fatal', error: ENG.fatal }); return; }   // kein stilles Ausweichen
-      if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } });
+      if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engGpuBack()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } });
     engConnect(60).then(ok, e => { ENG.starting = null; no(e); });
    }); }); return ENG.starting;
 }

@@ -571,7 +571,7 @@ static void amixTick(bool stall = false);
    gAudOnDemand: Blöcke, die der Zubringer selbst gemischt hat. gAudRep: Block doppelt gespielt (Notlösung, soll 0 bleiben).
    gAudWait: Zubringer hat auf den nächsten Block gewartet. gAJump: Ton-Sprünge auf SDI (nicht fortlaufender Block). */
 static std::atomic<int64_t> gPerN{0}, gLoopTag{-1}; static std::atomic<uint64_t> gTickSkip{0}, gAudOnDemand{0}, gAudRep{0}, gAudWait{0}, gAJump{0}, gNotLastBlk{0}, gWinFrontN{0};
-static std::atomic<double> gNotLastAt{0}, gNotLastMs{0}; static double gCqMs = 0;   /* gCqMs: Dauer „Kopie abschicken“ in diesem Durchlauf (Takt-Schleife) */
+static std::atomic<double> gNotLastAt{0}, gNotLastMs{0}, gToneHz{1000};   /* gToneHz: Frequenz des Testtons (Test stellt 997 Hz ein, siehe atap) */ static double gCqMs = 0;   /* gCqMs: Dauer „Kopie abschicken“ in diesem Durchlauf (Takt-Schleife) */
 static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
 static Tex* srcTex(int which, int delay, DOut& dd) { if (which == SRC_BLACK) return nullptr;   /* 2.8.1: Ausgang „Nichts (aus)“ = schwarz, Signal läuft weiter */ if (which > SRC_VIEW0 && which <= SRC_VIEW0 + 12) return viewTex(which); if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
   if (plIsSrc(which)) return plTex(which);   // 2000+k: Medien-Player direkt
@@ -1242,7 +1242,7 @@ static void amixTick(bool stall) {   /* stall: Aufruf aus dem Wächter, während
   if (!stall) plMix(M, N);   // Medien-Player: gleicher Block, gleicher Takt (bei Stillstand steht der Clip mit seinem Bild)
   ainMix(M, N, plVis);   // Mikrofone / USB / Line (WASAPI), an den Maschinen-Takt angeglichen
   jinMix(N);   // Jingle-Palette (Quelle 5000)
-  if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) { std::vector<float> t((size_t)N * 2); for (int k = 0; k < N; k++) { float v = 0.1f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * 1000 / 48000; t[2 * k] = v; t[2 * k + 1] = v; } busIn(SRC_BARS, t.data(), N, f); } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
+  if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) { std::vector<float> t((size_t)N * 2); for (int k = 0; k < N; k++) { float v = 0.1f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * gToneHz.load() / 48000; t[2 * k] = v; t[2 * k + 1] = v; } busIn(SRC_BARS, t.data(), N, f); } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
   ndiMix(N, plVis);   // NDI-Eingänge über ihre Kanalzüge
   busFinish(M, N, gAMaster);   // Gruppen, Ducking, Aux/N-1, Master (Kompressor, Lautheit, True-Peak-Limiter)
   scTick(N);   // Soundcheck: Position / Aufnahmelänge
@@ -1363,13 +1363,16 @@ static void histRecord() {   // Programmbild in den Ring (nach compose), danach 
 /* ---------- Takt-Schleife ---------- */
 /* 2.8.6 (Fable R11-2): Mess-Abgriff für den Ton, wie ihn ein SDI-Ausgang bekäme (im CI gibt es keine Karte). Ein eigener Faden holt je Bilddauer
    einen Block nach derselben Regel wie der Zubringer (aPick) und prüft den 1-kHz-Testton Probe für Probe: Jeder Sprung, jede Lücke und jeder
-   doppelte Block bricht die Sinus-Folge. Befehl „atap“ (on 1/0). */
-struct ATap { std::atomic<bool> on{false}; std::thread th; std::atomic<uint64_t> blocks{0}, jumps{0}, nulls{0}, quiet{0}; std::atomic<double> maxErr{0}; uint64_t od0 = 0, rep0 = 0, sk0 = 0, aw0 = 0; };
+   doppelte Block bricht die Sinus-Folge. Befehl „atap“ (on 1/0). Bei genau 1 kHz passt der Ton ganzzahlig in einen Block – ein doppelter oder
+   fehlender Block fiele im Sinus nicht auf. Der Test stellt deshalb 997 Hz ein (Befehl „tonehz“) und prüft zusätzlich die Block-Nummern (seqJ).
+   fault = 1: nach 20 Blöcken absichtlich einen Block doppelt lesen (Gegenprobe: der Prüfer muss das finden). */
+struct ATap { std::atomic<bool> on{false}; std::thread th; std::atomic<uint64_t> blocks{0}, jumps{0}, nulls{0}, quiet{0}, seqJ{0}; int fault = 0; std::atomic<double> maxErr{0}; uint64_t od0 = 0, rep0 = 0, sk0 = 0, aw0 = 0; };
 static ATap gTap;
-static void atapRun(int lag) { const double c2 = 2 * std::cos(2 * 3.14159265358979 * 1000 / 48000); double x1 = 0, x2 = 0; int hist = 0; int64_t seq = gTickA.load() - 1 - lag, lastTag = seq; double next = qnow();
+static void atapRun(int lag) { const double c2 = 2 * std::cos(2 * 3.14159265358979 * gToneHz.load() / 48000); double x1 = 0, x2 = 0; int hist = 0; int64_t seq = gTickA.load() - 1 - lag, lastTag = seq, prev = -1; double next = qnow();
   while (gTap.on && gRun) { const double per = (double)gFpsD / gFpsN; next += per; double w = next - qnow(); if (w > 0) Sleep((DWORD)(w * 1000)); else if (w < -1) next = qnow();
     int64_t tag = gLoopTag.load() - lag, ft = -1, at = -1; if (tag > lastTag) { ft = tag; lastTag = tag; }
-    aPick(seq, ft, 1, at); if (at >= 0) seq = at; const ABlk* b = aBlk(at); gTap.blocks++; if (!b || b->s.empty()) { gTap.nulls++; hist = 0; continue; }
+    aPick(seq, ft, 1, at); if (at >= 0) seq = at; if (gTap.fault == 1 && gTap.blocks.load() == 20 && prev >= 0) { at = prev; gTap.fault = 2; }
+    if (prev >= 0 && at != prev + 1) gTap.seqJ++; prev = at; const ABlk* b = aBlk(at); gTap.blocks++; if (!b || b->s.empty()) { gTap.nulls++; hist = 0; continue; }
     std::vector<float> s = b->s; float amp = 0; for (size_t k = 0; k < s.size(); k += 2) amp = std::max(amp, std::fabs(s[k])); if (amp < 0.005f) { gTap.quiet++; hist = 0; continue; }
     bool jp = false; for (size_t k = 0; k < s.size(); k += 2) { const double x = s[k]; if (hist >= 2) { const double e = std::fabs(x - (c2 * x1 - x2)) / amp; if (e > gTap.maxErr.load()) gTap.maxErr = e; if (e > 0.25) jp = true; } x2 = x1; x1 = x; hist++; }
     if (jp) gTap.jumps++; } }
@@ -1555,9 +1558,10 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     return r.n("fill", (double)s.fill).n("trim", (double)s.trim).n("reseat", (double)s.reseat).n("corr", (double)s.corr).n("blocks", (double)s.blocks).n("minMs", s.minMs).n("maxMs", s.maxMs).n("maxStep", s.maxStep).n("maxStepAfter", s.maxStepAfter).n("rateMin", s.rateMin).n("rateMax", s.rateMax).n("oneToOne", s.oneToOne).done(); }
   if (c == "brace") { brace("von der Regie angekündigt", std::max(0.2, std::min(3.0, jnum(o, "sec", 1.0)))); return r.done(); }   /* 2.8.5 (Fable R10-1): Regie kündigt einen Umbau an (z. B. Format „Setzen“) */
   if (c == "atap") { const bool on = jnum(o, "on", 1) != 0;
-    if (on && !gTap.on) { if (gTap.th.joinable()) gTap.th.join(); gTap.blocks = 0; gTap.jumps = 0; gTap.nulls = 0; gTap.quiet = 0; gTap.maxErr = 0; gTap.od0 = gAudOnDemand; gTap.rep0 = gAudRep; gTap.sk0 = gTickSkip; gTap.aw0 = gAudWait; gTap.on = true; gTap.th = std::thread(atapRun, (int)std::max(0.0, std::min(6.0, jnum(o, "lag", 2)))); }
+    if (on && !gTap.on) { if (gTap.th.joinable()) gTap.th.join(); gTap.blocks = 0; gTap.jumps = 0; gTap.nulls = 0; gTap.quiet = 0; gTap.seqJ = 0; gTap.fault = jnum(o, "fault", 0) != 0 ? 1 : 0; gTap.maxErr = 0; gTap.od0 = gAudOnDemand; gTap.rep0 = gAudRep; gTap.sk0 = gTickSkip; gTap.aw0 = gAudWait; gTap.on = true; gTap.th = std::thread(atapRun, (int)std::max(0.0, std::min(6.0, jnum(o, "lag", 2)))); }
     if (!on && gTap.on) { gTap.on = false; if (gTap.th.joinable()) gTap.th.join(); }
-    return r.b("on", gTap.on).n("blocks", (double)gTap.blocks).n("jumps", (double)gTap.jumps).n("nulls", (double)gTap.nulls).n("quiet", (double)gTap.quiet).n("maxErr", gTap.maxErr.load()).n("onDemand", (double)(gAudOnDemand - gTap.od0)).n("rep", (double)(gAudRep - gTap.rep0)).n("tickSkip", (double)(gTickSkip - gTap.sk0)).done(); }
+    return r.b("on", gTap.on).n("blocks", (double)gTap.blocks).n("jumps", (double)gTap.jumps).n("nulls", (double)gTap.nulls).n("quiet", (double)gTap.quiet).n("seqJ", (double)gTap.seqJ).n("maxErr", std::lround(gTap.maxErr.load() * 1e6) / 1e6).n("onDemand", (double)(gAudOnDemand - gTap.od0)).n("rep", (double)(gAudRep - gTap.rep0)).n("tickSkip", (double)(gTickSkip - gTap.sk0)).done(); }
+  if (c == "tonehz") { gToneHz = std::max(20.0, std::min(20000.0, jnum(o, "hz", 1000))); return r.n("hz", gToneHz.load()).done(); }   /* nur für den Test */
   if (c == "hang") { gHangMs = std::max(0, std::min(20000, (int)jnum(o, "ms", 1000))); return r.done(); }   // Test: Takt-Schleife absichtlich anhalten
   if (c == "notbild") {   // Notbetrieb einstellen: mode 0 Standbild, 1 Notbild (Datei mit UYVY in Projektgröße), 2 Schwarz
     if (o.count("mode")) gNotMode = std::max(0, std::min(2, (int)jnum(o, "mode", 0)));

@@ -75,17 +75,20 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     const e = await call({ c: 'stats' }); ok(e.notLong === false && !e.notbetrieb, 'danach wieder Normalbetrieb');
     // 2.8.6 (Fable R11-2): Ton lückenlos. Farbbalken mit 1-kHz-Testton im Programm, ein Mess-Abgriff liest den Ton wie ein SDI-Ausgang (Block für Block)
     // und prüft die Sinus-Folge Probe für Probe. Erst Normalbetrieb, dann kurze Hänger (45 ms), dann Stillstände von 0,4 s und 1 s.
-    await call({ c: 'cut', src: 1000 }); await sleep(500);
+    await call({ c: 'cut', src: 1000 }); await call({ c: 'tonehz', hz: 997 }); await sleep(800);   // 997 Hz: passt nicht ganzzahlig in einen Block – jeder doppelte oder fehlende Block bricht den Sinus
+    { await call({ c: 'atap', on: 1, fault: 1 }); await sleep(2500); const t = await call({ c: 'atap', on: 0 }); console.log('Gegenprobe (ein Block absichtlich doppelt):', JSON.stringify(t));
+      ok(t.jumps >= 1 && t.seqJ >= 1, 'Gegenprobe: der Prüfer findet einen absichtlich doppelten Block (Sinus-Sprünge ' + t.jumps + ', Nummern-Sprünge ' + t.seqJ + ')'); }
     { const s0 = await call({ c: 'stats' }); await call({ c: 'atap', on: 1 }); await sleep(3000); const t = await call({ c: 'atap', on: 0 }); const s1 = await call({ c: 'stats' }); console.log('Ton-Abgriff Normalbetrieb 3 s:', JSON.stringify(t));
       ok(t.blocks >= 60 && t.quiet === 0 && t.nulls === 0, 'Testton kommt am Abgriff an (' + t.blocks + ' Blöcke, still ' + t.quiet + ', fehlend ' + t.nulls + ')');
-      ok(t.jumps === 0, 'Normalbetrieb: kein Sprung im Sinus (' + t.jumps + ', größte Abweichung ' + (t.maxErr || 0).toFixed(3) + ')');
+      ok(t.jumps === 0 && t.seqJ === 0, 'Normalbetrieb: kein Sprung im Sinus, Blöcke fortlaufend (' + t.jumps + '/' + t.seqJ + ', größte Abweichung ' + (t.maxErr || 0) + ')');
       ok((s1.stallBlk || 0) === (s0.stallBlk || 0), 'Normalbetrieb: der Wächter mischt keinen Block dazu (stallBlk +' + ((s1.stallBlk || 0) - (s0.stallBlk || 0)) + ')'); }
     { const s0 = await call({ c: 'stats' }); await call({ c: 'atap', on: 1 }); await sleep(600); for (let i = 0; i < 10; i++) { await call({ c: 'hang', ms: 45 }); await sleep(250); } const t = await call({ c: 'atap', on: 0 }); const s1 = await call({ c: 'stats' }); console.log('Ton-Abgriff 10 kurze Hänger (45 ms):', JSON.stringify(t));
-      ok(t.jumps === 0 && t.nulls === 0 && t.rep === 0, 'kurze Hänger: kein Sprung, keine Lücke, kein doppelter Block');
+      ok(t.jumps === 0 && t.seqJ === 0 && t.nulls === 0 && t.rep === 0, 'kurze Hänger: kein Sprung, keine Lücke, kein doppelter Block');
       ok((s1.ainFill || 0) === (s0.ainFill || 0), 'kurze Hänger: Kamera-Ton ohne Lücke'); }
     for (const ms of [400, 1000]) { await call({ c: 'atap', on: 1 }); await sleep(800); await call({ c: 'hang', ms }); await sleep(ms + 1500); const t = await call({ c: 'atap', on: 0 }); console.log('Ton-Abgriff Stillstand ' + ms + ' ms:', JSON.stringify(t));
-      ok(t.jumps === 0 && t.nulls === 0 && t.rep === 0, 'Stillstand ' + ms + ' ms: Sinus läuft ohne Sprung, Lücke oder doppelten Block durch (Sprünge ' + t.jumps + ', fehlend ' + t.nulls + ', doppelt ' + t.rep + ')');
+      ok(t.jumps === 0 && t.seqJ === 0 && t.nulls === 0 && t.rep === 0, 'Stillstand ' + ms + ' ms: Sinus läuft ohne Sprung, Lücke oder doppelten Block durch (Sprünge ' + t.jumps + '/' + t.seqJ + ', fehlend ' + t.nulls + ', doppelt ' + t.rep + ')');
       ok(t.tickSkip >= Math.floor(ms / 40) - 3, 'Stillstand ' + ms + ' ms: verpasste Takte verfallen, kein Nachholen im Sturm (' + t.tickSkip + ')'); }
+    await call({ c: 'tonehz', hz: 1000 });
     const mwq = await call({ c: 'monwant', mon: 0, w: 1280, h: 720, hz: 50 }); ok(mwq.ok !== false, 'Wunschformat eines Monitors lässt sich melden („monwant“)'); ok(typeof e.modeFix === 'number' && typeof e.winRe === 'number', 'Zähler „Format wiederhergestellt“ und „Fenster neu angelegt“ da (' + e.modeFix + ' / ' + e.winRe + ')');
     const br = await call({ c: 'brace', sec: 1 }); ok(br.ok !== false, 'Regie kann einen Umbau ankündigen („brace“)'); }
   // 2.8.5 (Fable N5): Ton-Angleichung als Simulation – ±20 und ±50 ppm über 2 Stunden Modellzeit, dazu ein Hänger. Keine Lücke, nichts verworfen, Vorrat im Band.

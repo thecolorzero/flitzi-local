@@ -537,6 +537,11 @@ static std::atomic<uint64_t> gAinFill{0}, gAinTrim{0}, gSdiUnderT{0}, gSdiRepT{0
 static std::mutex gDlClM; static std::set<int> gDlClosing;   // SDI-Anschlüsse, die gerade im Hintergrund freigegeben werden
 static std::atomic<double> gBraceUntil{0}; static std::atomic<uint64_t> gBraceN{0};
 static void brace(const char* why, double sec = 0.8) { gBraceUntil = qnow() + sec; gBraceN++; logf("Umbau angekündigt (SDI läuft weiter): %s", why); }
+/* 2.8.5 (Fable R10-1): Kurzer Stillstand (unter 2 s) = Standbild MIT Ton, nie das Notbild. gNotLong: Stillstand dauert länger als 2 s (erst dann Notbild/Schwarz).
+   gAmixM: der Ton-Mischer läuft entweder in der Takt-Schleife oder – solange sie steht – im Wächter-Faden, nie in beiden zugleich.
+   gTickA: bis zu welchem Ton-Block der Mischer fertig ist (der Zubringer liest nur fertige Blöcke). gStallBlk: Ton-Blöcke, die der Wächter gemischt hat. */
+static std::atomic<bool> gNotLong{false}; static std::mutex gAmixM; static std::atomic<int64_t> gTickA{0}; static std::atomic<uint64_t> gStallBlk{0}; static const double NOT_LONG_S = 2.0;
+static void amixTick(bool stall = false);
 static std::mutex gNotM; static std::vector<uint8_t> gNotImg; static int gNotW = 0, gNotH = 0; static std::atomic<int> gHangMs{0}; static std::atomic<bool> gNotBusy{false};
 static Tex* srcTex(int which, int delay, DOut& dd) { if (which == SRC_BLACK) return nullptr;   /* 2.8.1: Ausgang „Nichts (aus)“ = schwarz, Signal läuft weiter */ if (which > SRC_VIEW0 && which <= SRC_VIEW0 + 12) return viewTex(which); if (which >= 100 && which < 100 + (int)gIn.size()) { In* I = gIn[which - 100]; if (!I->open || !I->hasImg) return nullptr; if (I->delay > 0) return I->dout.ok ? &I->dout.t : nullptr; return &I->rgb; }   // 100+n: Eingang n direkt (ISO-Aufnahme, Aux-Ausgang)
   if (plIsSrc(which)) return plTex(which);   // 2000+k: Medien-Player direkt
@@ -790,14 +795,15 @@ static void dlSend() {   // Takt-Schleife: fertige Bilder (Grafikkarte durch) in
 static bool dlFeedOne(DlOut* O, bool quiet = false) {   // ein Bild an die Karte (sm hält der Aufrufer); quiet: Polster-Wiederholung, Ton still
   IDeckLinkVideoFrame* send = nullptr; int64_t ft = -1; bool rpt = false;
   auto cardFrame = [&]() -> IDeckLinkMutableVideoFrame* { std::lock_guard<std::mutex> l(O->m); if (O->free.empty()) return nullptr; auto* f = O->free.back(); O->free.pop_back(); return f; };
-  if (gNot && gNotMode != 0) { auto* f = cardFrame(); if (!f) return false; void* d = nullptr; f->GetBytes(&d); notFill(O, (uint8_t*)d); send = f; }   // Notbetrieb: Notbild / Schwarz
+  if (gNotLong && gNotMode != 0) { auto* f = cardFrame(); if (!f) return false; void* d = nullptr; f->GetBytes(&d); notFill(O, (uint8_t*)d); send = f; }   // Notbetrieb: Notbild / Schwarz
   else { RbFrame* F = nullptr;
     if (!O->rq.empty()) { F = O->rq.front().first; ft = O->rq.front().second; O->rq.pop_front(); } else { F = O->lastSent; if (F) { O->rep++; gSdiRepT++; rpt = true; } }   // nichts Neues: letztes Bild wiederholen
     if (!F) { auto* f = cardFrame(); if (!f) return false; void* d = nullptr; f->GetBytes(&d); if (O->v210) v210Black((uint8_t*)d, O->rowB, O->h); else for (size_t i = 0; i < (size_t)O->rowB * O->h; i += 2) { ((uint8_t*)d)[i] = 128; ((uint8_t*)d)[i + 1] = 16; } send = f; }
     else if (O->zc) { F->pend++; send = F; O->lastSent = F; }
     else { auto* f = cardFrame(); if (!f) { O->dropped++; return false; } void* d = nullptr; f->GetBytes(&d); for (int y = 0; y < O->h; y++) memcpy((uint8_t*)d + (size_t)y * O->rowB, F->p + (size_t)y * O->pitch, (size_t)O->rowB); send = f; O->lastSent = F; } }
   if (gNot) gNotFr++;
-  int64_t at = ft >= 0 ? ft : (rpt && !quiet ? O->aTick : -1); O->aTick = at < 0 ? O->aTick : at;   // Ton = Ton genau dieses Bildes (Wiederholung: gleicher Ton, Notbild/Schwarz: Stille)
+  /* 2.8.5 (Fable R10-1): Wiederholtes Bild bekommt den NÄCHSTEN Ton-Block, wenn es ihn schon gibt (bei Stillstand mischt der Wächter weiter) – der Ton läuft durch. */
+  int64_t at = ft; if (at < 0 && rpt) { if (O->aTick >= 0 && O->aTick + 1 < gTickA.load()) at = O->aTick + 1; else if (!quiet) at = O->aTick; } O->aTick = at < 0 ? O->aTick : at;   // Ton = Ton genau dieses Bildes (Wiederholung: gleicher Ton, Notbild/Schwarz: Stille)
   dlSchedOne(O, send, at); return true; }
 /* Takt-Nachführung (Software-PLL, nur wenn die Karte frei läuft und nicht selbst Taktgeber ist):
    Bei jedem gezeigten Bild der Karte wird die Phase gegen den Takt der Maschine gemessen (Hochpräzisions-Uhr). Die Steigung der Phase
@@ -853,11 +859,19 @@ static void notFill(DlOut* O, uint8_t* d) {   // Bild für den Notbetrieb: Notbi
   if (md != 2) { if (O->lastSent) { for (int y = 0; y < O->h; y++) memcpy(d + (size_t)y * O->rowB, O->lastSent->p + (size_t)y * O->pitch, (size_t)O->rowB); return; }   // Notbetrieb: letztes gezeigtes Bild (sm hält der Aufrufer)
     if (O->last.size() == n) { memcpy(d, O->last.data(), n); return; } }
   if (O->v210) { v210Black(d, O->rowB, O->h); return; } for (size_t i = 0; i < n; i += 2) { d[i] = 128; d[i + 1] = 16; } }
-static void notThread() {
-  while (gRun) { Sleep(10); double b = gBeat; if (b <= 0) continue; double per = (double)gFpsD / gFpsN, late = qnow() - b;
-    bool hang = late > std::max(0.25, per * 8);
-    if (hang != gNot) { gNot = hang; if (hang) { gNotN++; logf("NOTBETRIEB: Takt-Schleife steht seit %.0f ms – SDI-Ausgänge bekommen %s", late * 1000, gNotMode == 1 ? "das Notbild" : gNotMode == 2 ? "Schwarz" : "das Standbild"); } else logf("Notbetrieb beendet (Takt läuft wieder)"); }
-  }   // die SDI-Ausgänge bedient der Zubringer im Takt der Karte weiter (Standbild = Wiederholung, sonst Notbild/Schwarz)
+static void notThread() { double kb = 0; int k = 0;
+  while (gRun) { double b = gBeat; if (b <= 0) { Sleep(10); continue; } double per = (double)gFpsD / gFpsN, late = qnow() - b;
+    bool hang = late > std::max(0.25, per * 8), lng = late > NOT_LONG_S;
+    if (hang != gNot) { gNot = hang; if (hang) { gNotN++; logf("NOTBETRIEB: Takt-Schleife steht seit %.0f ms – SDI wiederholt das letzte Bild, der Ton läuft weiter", late * 1000); } else logf("Notbetrieb beendet (Takt läuft wieder, %llu Ton-Blöcke überbrückt)", (unsigned long long)gStallBlk.load()); }
+    if (lng != gNotLong) { gNotLong = lng; if (lng && gNotMode != 0) logf("Stillstand länger als %.0f s – SDI-Ausgänge bekommen jetzt %s", NOT_LONG_S, gNotMode == 1 ? "das Notbild" : "Schwarz"); }
+    /* Ton überbrücken: Steht die Schleife länger als 1,3 Bilder, mischt dieser Faden je Bilddauer einen Block weiter (Mikrofone, Kamera-Ton, Jingles;
+       Clips stehen mit ihrem Bild). So laufen PA (ASIO/Abhören) und SDI-Ton durch. Sobald die Schleife wieder läuft, übernimmt sie nahtlos. */
+    if (b != kb) { kb = b; k = 0; }
+    if (late > per * 1.3) { int due = (int)std::floor(late / per - 0.3); if (due - k > 4) k = due - 1;   /* Faden selbst aufgehalten: nicht nachholen, weiter im Jetzt */
+      while (k < due && gRun) { std::unique_lock<std::mutex> l(gAmixM, std::try_to_lock); if (!l.owns_lock() || gBeat.load() != b) break; amixTick(true); k++; gStallBlk++; }
+      Sleep(1); }
+    else Sleep(late > per ? 1 : 5);
+  }   /* die SDI-Ausgänge bedient der Zubringer im Takt der Karte weiter (Wiederholung; nach 2 s je nach Einstellung Notbild/Schwarz) */
 }
 static DlOut* dlMaster() { for (auto& kv : gDl) if (kv.second->master && !kv.second->dead && kv.second->out) return kv.second; return nullptr; }
 
@@ -932,7 +946,8 @@ static bool winOpen(Win* W, std::string& err) {
   { auto M = monitors(); if (W->monitor >= 0 && W->monitor < (int)M.size()) { std::wstring dn(M[W->monitor].name.begin(), M[W->monitor].name.end()); DEVMODEW dm = {}; dm.dmSize = sizeof dm; if (EnumDisplaySettingsW(dn.c_str(), ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) W->period = 1.0 / dm.dmDisplayFrequency; } }
   logf("Ausgang %d auf Monitor %d (%.2f Hz)%s", W->id, W->monitor + 1, W->period > 0 ? 1 / W->period : 0, W->master ? " – gibt den Takt vor" : ""); return true;
 }
-static void winModeBack(Win* W) { if (W->modeDev.empty()) return; for (auto& kv : gWins) if (kv.second != W && !kv.second->dead && kv.second->monitor == W->monitor && !kv.second->modeDev.empty()) return; ChangeDisplaySettingsExW(W->modeDev.c_str(), nullptr, nullptr, 0, nullptr); logf("Monitor %d zurück auf die Windows-Einstellung", W->monitor + 1); W->modeDev.clear(); }
+static void winModeBack(Win* W) { if (W->modeDev.empty()) return; for (auto& kv : gWins) if (kv.second != W && !kv.second->dead && kv.second->monitor == W->monitor && !kv.second->modeDev.empty()) return; /* 2.8.5 (Fable R10-1): Der Moduswechsel hält Windows kurz an – eigener Faden, die Takt-Schleife wartet nicht darauf */
+  brace("Bildschirmmodus wird zurückgestellt", 1.0); { std::wstring dev = W->modeDev; int mon = W->monitor; std::thread([dev, mon] { ChangeDisplaySettingsExW(dev.c_str(), nullptr, nullptr, 0, nullptr); logf("Monitor %d zurück auf die Windows-Einstellung", mon + 1); }).detach(); } W->modeDev.clear(); }
 static void winClose(Win* W) { doutFree(W->dly); if (W->sc) { flushGpu(); } rel(W->out); for (auto& b : W->bb) rel(b); if (W->wait) CloseHandle(W->wait); W->wait = nullptr; rel(W->sc); if (W->hwnd) DestroyWindow(W->hwnd); W->hwnd = nullptr; }
 static Win* master() { for (auto& kv : gWins) if (kv.second->master && !kv.second->dead && kv.second->sc) return kv.second; return nullptr; }
 
@@ -1072,7 +1087,7 @@ static float afvGain(int src) {   // Ton folgt Bild: hörbar, wenn der Eingang a
   if (tOn) { double p = tDur > 0 ? std::min(1.0, (qnow() - tT0) / tDur) : 1; return (float)((tTo == src ? p : 0) + (tFrom == src ? 1 - p : 0)); } return gPgm.load() == src ? 1.f : 0.f; }
 #include "amix.h"
 #include "encaud.h"
-static void amixTick() {
+static void amixTick(bool stall) {   /* stall: Aufruf aus dem Wächter, während die Takt-Schleife steht (gAmixM hält der Aufrufer) */
   double exact = 48000.0 * gFpsD / gFpsN + gAacc; int N = (int)exact; gAacc = exact - N; ABlk& B = gAH[gTick % AH_N]; B.tick = gTick; B.s.assign((size_t)N * 2, 0.f); float* M = B.s.data();
   std::vector<float> tmp((size_t)N * 2);
   for (In* I : gIn) { if (!I->open || I->ach < 2) { I->pkL *= 0.8f; I->pkR *= 0.8f; continue; }
@@ -1098,7 +1113,7 @@ static void amixTick() {
     I->pkL = std::max(pl, I->pkL * 0.85f); I->pkR = std::max(pr, I->pkR * 0.85f);
     if (gAsrConn && gAsrSrc.load() == I->idx) { gAsrBlk.resize((size_t)N * 2); for (size_t k = 0; k < gAsrBlk.size(); k++) gAsrBlk[k] = tmp[k] * (g > 0 ? g : 1.f); }   // Kamera-Mikro für die Erkennung: unabhängig von Programm und Ton-folgt-Bild
     float f = g * (I->afv ? afvGain(I->idx) : 1.f); busIn(I->idx, tmp.data(), N, f); }   // über den Kanalzug in den Mischer
-  plMix(M, N);   // Medien-Player: gleicher Block, gleicher Takt
+  if (!stall) plMix(M, N);   // Medien-Player: gleicher Block, gleicher Takt (bei Stillstand steht der Clip mit seinem Bild)
   ainMix(M, N, plVis);   // Mikrofone / USB / Line (WASAPI), an den Maschinen-Takt angeglichen
   jinMix(N);   // Jingle-Palette (Quelle 5000)
   if (gTone) { float f = afvGain(SRC_BARS); if (f > 0) { std::vector<float> t((size_t)N * 2); for (int k = 0; k < N; k++) { float v = 0.1f * (float)std::sin(gTonePh); gTonePh += 2 * 3.14159265358979 * 1000 / 48000; t[2 * k] = v; t[2 * k + 1] = v; } busIn(SRC_BARS, t.data(), N, f); } if (gTonePh > 1e6) gTonePh = std::fmod(gTonePh, 2 * 3.14159265358979); }
@@ -1107,13 +1122,13 @@ static void amixTick() {
   scTick(N);   // Soundcheck: Position / Aufnahmelänge
   float pl = 0, pr = 0; for (int k = 0; k < N; k++) { float a = std::max(-1.f, std::min(1.f, M[2 * k])), b = std::max(-1.f, std::min(1.f, M[2 * k + 1])); M[2 * k] = a; M[2 * k + 1] = b; pl = std::max(pl, std::fabs(a)); pr = std::max(pr, std::fabs(b)); }
   gMpkL = std::max(pl, gMpkL * 0.85f); gMpkR = std::max(pr, gMpkR * 0.85f);
-  amonPush(gMon.data(), N); asioPush(M, gMon.data(), N); ndiAudio(M, N); for (int a = 0; a < MIX_A; a++) if (!gAuxOut[a].empty()) asioAux(a, gAuxOut[a].data(), N);   // Aux 1–4 / N-1 auf ihre ASIO-Kanäle   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
-  eaPush(M, N);   // Stream/Aufnahme: Programm-Summe direkt aus dem Kern
+  amonPush(gMon.data(), N); asioPush(M, gMon.data(), N); if (!stall) ndiAudio(M, N); for (int a = 0; a < MIX_A; a++) if (!gAuxOut[a].empty()) asioAux(a, gAuxOut[a].data(), N);   // Aux 1–4 / N-1 auf ihre ASIO-Kanäle   // ASIO: Programm- und Abhör-Ausgang auf die gewählten Kanäle
+  if (!stall) eaPush(M, N);   // Stream/Aufnahme: Programm-Summe direkt aus dem Kern (bei Stillstand kommt auch kein Bild – Bild und Ton bleiben dort zusammen)
   // Abhören in der Regie: die Summe (wie auf SDI / Stream / Aufnahme) – oder bei Solo der gesolote Weg
   if (gAudConn) { std::lock_guard<std::mutex> l(gAudM); if (gAudQ.size() < 50) { gAudQ.push_back(gMon); gAudCv.notify_one(); } }   // Abhören folgt Solo
   if (gAsrConn) { std::vector<float> b; if (gAsrSrc.load() < 0) b.assign(M, M + (size_t)N * 2); else if (gAsrBlk.size() == (size_t)N * 2) b = gAsrBlk; else b.assign((size_t)N * 2, 0.f); gAsrBlk.clear();
     std::lock_guard<std::mutex> l(gAsrM); if (gAsrQ.size() < 100) { gAsrQ.push_back(std::move(b)); gAsrCv.notify_one(); } }
-  gTick++;
+  gTick++; gTickA = gTick;
 }
 static const ABlk* aBlk(int64_t tick) { if (tick < 0) return nullptr; const ABlk& b = gAH[tick % AH_N]; return b.tick == tick ? &b : nullptr; }
 static void inHist() {   // nach uploadInputs: Eingangsbild in den Ring, verzögertes Bild heraus (nur Eingänge mit Delay)
@@ -1282,7 +1297,7 @@ static void renderLoop() {
     alloc[fi]->Reset(); cl->Reset(alloc[fi], nullptr); cl->SetGraphicsRootSignature(rootSig); ID3D12DescriptorHeap* hs[] = {srvHeap}; cl->SetDescriptorHeaps(1, hs);
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2);
     // Ton zuerst: Block gTick-1 gehört zu diesem Bild
-    uploadInputs(); inHist(); st(); gfxUpload(); ggTickPv(); st(); plTick(); k3Tick(); if (gDbg) dbgDrain(); st(); ndiTick(); st(); amixTick(); st(); compose(); lutProgram(); fillKey(); viewsRecord(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); pvRecord(); readbackRecord(); if (gDbg) dbgDrain(); st();
+    uploadInputs(); inHist(); st(); gfxUpload(); ggTickPv(); st(); plTick(); k3Tick(); if (gDbg) dbgDrain(); st(); ndiTick(); st(); { std::lock_guard<std::mutex> al(gAmixM); amixTick(); } st(); compose(); lutProgram(); fillKey(); viewsRecord(); st(); histRecord(); outputs(); st(); dlRecord(); encRecord(); ndiRecord(); pvRecord(); readbackRecord(); if (gDbg) dbgDrain(); st();
     cl->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2 + 1); cl->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, fi * 2, 2, tsBuf, (UINT64)fi * 16);
     cl->Close(); ID3D12CommandList* lists[] = {cl}; queue->ExecuteCommandLists(1, lists);
     for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->sc) continue;
@@ -1376,6 +1391,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
         std::string bc = jstr(o, "bc"); if (bc.size() == 7 && bc[0] == '#') { unsigned v = (unsigned)strtoul(bc.c_str() + 1, nullptr, 16); P.bc[0] = ((v >> 16) & 255) / 255.0f; P.bc[1] = ((v >> 8) & 255) / 255.0f; P.bc[2] = (v & 255) / 255.0f; } } }
     std::string a = "["; { std::lock_guard<std::mutex> l(gPipM); for (int q = 0; q < PIPN; q++) { if (q) a += ","; a += JW().n("slot", q).n("src", gPip[q].src).b("on", gPip[q].want > 0).n("a", std::lround(gPip[q].a * 100) / 100.0).done(); } }
     return r.k("list").raw(a + "]").b("round", psoPip != nullptr).n("slots", PIPN).done(); }
+  if (c == "brace") { brace("von der Regie angekündigt", std::max(0.2, std::min(3.0, jnum(o, "sec", 1.0)))); return r.done(); }   /* 2.8.5 (Fable R10-1): Regie kündigt einen Umbau an (z. B. Format „Setzen“) */
   if (c == "hang") { gHangMs = std::max(0, std::min(20000, (int)jnum(o, "ms", 1000))); return r.done(); }   // Test: Takt-Schleife absichtlich anhalten
   if (c == "notbild") {   // Notbetrieb einstellen: mode 0 Standbild, 1 Notbild (Datei mit UYVY in Projektgröße), 2 Schwarz
     if (o.count("mode")) gNotMode = std::max(0, std::min(2, (int)jnum(o, "mode", 0)));
@@ -1504,7 +1520,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (ch) for (auto& kv : gEnc) { encFreeGpu(kv.second); encOpen(kv.second); }
       if (ch) for (auto& kv : gDl) { DlOut* O = kv.second; bool ms = O->master; int dv = O->dev; dlClose(O); O->master = ms; O->dev = dv; O->next = 0; std::string e = dlOpen(O); if (!e.empty()) { logf("SDI-Ausgang %d: %s", O->id, e.c_str()); O->dead = true; } } mkTex(pgm, w, h, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); mkTex(pvw, w, h, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); }); return r.done(); }
   if (c == "stats") { { PROCESS_MEMORY_COUNTERS pm = {}; if (GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof pm)) r.n("memMB", std::round(pm.WorkingSetSize / 1048576.0)); } std::lock_guard<std::mutex> l(gSM); r.t("queuePrio", gQueuePrio).n("fps", gS.fps).n("target", (double)gFpsN / gFpsD).n("cpuMs", gS.cpuMs).n("cpuMsMax", gS.cpuMsMax).n("gpuMs", gS.gpuMs).n("gpuMsMax", gS.gpuMsMax)
-      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gSnapWins()).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("sdiUnder", (double)gSdiUnderT).n("sdiRep", (double)gSdiRepT).n("monSkip", (double)gMonSkipT).n("sdiLate", (double)gSdiLateT).n("braceN", (double)gBraceN).n("ainFill", (double)gAinFill).n("ainTrim", (double)gAinTrim).n("pvEnc", (double)gPvEnc).n("pvDrop", (double)gPvDrop).n("pvEncMs", gPvEncUs / 1000.0).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).n("bits", gBits); sysJson(r); return r.done(); }
+      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gSnapWins()).n("stallBlk", (double)gStallBlk.load()).b("notLong", gNotLong).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("sdiUnder", (double)gSdiUnderT).n("sdiRep", (double)gSdiRepT).n("monSkip", (double)gMonSkipT).n("sdiLate", (double)gSdiLateT).n("braceN", (double)gBraceN).n("ainFill", (double)gAinFill).n("ainTrim", (double)gAinTrim).n("pvEnc", (double)gPvEnc).n("pvDrop", (double)gPvDrop).n("pvEncMs", gPvEncUs / 1000.0).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).n("bits", gBits); sysJson(r); return r.done(); }
   if (c == "thumb" || c == "probe") { int which = (int)jnum(o, "which", -1), w = (int)jnum(o, "w", 320), h = (int)jnum(o, "h", 180); auto it = o.find("pts"); std::vector<double> pts = it != o.end() ? it->second.a : std::vector<double>();
     w = std::max(16, std::min(1920, w)); h = std::max(9, std::min(1080, h)); bool probe = c == "probe";
     post([=] { if (gRb.pending) { reply(JW().b("ok", false).t("error", "beschäftigt").done()); return; } gRb.pending = true; gRb.fv = 0; gRb.which = which; gRb.w = w; gRb.h = h;

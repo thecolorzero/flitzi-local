@@ -44,6 +44,14 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   await call({ c: 'pvset', l: [-1, 25, 1, -2, 25, 1, 1000, 25, 0, -1, 10, 0] }); await sleep(3000); const p1 = await call({ c: 'stats' }); await sleep(2000); const p2 = await call({ c: 'stats' });
   const rate = ((p2.pvEnc || 0) - (p1.pvEnc || 0)) / 2; console.log('Vorschaubilder je s:', rate, '· Zeit je Bild', p2.pvEncMs, 'ms · ausgelassen', p2.pvDrop);
   ok(rate >= 30, 'Regie-Vorschau schafft 4 Quellen auch auf WARP (≥ 30 Bilder/s, ist ' + rate + ')');
+  // 2.8.5 (Fable R10-1): kurzer Stillstand (1 s) – der Ton wird überbrückt (ein Block je Bilddauer), kein „langer Stillstand“ (also kein Notbild)
+  { await call({ c: 'ovl', layer: 0, src: -1, sec: 0 }); await sleep(600); const a = await call({ c: 'stats' }); await call({ c: 'hang', ms: 1000 }); await sleep(500); const m = await call({ c: 'stats' }); await sleep(1300); const b = await call({ c: 'stats' });
+    const blk = (b.stallBlk || 0) - (a.stallBlk || 0); console.log('Stillstand 1 s bei 25 B/s: überbrückte Ton-Blöcke', blk, '· langer Stillstand', m.notLong, '· Notbetrieb zwischendurch', m.notbetrieb);
+    ok(blk >= 20 && blk <= 26, 'Ton läuft im Stillstand weiter: ' + blk + ' Blöcke in 1 s (erwartet ca. 24)');
+    ok(m.notLong === false && b.notLong === false, 'unter 2 s gilt der Stillstand als kurz: Standbild mit Ton, kein Notbild');
+    await call({ c: 'hang', ms: 3000 }); await sleep(2500); const l = await call({ c: 'stats' }); ok(l.notLong === true, 'ab 2 s gilt der Stillstand als lang (Notbild/Schwarz je nach Einstellung)'); await sleep(1500);
+    const e = await call({ c: 'stats' }); ok(e.notLong === false && !e.notbetrieb, 'danach wieder Normalbetrieb');
+    const br = await call({ c: 'brace', sec: 1 }); ok(br.ok !== false, 'Regie kann einen Umbau ankündigen („brace“)'); }
   // 2.8.5 (Fable N2): Takt-Schleife hängt 6 s – der Steuerkanal muss trotzdem sofort antworten und den Notbetrieb melden
   { await call({ c: 'ovl', layer: 0, src: -1, sec: 0 }); await call({ c: 'pvset', l: [] }); await sleep(500); const before = await call({ c: 'outs' });
     await call({ c: 'hang', ms: 6000 }); await sleep(1500); let worst = 0, okN = 0, not = false;

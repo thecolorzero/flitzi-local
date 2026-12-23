@@ -451,7 +451,14 @@ function gfxSend(x, y, w, h, px, clear) { const s = GFX.sock; if (!s || s.destro
   const hd = Buffer.alloc(32); hd.write('FZG1', 0, 'ascii'); [x, y, w, h, GFX.w, GFX.h, clear ? 1 : 0].forEach((v, i) => hd.writeInt32LE(v | 0, 4 + i * 4));
   s.write(hd); if (px && px.length) s.write(px); GFX.sent++; return true; }
 /* Grafik-Ebene als eigener Prozess unter dem Kern. Geht das nicht (alter Kern, kein Windows), läuft sie wie bisher in der App. */
-async function gfxOpen(cfg) {
+/* 2.8.5 (Fable, R10): Beim Start riefen drei Stellen kurz nacheinander gfxOpen auf (gespeicherter Zustand, Wiederherstellen, Format) – der Grafik-Dienst
+   startete zweimal. Gleicher Aufruf (Adresse, Format, Weg, selbe Verbindung zur Maschine) innerhalb von 3 s läuft jetzt nur einmal. */
+const GFXO = { key: '', t: 0, p: null, n: 0 };
+function gfxOpen(cfg) { const f = ENGS.fmt || { w: 1920, h: 1080, fps: 50 }; const sk = ENG.sock ? (ENG.sock._fzN || (ENG.sock._fzN = ++GFXO.n)) : 0;
+  const key = JSON.stringify([cfg && cfg.url, f.w, f.h, f.fps, !!f.inter, HWS.gfxPath || '', sk]);
+  if (GFXO.p && GFXO.key === key && Date.now() - GFXO.t < 3000) { log('Grafik-Ebene: Start läuft schon – doppelter Aufruf übersprungen'); return GFXO.p; }
+  GFXO.key = key; GFXO.t = Date.now(); return GFXO.p = gfxOpen1(cfg); }
+async function gfxOpen1(cfg) {
   if (process.platform === 'win32' && ENG.sock && !process.env.FLITZI_GFX_INAPP) {
     gfxClose(); const f = ENGS.fmt || { w: 1920, h: 1080, fps: 50 }; GFX.w = f.w; GFX.h = f.h; GFX.cfg = cfg; GFX.err = ''; engsSave();
     const useGpu = HWS.gfxPath !== 'cpu' && !process.env.FLITZI_GFX_CPU; GFX.mode = useGpu ? 'gpu' : 'cpu';

@@ -531,6 +531,7 @@ static std::mutex gAsrM; static std::deque<std::vector<float>> gAsrQ; static std
 static const ABlk* aBlk(int64_t tick);
 /* ---------- Notbetrieb: hängt die Takt-Schleife (Treiber, Grafikkarte), füttert ein eigener Faden die SDI-Ausgänge weiter – Standbild oder Notbild, Ton still ---------- */
 static std::atomic<double> gBeat{0}, gTickT{0}; static void* gAutoBadD = nullptr; static double gAutoBadUntil = 0; static int gAutoFail = 0;   /* 2.8.3 (Fable B7): automatischer Taktgeber ohne Takte wird 5 s ausgelassen */
+static std::atomic<int64_t> gClkGrp{0}; static std::atomic<bool> gClkReset{false};   /* gClkGrp: Karte des Taktgebers · gClkReset: Taktgeber wurde gerade neu gewählt */
 static bool gClkFb = false, gClkAuto = false; static std::atomic<void*> gClkD{nullptr}; /* gClkD: SDI-Ausgang, der gerade den Takt gibt */ static int* gClkFail = nullptr; static int gWantKind = 0, gWantDev = -1;   // gewählter Taktgeber (1 = SDI-Buchse gWantDev, 2 = Monitor gWantDev); bleibt, auch wenn der Ausgang kurz weg ist   // gTickT: Zeitpunkt des letzten Takts (Bildwechsel des Taktgebers)
 static std::atomic<double> gBeatDummy{0}; static std::atomic<bool> gNot{false}; static std::atomic<uint64_t> gNotN{0}, gNotFr{0}; static std::atomic<int> gNotMode{0};   // 0 Standbild, 1 Notbild, 2 Schwarz
 /* 2.8.1 Polster: Umbauten, die Windows/Treiber kurz festhalten können (Bildschirmmodus, Monitor-Fenster, SDI-Ausgang, Kamera-Eingang, Format),
@@ -613,6 +614,7 @@ struct DlOut {
   std::atomic<uint64_t> late{0}, dropped{0}, done{0}; Tex uyvy; ID3D12Resource* rb[FRAMES] = {}; UINT pitch = 0; bool rbFull[FRAMES] = {}; int w = 0, h = 0; bool v210 = false; UINT rowB = 0; int texW = 0;
   std::mutex sm; std::vector<uint8_t> last; int lastN = 0;   // sm: Planen bei der Karte
   std::deque<std::pair<RbFrame*, int64_t>> rq; int64_t aTick = 0; HANDLE feed = nullptr, pushEv = nullptr; std::thread fth; std::atomic<bool> fstop{false}; std::atomic<uint64_t> rep{0}, skip{0}, pushN{0}, aJump{0}; float aLastL = 0, aLastR = 0; int64_t aPrev = -1;
+  int64_t grp = 0;   /* 2.8.5 (Fable): Kennung der Karte – alle Anschlüsse einer Karte teilen sich einen Quarz */
   IDeckLinkConfiguration* cfg = nullptr; bool ppmOk = false; std::atomic<int> ppm{0}; double wT = 0; uint64_t wC = 0, wP = 0, wQ = 0, wN = 0; double ppmAcc = 0, phU = 0, phLast = -1, sx = 0, sy = 0, sxx = 0, sxy = 0, lastErr = 0, lastDelta = 0; int ppmSign = 1;   // Takt-Feinregelung der Karte (Blackmagic: ±127 ppm)
   // Bildsynchronisierer: fertige Bilder warten in rq, die Karte holt im eigenen Takt
 };
@@ -661,7 +663,7 @@ static std::string dlOpen(DlOut* O) {
   { std::lock_guard<std::mutex> l(gDlClM); if (gDlClosing.count(O->dev)) return "Anschluss wird gerade freigegeben – in einer Sekunde nochmal"; }
   if (gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&O->out) != S_OK || !O->out) return "Anschluss kann nicht ausgeben (Desktop Video Setup: als Ausgang einstellen)";
   gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkStatus, (void**)&O->st);
-  { IDeckLinkAttributes* at = nullptr; BOOL ok = FALSE; if (gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkAttributes, (void**)&at) == S_OK && at) { at->GetFlag(BMDDeckLinkSupportsClockTimingAdjustment, &ok); at->Release(); }   // Karte kann ihren Ausgabetakt fein nachführen?
+  { IDeckLinkAttributes* at = nullptr; BOOL ok = FALSE; if (gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkAttributes, (void**)&at) == S_OK && at) { { LONGLONG g = 0; if (at->GetInt(BMDDeckLinkDeviceGroupID, &g) == S_OK) O->grp = (int64_t)g; } at->GetFlag(BMDDeckLinkSupportsClockTimingAdjustment, &ok); at->Release(); }   // Karte kann ihren Ausgabetakt fein nachführen?
     O->ppmOk = false; O->ppm = 0; O->ppmAcc = 0; if (ok && gIn[O->dev]->dl->QueryInterface(IID_IDeckLinkConfiguration, (void**)&O->cfg) == S_OK && O->cfg) { O->ppmOk = true; O->cfg->SetInt(bmdDeckLinkConfigClockTimingAdjustment, 0); } }
   BMDDisplayMode md = modeFor(gW, gH, gFpsN, gFpsD, gInter);
   if (O->out->EnableVideoOutput(md, bmdVideoOutputFlagDefault) != S_OK) { rel(O->out); rel(O->st); return "Format geht auf diesem Anschluss nicht – meist ist er im Kartenprofil (Desktop Video Setup) ein Eingang. „Ausgänge erkennen“ zeigt, welche ausgeben können"; }
@@ -816,21 +818,25 @@ static bool dlFeedOne(DlOut* O, bool quiet = false) {   // ein Bild an die Karte
 static void dlSteer(DlOut* O) {
   const double per = (double)O->dur / (double)O->scale, now = qnow(), tk = gTickT;
   if (tk <= 0 || per <= 0) return;
-  double ph = std::fmod(now - tk, per); if (ph < 0) ph += per;
-  if (O->phLast >= 0) { double d = ph - O->phLast; if (d > per / 2) d -= per; else if (d < -per / 2) d += per; O->phU += d; } O->phLast = ph;
+  /* 2.8.5 (Fable, R10): Phase gegen das feinere der beiden Raster messen. Läuft die Karte mit halber Bildrate des Projekts (z. B. 1080i50 bei 50p) oder
+     umgekehrt, sprang die Messung sonst um ein halbes Bild hin und her – das sah wie eine riesige Taktabweichung aus (falsche „127 ppm“-Warnung). */
+  const double mper = (double)gFpsD / gFpsN, g = std::min(per, mper > 0 ? mper : per);
+  double ph = std::fmod(now - tk, g); if (ph < 0) ph += g;
+  if (O->phLast >= 0) { double d = ph - O->phLast; if (d > g / 2) d -= g; else if (d < -g / 2) d += g; O->phU += d; } O->phLast = ph;
   if (O->wT == 0) { O->wT = now; O->sx = O->sy = O->sxx = O->sxy = 0; O->wN = 0; }
   double x = now - O->wT; O->sx += x; O->sy += O->phU; O->sxx += x * x; O->sxy += x * O->phU; O->wN++;
   if (x < 30) return;
   double n = (double)O->wN, den = n * O->sxx - O->sx * O->sx; double slope = den > 0 ? (n * O->sxy - O->sx * O->sy) / den : 0;   // s/s
   double err = slope * 1e6;   // ppm: > 0 = Karte zeigt ihre Bilder immer später gegen den Takt = Karte langsamer
   O->wT = 0; O->phU = 0; O->phLast = -1;
-  bool steer = O->ppmOk && !O->master && (void*)O != gClkD.load() && !dlRefLocked(O);
+  const bool sameCard = O->grp != 0 && O->grp == gClkGrp.load();   /* Taktgeber sitzt auf derselben Karte: gleicher Quarz, nichts nachzuführen (Nachführen würde den Taktgeber selbst verstellen) */
+  bool steer = O->ppmOk && !O->master && (void*)O != gClkD.load() && !dlRefLocked(O) && !sameCard;
   if (!steer) { if (O->ppm != 0 && O->cfg) { O->ppm = 0; O->ppmAcc = 0; O->cfg->SetInt(bmdDeckLinkConfigClockTimingAdjustment, 0); } return; }
   if (std::fabs(O->lastDelta) > 8 && std::fabs(err) > std::fabs(O->lastErr) * 1.3 && (err > 0) == (O->lastErr > 0)) { O->ppmSign = -O->ppmSign; O->ppmAcc = 0; logf("SDI %s: Richtung der Takt-Nachführung umgedreht", O->name.c_str()); }   // Karte reagiert andersherum
   double delta = O->ppmSign * err * 0.7; double na = std::max(-127.0, std::min(127.0, O->ppmAcc + delta)); O->lastDelta = na - O->ppmAcc; O->lastErr = err; O->ppmAcc = na;
   int v = (int)std::lround(na); if (v != O->ppm) { O->ppm = v; O->cfg->SetInt(bmdDeckLinkConfigClockTimingAdjustment, v); }
   static thread_local ULONGLONG lastW = 0; ULONGLONG nm = GetTickCount64();
-  if (std::fabs(na) >= 126.5 && nm - lastW > 120000) { lastW = nm; logf("SDI %s: Taktgeber weicht mehr als 127 ppm ab (z. B. Monitor-Takt) – die Karte gleicht mit Bildwiederholung aus. Für die Sendung SDI oder Referenz als Taktgeber wählen.", O->name.c_str()); }
+  if (std::fabs(na) >= 126.5 && nm - lastW > 120000) { lastW = nm; logf("SDI %s: Takt dieser Karte weicht mehr als 127 ppm vom Taktgeber ab (gemessen %.0f ppm) – die Karte gleicht mit Bildwiederholung aus. Abhilfe: Referenz an beide Karten oder alle Sende-Ausgänge auf die Karte des Taktgebers.", O->name.c_str(), err); }
 }
 static void dlFeed(DlOut* O) {   // Zubringer: läuft im Takt der Karte (Rückruf je gezeigtem Bild) und bei jedem neuen fertigen Bild
   /* Elastischer Puffer (Blackmagic: Vorlauf halten, Nachschub aus dem Rückruf): Die Karte hält bis zu „Latenz“ Bilder. Fehlt nach einem gezeigten
@@ -1274,14 +1280,15 @@ static void renderLoop() {
         if (W->mHz > 0 && (MM[W->monitor].pw != W->mW || MM[W->monitor].ph != W->mH || MM[W->monitor].hz != W->mHz) && W->fixAt <= 0) W->fixAt = qnow() + 1.5;   /* R10-3: gleich nachprüfen */
         if (!IsWindowVisible(W->hwnd) || IsIconic(W->hwnd)) { ShowWindow(W->hwnd, SW_SHOWNOACTIVATE); logf("Ausgang %d: Fenster war nicht sichtbar – wieder gezeigt", W->id); } SetWindowPos(W->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);   /* R10-9: nach vorn */
         if (wr.left != mr.left || wr.top != mr.top || wr.right != mr.right || wr.bottom != mr.bottom) { std::string e; flushGpu(); winClose(W); if (!winOpen(W, e)) { logf("Ausgang %d: Monitor %d nicht mehr da (%s)", W->id, W->monitor + 1, e.c_str()); W->dead = true; } else logf("Ausgang %d: Monitor %d hat sich geändert, neu angelegt (%dx%d)", W->id, W->monitor + 1, W->w, W->h); } } }
-    // Takt: Monitor-Bildwechsel des Master-Ausgangs – sonst Präzisions-Uhr
+    // Takt: Ausgabe-Uhr des SDI-Taktgebers – sonst die Präzisions-Uhr der Maschine
     DlOut* D = dlMaster(); Win* M = nullptr;   /* 2.8.1: kein Monitor als Taktgeber */ const double per = (double)gFpsD / gFpsN; bool fly = false;   // bei Halbbildern (1080i50) ist gFpsN = 25 Vollbilder
-    /* Taktgeber wie eingestellt. Fällt er aus (Karte liefert keine Takte mehr, Monitor weg), übernimmt bis zu seiner Rückkehr der Ersatz
-       in fester Reihenfolge: SDI mit Referenz → anderer SDI-Ausgang → Monitor-Ausgang → interne Präzisions-Uhr. */
+    /* Taktgeber wie eingestellt. Fällt er aus (Karte liefert keine Takte mehr), übernimmt bis zu seiner Rückkehr der Ersatz
+       in fester Reihenfolge: SDI mit Referenz → anderer SDI-Ausgang → Uhr der Maschine. */
     { static int failN = 0; static bool inFb = false; static void* lastClk = nullptr; DlOut* setD = D; Win* setM = M;
+      if (gClkReset.exchange(false)) { inFb = false; failN = 0; }   /* 2.8.5 (Fable, R10): Taktgeber gerade neu gewählt – das ist kein „wieder da“ (sonst zwei Log-Zeilen für einen Klick) */
       bool setOk = setD ? (!setD->dead && setD->out) : setM ? (!setM->dead && setM->sc) : gWantKind == 0;   // gewählter Taktgeber-Ausgang entfernt: Ersatz-Takt statt stiller Wechsel auf die Uhr
       if (inFb && setOk) { bool back = setD ? WaitForSingleObject(setD->tick, 0) == WAIT_OBJECT_0 : true;   // eingestellter Taktgeber liefert wieder Takte?
-        if (back) { inFb = false; failN = 0; logf("Taktgeber %s wieder da – Takt kommt wieder von dort", setD ? ("SDI " + std::to_string(setD->dev + 1)).c_str() : setM ? ("Monitor " + std::to_string(setM->monitor + 1)).c_str() : "Uhr"); } }
+        if (back) { inFb = false; failN = 0; logf("Taktgeber %s wieder da – Takt kommt wieder von dort", setD ? ("SDI " + std::to_string(setD->dev + 1)).c_str() : "Uhr der Maschine"); } }
       if (!setOk || failN >= 3) { if (!inFb) { inFb = true; } D = nullptr; M = nullptr;
         for (auto& kv : gDl) { DlOut* x = kv.second; if (x != setD && !x->dead && x->out && dlRefCached(x)) { D = x; break; } }
         if (!D) for (auto& kv : gDl) { DlOut* x = kv.second; if (x != setD && !x->dead && x->out) { D = x; break; } }
@@ -1291,9 +1298,9 @@ static void renderLoop() {
       gClkAuto = false; if (!D && gWantKind == 0) { const double tn = qnow(); auto okA = [&](DlOut* x) { return !x->dead && x->out && !((void*)x == gAutoBadD && tn < gAutoBadUntil); };
         for (auto& kv : gDl) { DlOut* x = kv.second; if (okA(x) && dlRefCached(x)) { D = x; break; } }
         if (!D) for (auto& kv : gDl) { DlOut* x = kv.second; if (okA(x)) { D = x; break; } } gClkAuto = D != nullptr; }
-      gClkD = D;
+      gClkD = D; gClkGrp = D ? D->grp : 0;
       void* clk = D ? (void*)D : (void*)M; if (clk != lastClk) { if (M) M->lastVb = 0;   /* gerade erst Taktgeber: alte Zeit zählt nicht als Aussetzer */ if (D) while (WaitForSingleObject(D->tick, 0) == WAIT_OBJECT_0) {}   // aufgestaute Takte verwerfen (sonst kurzer Bildsturm)
-        if (inFb && clk != (void*)setD && clk != (void*)setM) logf("Taktgeber ausgefallen – Ersatz-Takt kommt jetzt von %s", D ? ("SDI " + std::to_string(D->dev + 1)).c_str() : M ? ("Monitor " + std::to_string(M->monitor + 1)).c_str() : "interner Uhr"); lastClk = clk; }
+        if (inFb && clk != (void*)setD && clk != (void*)setM) logf("Taktgeber ausgefallen – Ersatz-Takt kommt jetzt von %s", D ? ("SDI " + std::to_string(D->dev + 1)).c_str() : "der Uhr der Maschine"); lastClk = clk; }
       gClkFb = inFb; gClkFail = &failN; }
     if (D) {   // Takt = Ausgabe-Uhr der Karte (mit Referenz am Ref-In: genlocked)
       if (WaitForSingleObject(D->tick, (DWORD)(per * 1500)) == WAIT_OBJECT_0) { next = qnow(); if (!gClkFb) *gClkFail = 0; gAutoFail = 0; }
@@ -1532,10 +1539,10 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     return r.n("frames", fr).n("ms", fr * per).n("max", dlyMaxFrames() * per).done(); }
   if (c == "master") {   /* Taktgeber wählen: nur ein SDI-Ausgang (id) oder id 0 = Uhr der Maschine. Monitore nie (2.8.1). */
     int id = (int)jnum(o, "out", jnum(o, "id", 0)); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
-    (void)d; if (!onLoop([&] { if (id && gWins.count(id)) e = "Monitore geben keinen Takt vor – Sync geht nur über einen SDI-Ausgang (oder Referenz)";
+    (void)d; if (!onLoop([&] { if (id && gWins.count(id)) e = "Sync geht nur über einen SDI-Ausgang (oder Referenz) – dieser Ausgang kann keinen Takt vorgeben";
       else if (id && !gDl.count(id)) e = "Ausgang gibt es nicht";
       else { gWantKind = 0; gWantDev = -1; for (auto& kv : gWins) kv.second->master = false; for (auto& kv : gDl) { kv.second->master = kv.first == id; if (kv.first == id) { gWantKind = 1; gWantDev = kv.second->dev; } }
-        logf("Taktgeber: %s", id ? ("SDI " + std::to_string(gWantDev + 1)).c_str() : "Uhr der Maschine"); } })) return JW().b("ok", false).t("error", "Maschine wird beendet").done();
+        gClkReset = true; logf("Taktgeber: %s", id ? ("SDI " + std::to_string(gWantDev + 1)).c_str() : "Uhr der Maschine"); } })) return JW().b("ok", false).t("error", "Maschine wird beendet").done();
     if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.done(); }
   if (c == "format") { int w = (int)jnum(o, "w", 1920), h = (int)jnum(o, "h", 1080), f = (int)jnum(o, "fps", 50), dd = (int)jnum(o, "den", 1); bool in = jnum(o, "inter", 0) != 0; int bits = o.count("bits") ? (jnum(o, "bits", 8) == 16 ? 16 : jnum(o, "bits", 8) == 10 ? 10 : 8) : gBits;
     { bool chg = (w != gW || h != gH || f != gFpsN || dd != gFpsD || in != gInter || bits != gBits); if (chg && gDlN > 0) brace("Format wird umgestellt"); }

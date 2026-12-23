@@ -115,6 +115,19 @@ const f = n => path.join(TMP, n);
     else console.log('Kein VP9/H.264-Encoder im Build-ffmpeg – Test übersprungen'); }
 
   const list = await call({ c: 'pllist' }); console.log('Player', JSON.stringify(list));
+  // 2.8.5 (Fable, R10 4d.4): Logo-Clips mit Alpha in anderen Macharten (QuickTime Animation, PNG in MOV, ProRes 4444 mit ganz durchsichtigem Rand) als Overlay –
+  // am durchsichtigen Rand muss das Programm (Farbbalken) zu sehen sein, nicht Schwarz. Einmal mit 8 Bit, einmal mit 10 Bit Verarbeitung.
+  { const src = 'color=c=black@0.0:size=640x360:rate=25:duration=2,format=rgba,drawbox=x=220:y=120:w=200:h=120:color=white@1.0:t=fill:replace=1';
+    const kinds = [['logo-qtrle.mov', ['-c:v', 'qtrle', '-pix_fmt', 'argb']], ['logo-png.mov', ['-c:v', 'png', '-pix_fmt', 'rgba']], ['logo-4444.mov', ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le']]];
+    for (const [n, a] of kinds) try { ff(['-f', 'lavfi', '-i', src].concat(a, [f(n)])); } catch (e) { console.log('Testdatei', n, 'nicht baubar'); }
+    for (const bits of [8, 10]) { await call({ c: 'ovl', layer: 0, src: -1 }); await call({ c: 'format', w: 640, h: 360, fps: 25, den: 1, bits }); await sleep(900); await call({ c: 'cut', src: 1000 }); await sleep(300); const b0 = await px(0.03, 0.3), m0 = await px(0.5, 0.5);
+      for (const [n] of kinds) { if (!fs.existsSync(f(n))) continue; const L = await call({ c: 'plload', p: 2, file: f(n), end: 'loop' }); if (!L.ok) { ok(false, n + ' lädt nicht: ' + (L.error || '')); continue; }
+        await call({ c: 'plplay', p: 2 }); await call({ c: 'ovl', layer: 0, src: 2002, sec: 0 }); await sleep(900); const b1 = await px(0.03, 0.3), m1 = await px(0.5, 0.5); await call({ c: 'ovl', layer: 0, src: -1 }); await sleep(150);
+        console.log(bits + ' Bit', n, 'Alpha gemeldet', L.alpha, '· Rand vorher/nachher', JSON.stringify(b0), JSON.stringify(b1), '· Mitte', JSON.stringify(m0), JSON.stringify(m1));
+        ok(L.alpha === true, bits + ' Bit ' + n + ': Alpha erkannt');
+        ok(b0 && b1 && Math.abs(b1[0] - b0[0]) < 12 && Math.abs(b1[1] - b0[1]) < 12 && Math.abs(b1[2] - b0[2]) < 12, bits + ' Bit ' + n + ': am durchsichtigen Rand bleibt das Programm sichtbar (kein Schwarz)');
+        ok(m1 && m1[0] > 215 && m1[1] > 215 && m1[2] > 215, bits + ' Bit ' + n + ': das Logo selbst liegt deckend darüber'); } }
+    await call({ c: 'format', w: 640, h: 360, fps: 25, den: 1, bits: 8 }); await sleep(600); }
   aud.destroy(); await call({ c: 'quit' }); await sleep(800); try { eng.kill(); } catch (e) {}
   try { console.log(fs.readFileSync(path.join(TMP, 'eng-pl.log'), 'utf8').split('\n').filter(l => /Player|FFmpeg/.test(l)).slice(-20).join('\n')); } catch (e) {}
   console.log(fails ? fails + ' Fehler' : 'Player-Test OK'); process.exit(fails ? 1 : 0);

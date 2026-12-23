@@ -320,7 +320,8 @@ const LAT = { prev: new Map(), lastMsg: new Map(), born: new Map(), busy: false 
 async function latApply() { if (ENG.sock && HWS.outLat) await engRaw({ c: 'outlat', lat: HWS.outLat }); }
 setInterval(async () => { if (!ENG.sock || LAT.busy) return; const r = await engRaw({ c: 'outs' }, 2500); if (!r || !r.ok) return; const now = Date.now();
   for (const o of r.list || []) { if (o.kind !== 'sdi') continue; const bad = (o.latMiss || 0) + (o.late || 0) + (o.dropped || 0), p = LAT.prev.get(o.win); LAT.prev.set(o.win, bad); if (!LAT.born.has(o.win)) LAT.born.set(o.win, now);
-    if (p == null || bad <= p || now - LAT.born.get(o.win) < 5000) continue;   // Anlaufbilder beim Anlegen/Umstellen zählen nicht if (now - (LAT.lastMsg.get(o.win) || 0) < 15000) continue; LAT.lastMsg.set(o.win, now);
+    if (p == null || bad <= p || now - LAT.born.get(o.win) < 5000) continue;   /* Anlaufbilder beim Anlegen/Umstellen zählen nicht */
+      if (now - (LAT.lastMsg.get(o.win) || 0) < 15000) continue; LAT.lastMsg.set(o.win, now);
     const msg = `SDI-Ausgang ${o.name || o.win}: In-to-Out-Latenz von ${o.lat} Bildern wird nicht gehalten (${bad - p} Bilder zu spät).`, hint = `Lösung: ⚙ Einstellungen → Hardware → In-to-Out-Latenz auf ${Math.min(8, (o.lat || 3) + 1)} stellen oder „Latenz automatisch ermitteln“.`;
     log(msg + ' ' + hint); engEvent({ t: 'latency', win: o.win, lat: o.lat, msg, hint }); } }, 2000);
 async function latAuto() {   // kleinsten Wert suchen, der sauber läuft (je Stufe 4 s messen)
@@ -702,7 +703,8 @@ async function k3Render(cmd) {
     else if (enc === 'nvenc') a.push('-c:v', 'h264_nvenc', ...nvGpu(), '-preset', 'p6', '-tune', 'hq', '-rc', 'vbr', '-cq', '16', '-b:v', '40M', '-maxrate', '60M', '-bufsize', '80M', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', file);
     else a.push('-c:v', 'h264_mf', '-rate_control', 'cbr', '-b:v', '40M', '-pix_fmt', 'nv12', '-movflags', '+faststart', file);
     a.push('-map', '0:v', '-vf', 'scale=640:-2,format=nv12', '-c:v', 'h264_mf', '-b:v', '2M', '-movflags', '+faststart', proxy);
-    const p = spawn(ff, a, { windowsHide: true }); J.proc = p; try { require('os').setPriority(p.pid, require('os').constants.priority.PRIORITY_BELOW_NORMAL); } catch (x) {}   // Sendung behält die CPU let errTxt = ''; p.stderr.on('data', d => { errTxt = (errTxt + d).slice(-2000); });
+    const p = spawn(ff, a, { windowsHide: true }); J.proc = p; try { require('os').setPriority(p.pid, require('os').constants.priority.PRIORITY_BELOW_NORMAL); } catch (x) {}   /* Sendung behält die CPU */
+    let errTxt = ''; p.stderr.on('data', d => { errTxt = (errTxt + d).slice(-2000); });
     const code = await new Promise(r => p.on('close', r)); J.proc = null;
     let S = null; for (let i = 0; i < 50; i++) { S = await engRaw({ c: 'k3stat', k: cmd.k | 0 }, 3000); if (!S || S.rstate >= 3 || S.rstate === 0) break; await new Promise(r => setTimeout(r, 100)); }
     if (J.state === 'abgebrochen') { for (const f of [file, proxy]) { for (let i = 0; i < 20; i++) { try { if (fs.existsSync(f)) fs.unlinkSync(f); break; } catch (x) { await new Promise(r => setTimeout(r, 150)); } } } log('3D-Kulisse abgebrochen – halbe Datei gelöscht'); return; }   // keine kaputte Halb-Datei liegen lassen

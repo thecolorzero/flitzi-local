@@ -510,7 +510,7 @@ static void k3OffRun(std::shared_ptr<K3Data> D, int w, int h, double fps, double
 
 // ---------- Befehle ----------
 static std::string k3Handle(const std::string& c, const JObj& o, std::function<void(std::string)> reply) {
-  JW r; r.b("ok", true); int k = (int)jnum(o, "k", jnum(o, "out", 0)); if (k < 0 || k >= K3_N) return JW().b("ok", false).t("error", "Kulisse 0–3").done();   K3Scene& S = gK3[k];   // „k“ (nicht „id“: das ist die Anfrage-Nummer) K3Scene& S = gK3[k];
+  JW r; r.b("ok", true); int k = (int)jnum(o, "k", jnum(o, "out", 0)); if (k < 0 || k >= K3_N) return JW().b("ok", false).t("error", "Kulisse 0–3").done();   K3Scene& S = gK3[k];   // „k“ (nicht „id“: das ist die Anfrage-Nummer)
   if (c == "k3load") {   // { id, file } – lädt im Hintergrund, Antwort wenn fertig
     std::string file = jstr(o, "file"); if (file.empty()) return JW().b("ok", false).t("error", "Datei fehlt").done();
     { std::mutex mm; std::condition_variable cv; bool d = false, ok = false; post([&] { ok = k3Init(); std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); }); std::unique_lock<std::mutex> l(mm); while (!cv.wait_for(l, std::chrono::seconds(20), [&] { return d; })) logf("Steuerkanal wartet auf die Takt-Schleife …") /* 2.8.3 (Fable B6): nie vor dem Ende zurückkehren – der Auftrag nutzt Werte auf diesem Stapel */;

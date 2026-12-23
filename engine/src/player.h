@@ -327,7 +327,8 @@ static void ovlDraw(Tex& dst, bool topPass) {   // zweimal pro Bild: unter der G
   std::lock_guard<std::mutex> l(gOvlM);
   for (Ovl& O : gOvl) { if (!topPass) { float st = (float)(dt * O.rate); O.a = O.want > O.a ? std::min(O.want, O.a + st) : std::max(O.want, O.a - st); }
     if (O.top != topPass || O.a <= 0.001f || O.src == SRC_BLACK) continue;
-    Tex* T = isPl(O.src) || isK3(O.src) ? plTex(O.src) : nullptr;   // Clips und 3D-Kulissen als Ebene if (!T && O.src >= 0 && O.src < (int)gIn.size() && gIn[O.src]->hasImg) T = &gIn[O.src]->rgb; if (!T) continue;
+    Tex* T = isPl(O.src) || isK3(O.src) ? plTex(O.src) : nullptr;   /* Clips und 3D-Kulissen als Ebene; 2.8.4 (Fable N1): die Prüfung dahinter stand im Kommentar – ohne Bild stürzte die Maschine ab */
+    if (!T && O.src >= 0 && O.src < (int)gIn.size() && gIn[O.src]->hasImg) T = &gIn[O.src]->rgb; if (!T) continue;
     float x, y, w, h; fit(T->w, T->h, dst.w, dst.h, x, y, w, h); draw(rtv(dst.rtv), dst.w, dst.h, T->srv, psoTex, x, y, w, h, O.a, -1, 0); }
 }
 
@@ -353,7 +354,7 @@ static std::string plHandle(const std::string& c, const JObj& o, std::function<v
   if (c == "pllist") { std::string a = "["; bool f = true; for (int k = 0; k < PL_N; k++) { Player* P = gPl[k]; if (!P) continue; if (!f) a += ","; f = false; a += plInfo(P, k); }
     return r.k("list").raw(a + "]").n("ev", (double)gPlEv).b("ffmpeg", ffAvailable()).n("program", gPgm).n("preview", gPvw).done(); }
   int k = (int)jnum(o, "p", -1);
-  if (c == "plload") {   // Datei in Player k laden (k = -1: freien nehmen); Antwort kommt, wenn das erste Bild da ist
+  if (c == "plload") {   // Datei in Player k laden (k −1: freien nehmen); Antwort kommt, wenn das erste Bild da ist
     plLock.unlock();   // Laden wartet ggf. auf den Takt-Faden, der selbst gPlM braucht
     if (!ffAvailable()) return JW().b("ok", false).t("error", "Player-Bausteine (FFmpeg) fehlen in dieser App-Version").done();
     std::string file = jstr(o, "file"); if (file.empty()) return JW().b("ok", false).t("error", "keine Datei").done();

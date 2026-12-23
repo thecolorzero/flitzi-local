@@ -11,6 +11,9 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - name: Kein Code hinter //-Kommentaren (2.8.4, fünfmal passiert)
+        shell: bash
+        run: PY=$(command -v python3 || command -v python); "$PY" tools/code_hinter_kommentar.py engine/src app server/box.js
       - uses: actions/setup-node@v4
         with:
           node-version: 20

@@ -35,6 +35,9 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     const t0 = Date.now(); let cyc = 0; while (Date.now() - t0 < 8000) { const w = await call({ c: 'win', mon: 0, which: cyc % 2 ? 0 : -1 }); if (w.ok) await call({ c: 'winclose', out: w.win }); cyc++; }
     run = false; await hammer; const st2 = await call({ c: 'stats' }); console.log('Wechsel', cyc, '· Abfragen', q, '· fehlgeschlagen', bad);
     ok(st2.ok && bad === 0, 'Maschine übersteht ' + cyc + ' Anlegen/Entfernen bei ' + q + ' parallelen Abfragen'); }
+  // 2.8.4 (Fable N1): Ebene mit einer Quelle ohne Bild (Player nicht geladen, Kamera-Eingang ohne Signal, 3D-Kulisse nicht gezeichnet) – darf nicht abstürzen
+  for (const src of [2007, 0, 6000]) { await call({ c: 'ovl', layer: 0, src, sec: 0 }); await sleep(400); const s3 = await call({ c: 'stats' }); ok(s3.ok, 'Ebene mit Quelle ' + src + ' ohne Bild: Maschine läuft weiter'); }
+  await call({ c: 'ovl', layer: 0, src: -1, sec: 0 });
   // 4) Zähler für die Systemlast
   const st = await call({ c: 'stats' }); for (const k of ['sdiUnder', 'sdiRep', 'monSkip', 'braceN', 'pvEnc', 'pvDrop', 'pvEncMs', 'notCount', 'late', 'sdiLate', 'ainFill', 'ainTrim']) ok(typeof st[k] === 'number', 'Zähler „' + k + '“ da (' + st[k] + ')');
   // 5) Regie-Vorschau: mehrere Quellen gleichzeitig, drei JPEG-Fäden

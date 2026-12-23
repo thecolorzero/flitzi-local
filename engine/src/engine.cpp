@@ -1085,7 +1085,7 @@ static void wtThread() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_A
   for (Win* W : gWtWins) winCloseWt(W); gWtWins.clear(); CloseHandle(ev); }
 /* Takt-Schleife: einen Ausgang abgeben (schließen). Die Schleife fasst ihn danach nicht mehr an; der Fenster-Faden räumt ab, sobald die Grafikkarte
    mit allen Bildern fertig ist, die noch in seinen Puffer zeichnen. */
-static void winDrop(Win* W) { W->ready = false; doutFree(W->dly); bool back = !W->modeDev.empty(); for (auto& kv : gWins) if (kv.second != W && !kv.second->dead && kv.second->monitor == W->monitor && !kv.second->modeDev.empty()) back = false;
+static void winDrop(Win* W) { W->ready = false; W->ackF = fenceVal + 1; W->ackReq = false;   /* wartet der Fenster-Faden gerade auf eine Marke dieses Ausgangs: hier ist sie */ doutFree(W->dly); bool back = !W->modeDev.empty(); for (auto& kv : gWins) if (kv.second != W && !kv.second->dead && kv.second->monitor == W->monitor && !kv.second->modeDev.empty()) back = false;
   WtJob j; j.kind = 2; j.W = W; j.need = fenceVal + 1; j.modeBack = back; wtPost(std::move(j)); }
 static Win* master() { for (auto& kv : gWins) if (kv.second->master && !kv.second->dead && kv.second->sc) return kv.second; return nullptr; }
 

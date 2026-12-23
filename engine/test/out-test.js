@@ -29,7 +29,12 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     console.log('Bilder in', dt.toFixed(1), 's:', fr, '· Notbetrieb', a.notCount, '→', b.notCount, '· Monitor ausgelassen', b.monSkip);
     ok(fr > dt * 25 * 0.6, 'Takt lief beim Umschalten, Entfernen und neu Anlegen weiter (' + fr + ' Bilder)');
     ok((b.notCount | 0) === (a.notCount | 0), 'kein Notbetrieb beim Umschalten');
-    ok(w2.ok, 'Monitor-Ausgang neu angelegt'); if (w2.ok) await call({ c: 'winclose', out: w2.win }); }
+    ok(w2.ok, 'Monitor-Ausgang neu angelegt');
+    // 2.8.5 (Fable R10-2): zweimal auf denselben Monitor – es bleibt genau EIN Fenster (sonst schaltet „Nichts“ nur eines von zweien schwarz)
+    if (w2.ok) { const w3 = await call({ c: 'win', mon: 0, which: 0 }); await sleep(900); const o3 = await call({ c: 'outs' }); const mons = (o3.list || []).filter(o => o.kind === 'monitor' && o.mon === 0);
+      ok(w3.ok && mons.length === 1 && mons[0].win === w3.win, 'zweiter Ausgang auf demselben Monitor ersetzt den ersten (Fenster: ' + mons.length + ')');
+      await call({ c: 'src', out: w3.win, src: -1 }); await sleep(300); const o4 = await call({ c: 'outs' }); const m4 = (o4.list || []).filter(o => o.kind === 'monitor'); ok(m4.length === 1 && m4[0].src === -1, 'das eine Fenster zeigt schwarz (Quelle −1)');
+      await call({ c: 'winclose', out: w3.win }); await sleep(500); } }
   // 2.8.3 (Fable B3): Anlegen/Entfernen im Wechsel, gleichzeitig laufend outs + stats abfragen – darf nie abstürzen
   { let q = 0, bad = 0, run = true; const hammer = (async () => { while (run) { const [o1, s1] = await Promise.all([call({ c: 'outs' }), call({ c: 'stats' })]); q += 2; if (!o1.ok || !s1.ok) bad++; } })();
     const t0 = Date.now(); let cyc = 0; while (Date.now() - t0 < 8000) { const w = await call({ c: 'win', mon: 0, which: cyc % 2 ? 0 : -1 }); if (w.ok) await call({ c: 'winclose', out: w.win }); cyc++; }

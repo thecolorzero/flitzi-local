@@ -344,9 +344,9 @@ static std::mutex gPvM; static std::condition_variable gPvCv; static std::deque<
 /* Regie-Monitore über eine eigene Bild-Pipe (Architektur B): JPEG binär, ohne Base64 und ohne den Steuerkanal zu belegen.
    Kopf 16 Byte: "FZP1", Quelle (int32), laufende Nummer (uint32), Länge (uint32), danach das JPEG. */
 static std::mutex gPvPM; static std::condition_variable gPvPCv; static std::deque<std::vector<uint8_t>> gPvPQ; static std::atomic<bool> gPvPipeConn{false}; static std::atomic<bool> gPvJsonWanted{false}; static uint32_t gPvPSeq = 0;
-static void pvPipePush(int which, const std::vector<uint8_t>& jpg) { if (!gPvPipeConn) return; std::vector<uint8_t> b(16 + jpg.size()); memcpy(b.data(), "FZP1", 4); int32_t w = which; uint32_t sq = ++gPvPSeq, n = (uint32_t)jpg.size();
-  memcpy(b.data() + 4, &w, 4); memcpy(b.data() + 8, &sq, 4); memcpy(b.data() + 12, &n, 4); memcpy(b.data() + 16, jpg.data(), jpg.size());
-  std::lock_guard<std::mutex> l(gPvPM); while (gPvPQ.size() > 12) gPvPQ.pop_front(); gPvPQ.push_back(std::move(b)); gPvPCv.notify_one(); }
+static void pvPipePush(int which, const std::vector<uint8_t>& jpg) { if (!gPvPipeConn) return; std::vector<uint8_t> b(16 + jpg.size()); memcpy(b.data(), "FZP1", 4); int32_t w = which; uint32_t n = (uint32_t)jpg.size();
+  memcpy(b.data() + 4, &w, 4); memcpy(b.data() + 12, &n, 4); memcpy(b.data() + 16, jpg.data(), jpg.size());
+  std::lock_guard<std::mutex> l(gPvPM); { uint32_t sq = ++gPvPSeq; memcpy(b.data() + 8, &sq, 4); } while (gPvPQ.size() > 12) gPvPQ.pop_front(); gPvPQ.push_back(std::move(b)); gPvPCv.notify_one(); }
 static void pvPipe(std::wstring name) {
   while (gRun) {
     HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 21, 1 << 12, 0, nullptr);
@@ -358,10 +358,13 @@ static void pvPipe(std::wstring name) {
     gPvPipeConn = false; logf("Bild-Pipe der Regie-Monitore getrennt"); DisconnectNamedPipe(p); CloseHandle(p); } }
 struct PvPic { uint64_t seq = 0; std::string b64; }; static std::map<int, PvPic> gPvOut; static std::mutex gPvOutM; static uint64_t gPvSeq = 0; static std::atomic<bool> gPvThread{false};
 
+/* 2.8.1: Regie-Monitore flüssiger – drei JPEG-Fäden statt einem, je Quelle immer nur das neueste Bild in der Schlange (keine Quelle verhungert,
+   kein Stau). Zähler für die Systemlast: fertige Bilder, ausgelassene Bilder, Zeit je Bild. */
+static std::atomic<uint64_t> gPvEnc{0}, gPvDrop{0}, gPvEncUs{0};
 static void pvThreadStart() {
   if (gPvThread.exchange(true)) return;
-  std::thread([] { while (gRun) { PvJob J; { std::unique_lock<std::mutex> l(gPvM); gPvCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gPvQ.empty() || !gRun; }); if (gPvQ.empty()) continue; J = std::move(gPvQ.front()); gPvQ.pop_front(); }
-      std::vector<uint8_t> jpg; if (!wicJpeg(J.px.data(), J.w, J.h, 0.82f, jpg)) continue; pvPipePush(J.which, jpg); if (gPvPipeConn && !gPvJsonWanted) continue;   // eigene Bild-Pipe: kein Base64 über den Steuerkanal
+  for (int t = 0; t < 3; t++) std::thread([] { CoInitializeEx(nullptr, COINIT_MULTITHREADED); while (gRun) { PvJob J; { std::unique_lock<std::mutex> l(gPvM); gPvCv.wait_for(l, std::chrono::milliseconds(200), [] { return !gPvQ.empty() || !gRun; }); if (gPvQ.empty()) continue; J = std::move(gPvQ.front()); gPvQ.pop_front(); }
+      const double t0 = qnow(); std::vector<uint8_t> jpg; if (!wicJpeg(J.px.data(), J.w, J.h, 0.82f, jpg)) continue; gPvEnc++; gPvEncUs = (uint64_t)((qnow() - t0) * 1e6); pvPipePush(J.which, jpg); if (gPvPipeConn && !gPvJsonWanted) continue;   // eigene Bild-Pipe: kein Base64 über den Steuerkanal
       std::string s; b64(jpg.data(), jpg.size(), s);
       std::lock_guard<std::mutex> l(gPvOutM); PvPic& P = gPvOut[J.which]; P.seq = ++gPvSeq; P.b64.swap(s); } }).detach(); }
 
@@ -400,5 +403,6 @@ static void pvCheck() {   // fertige Lesepuffer an den JPEG-Faden geben
     uint8_t* p = nullptr; D3D12_RANGE r = {0, (SIZE_T)S.pitch * S.h}; if (FAILED(S.rb[f]->Map(0, &r, (void**)&p)) || !p) continue;
     PvJob J; J.which = S.which; J.w = S.w; J.h = S.h; J.px.resize((size_t)S.w * S.h * 4); for (int y = 0; y < S.h; y++) memcpy(&J.px[(size_t)y * S.w * 4], p + (size_t)y * S.pitch, (size_t)S.w * 4);
     D3D12_RANGE none = {0, 0}; S.rb[f]->Unmap(0, &none);
-    { std::lock_guard<std::mutex> l(gPvM); while (gPvQ.size() > 8) gPvQ.pop_front(); gPvQ.push_back(std::move(J)); } gPvCv.notify_one(); }
+    { std::lock_guard<std::mutex> l(gPvM); bool rp = false; for (auto& q : gPvQ) if (q.which == J.which) { q = std::move(J); rp = true; gPvDrop++; break; }   // gleiche Quelle wartet noch: durch das neue Bild ersetzen
+      if (!rp) { while (gPvQ.size() > 24) { gPvQ.pop_front(); gPvDrop++; } gPvQ.push_back(std::move(J)); } } gPvCv.notify_one(); }
 }

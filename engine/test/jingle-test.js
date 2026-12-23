@@ -37,7 +37,7 @@ function wav(file, sec, hz, db, silence) {   // 48 kHz Stereo 16 Bit, vorne Stil
   J = await slot(0); ok(!J.play, 'Alle stopp'); await sleep(1500); L = await lvl(); ok(L < -45, 'Danach still (' + L + ', Anzeige fällt langsam ab)');
   await call({ c: 'jvol', mute: 1 }); await call({ c: 'jplay', slot: 0 }); await sleep(1500); L = await lvl(); ok(L < -60, 'Jingle-Kanal stumm (' + L + ')'); await call({ c: 'jstop' }); await call({ c: 'jvol', mute: 0 });
   // 2.8.6: „PGM-Ton leiser, solange ein Jingle läuft“ – der Testton (Farbbalken) muss gedrückt werden, die Jingle-Palette nicht
-  await call({ c: 'audio', tone: true }); await sleep(800); const others = async () => { const S = await call({ c: 'mixstate' }); return (S.chans || []).filter(x => x.src !== 5000 && x.lvl > -60); };
+  await call({ c: 'cut', src: 1000 }); await call({ c: 'audio', tone: true }); await sleep(1500); const others = async () => { const S = await call({ c: 'mixstate' }); return (S.chans || []).filter(x => x.src !== 5000 && x.lvl > -60); };
   let O = await others(); ok(O.length > 0, 'Anderer Kanal mit Pegel für den Ducking-Test (' + O.map(x => x.src).join(',') + ')');
   await call({ c: 'jcfg', slot: 0, mode: 0, end: 0, fout: 0.2 }); await call({ c: 'jvol', duck: 1, duckDb: -12 }); await call({ c: 'jplay', slot: 0 }); await sleep(900);
   O = await others(); let S5 = ((await call({ c: 'mixstate' })).chans || []).find(x => x.src === 5000) || {};

@@ -53,6 +53,19 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
   await call({ c: 'pvset', l: [-1, 25, 1, -2, 25, 1, 1000, 25, 0, -1, 10, 0] }); await sleep(3000); const p1 = await call({ c: 'stats' }); await sleep(2000); const p2 = await call({ c: 'stats' });
   const rate = ((p2.pvEnc || 0) - (p1.pvEnc || 0)) / 2; console.log('Vorschaubilder je s:', rate, '· Zeit je Bild', p2.pvEncMs, 'ms · ausgelassen', p2.pvDrop);
   ok(rate >= 30, 'Regie-Vorschau schafft 4 Quellen auch auf WARP (≥ 30 Bilder/s, ist ' + rate + ')');
+  // 2.8.6 (Fable R11-3): Zähler je Vorschaubild. Ein Leser hängt wie die App an der Bild-Pipe und zählt je Quelle mit.
+  { const pv = net.connect('\\\\.\\pipe\\' + PIPE + '-pv'); await new Promise((r, x) => { pv.once('connect', r); pv.once('error', x); }); let pb = Buffer.alloc(0); const got = {};
+    pv.on('data', d => { pb = pb.length ? Buffer.concat([pb, d]) : d; while (pb.length >= 16) { const n = pb.readUInt32LE(12); if (pb.length < 16 + n) break; const w = pb.readInt32LE(4); got[w] = (got[w] || 0) + 1; pb = pb.subarray(16 + n); } });
+    await call({ c: 'pvset', l: [-1, 25, 1, -2, 25, 1, 1000, 5, 0] }); await sleep(1500); const a = await call({ c: 'stats' }); const g0 = Object.assign({}, got); await sleep(4000); const b = await call({ c: 'stats' });
+    const row = (s, src) => (s.pv || []).find(x => x.src === src) || {}; console.log('Vorschau je Quelle:', JSON.stringify(b.pv));
+    ok(Array.isArray(b.pv) && b.pv.length === 3, 'stats nennt jedes bestellte Vorschaubild einzeln (' + (b.pv || []).length + ')');
+    for (const [src, nm, min, max] of [[-1, 'Programm', 15, 26], [-2, 'Vorschau', 15, 26], [1000, 'Kachel', 3, 6.5]]) { const ra = row(a, src), rb = row(b, src); const enc = ((rb.enc || 0) - (ra.enc || 0)) / 4, sent = ((rb.sent || 0) - (ra.sent || 0)) / 4, cl = ((got[src] || 0) - (g0[src] || 0)) / 4;
+      console.log(nm + ': Soll ' + rb.soll + '/s · JPEG fertig ' + enc + '/s · geschrieben ' + sent + '/s · beim Leser ' + cl + '/s · kein Puffer ' + rb.noBuf + ' · ersetzt ' + rb.dropQ + '/' + rb.dropP);
+      ok(enc >= min && enc <= max, nm + ': ' + enc + ' Bilder/s als JPEG fertig (Soll ' + rb.soll + ')'); ok(Math.abs(sent - enc) <= 1.5 && Math.abs(cl - sent) <= 1.5, nm + ': was fertig ist, kommt auch beim Leser an (' + cl + '/s)'); }
+    pv.pause(); await sleep(4000); const m = await call({ c: 'stats' }); pv.resume(); await sleep(1500); const g1 = Object.assign({}, got); await sleep(1000); const e = await call({ c: 'stats' });
+    console.log('Leser 4 s angehalten: längstes Schreiben', e.pvBlockMaxMs, 'ms · Blockaden', e.pvBlockN, '· durch neuere ersetzt', (e.pvPipeDrop || 0) - (b.pvPipeDrop || 0), '· Takt', m.fps);
+    ok((got[-1] || 0) - (g1[-1] || 0) >= 10, 'nach der Blockade laufen die Vorschaubilder wieder (' + ((got[-1] || 0) - (g1[-1] || 0)) + ' in 1 s)');
+    ok(!m.notbetrieb && m.fps > 20, 'ein blockierter Leser bremst die Takt-Schleife nicht (' + m.fps + ' Bilder/s)'); pv.destroy(); await sleep(300); }
   // 2.8.5 (Fable R10-1): kurzer Stillstand (1 s) – der Ton wird überbrückt (ein Block je Bilddauer), kein „langer Stillstand“ (also kein Notbild)
   { await call({ c: 'ovl', layer: 0, src: -1, sec: 0 }); await sleep(600); const a = await call({ c: 'stats' }); await call({ c: 'hang', ms: 1000 }); await sleep(500); const m = await call({ c: 'stats' }); await sleep(1300); const b = await call({ c: 'stats' });
     const blk = (b.stallBlk || 0) - (a.stallBlk || 0); console.log('Stillstand 1 s bei 25 B/s: überbrückte Ton-Blöcke', blk, '· langer Stillstand', m.notLong, '· Notbetrieb zwischendurch', m.notbetrieb);
@@ -60,6 +73,22 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'OK   ' : 'FEHLER ') + m)
     ok(m.notLong === false && b.notLong === false, 'unter 2 s gilt der Stillstand als kurz: Standbild mit Ton, kein Notbild');
     await call({ c: 'hang', ms: 3000 }); await sleep(2500); const l = await call({ c: 'stats' }); ok(l.notLong === true, 'ab 2 s gilt der Stillstand als lang (Notbild/Schwarz je nach Einstellung)'); await sleep(1500);
     const e = await call({ c: 'stats' }); ok(e.notLong === false && !e.notbetrieb, 'danach wieder Normalbetrieb');
+    // 2.8.6 (Fable R11-2): Ton lückenlos. Farbbalken mit 1-kHz-Testton im Programm, ein Mess-Abgriff liest den Ton wie ein SDI-Ausgang (Block für Block)
+    // und prüft die Sinus-Folge Probe für Probe. Erst Normalbetrieb, dann kurze Hänger (45 ms), dann Stillstände von 0,4 s und 1 s.
+    await call({ c: 'cut', src: 1000 }); await call({ c: 'tonehz', hz: 997 }); await sleep(800);   // 997 Hz: passt nicht ganzzahlig in einen Block – jeder doppelte oder fehlende Block bricht den Sinus
+    { await call({ c: 'atap', on: 1, fault: 1 }); await sleep(2500); const t = await call({ c: 'atap', on: 0 }); console.log('Gegenprobe (ein Block absichtlich doppelt):', JSON.stringify(t));
+      ok(t.jumps >= 1 && t.seqJ >= 1, 'Gegenprobe: der Prüfer findet einen absichtlich doppelten Block (Sinus-Sprünge ' + t.jumps + ', Nummern-Sprünge ' + t.seqJ + ')'); }
+    { const s0 = await call({ c: 'stats' }); await call({ c: 'atap', on: 1 }); await sleep(3000); const t = await call({ c: 'atap', on: 0 }); const s1 = await call({ c: 'stats' }); console.log('Ton-Abgriff Normalbetrieb 3 s:', JSON.stringify(t));
+      ok(t.blocks >= 60 && t.quiet === 0 && t.nulls === 0, 'Testton kommt am Abgriff an (' + t.blocks + ' Blöcke, still ' + t.quiet + ', fehlend ' + t.nulls + ')');
+      ok(t.jumps === 0 && t.seqJ === 0, 'Normalbetrieb: kein Sprung im Sinus, Blöcke fortlaufend (' + t.jumps + '/' + t.seqJ + ', größte Abweichung ' + (t.maxErr || 0) + ')');
+      ok((s1.stallBlk || 0) === (s0.stallBlk || 0), 'Normalbetrieb: der Wächter mischt keinen Block dazu (stallBlk +' + ((s1.stallBlk || 0) - (s0.stallBlk || 0)) + ')'); }
+    { const s0 = await call({ c: 'stats' }); await call({ c: 'atap', on: 1 }); await sleep(600); for (let i = 0; i < 10; i++) { await call({ c: 'hang', ms: 45 }); await sleep(250); } const t = await call({ c: 'atap', on: 0 }); const s1 = await call({ c: 'stats' }); console.log('Ton-Abgriff 10 kurze Hänger (45 ms):', JSON.stringify(t));
+      ok(t.jumps === 0 && t.seqJ === 0 && t.nulls === 0 && t.rep === 0, 'kurze Hänger: kein Sprung, keine Lücke, kein doppelter Block');
+      ok((s1.ainFill || 0) === (s0.ainFill || 0), 'kurze Hänger: Kamera-Ton ohne Lücke'); }
+    for (const ms of [400, 1000]) { await call({ c: 'atap', on: 1 }); await sleep(800); await call({ c: 'hang', ms }); await sleep(ms + 1500); const t = await call({ c: 'atap', on: 0 }); console.log('Ton-Abgriff Stillstand ' + ms + ' ms:', JSON.stringify(t));
+      ok(t.jumps === 0 && t.seqJ === 0 && t.nulls === 0 && t.rep === 0, 'Stillstand ' + ms + ' ms: Sinus läuft ohne Sprung, Lücke oder doppelten Block durch (Sprünge ' + t.jumps + '/' + t.seqJ + ', fehlend ' + t.nulls + ', doppelt ' + t.rep + ')');
+      ok(t.tickSkip >= Math.floor(ms / 40) - 3, 'Stillstand ' + ms + ' ms: verpasste Takte verfallen, kein Nachholen im Sturm (' + t.tickSkip + ')'); }
+    await call({ c: 'tonehz', hz: 1000 });
     const mwq = await call({ c: 'monwant', mon: 0, w: 1280, h: 720, hz: 50 }); ok(mwq.ok !== false, 'Wunschformat eines Monitors lässt sich melden („monwant“)'); ok(typeof e.modeFix === 'number' && typeof e.winRe === 'number', 'Zähler „Format wiederhergestellt“ und „Fenster neu angelegt“ da (' + e.modeFix + ' / ' + e.winRe + ')');
     const br = await call({ c: 'brace', sec: 1 }); ok(br.ok !== false, 'Regie kann einen Umbau ankündigen („brace“)'); }
   // 2.8.5 (Fable N5): Ton-Angleichung als Simulation – ±20 und ±50 ppm über 2 Stunden Modellzeit, dazu ein Hänger. Keine Lücke, nichts verworfen, Vorrat im Band.

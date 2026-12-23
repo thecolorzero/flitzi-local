@@ -58,7 +58,7 @@ struct Player {
   std::deque<float> aq;   // Ton ab Abspielkopf (Stereo verschachtelt, 48 kHz)
   std::thread th; std::function<void(std::string)> loadReply; std::atomic<bool> decDone{false}; std::atomic<int> where{0};   // where: Schritt des Dekoders (Diagnose bei Hängern)
   // ---- Abspielkopf (nur Takt-Faden) ----
-  double ph = 0; bool wasOn = false; uint64_t under = 0, aUnder = 0; int64_t endTick = -1;
+  double ph = 0, offAt = 0; int offTo = 0; bool wasOn = false, rwPend = false;   /* offAt/offTo (R11-8): wann der Clip vom Programm ging und wohin geschaltet wurde */ uint64_t under = 0, aUnder = 0; int64_t endTick = -1;
   float pkL = 0, pkR = 0;
   // ---- GPU (nur Takt-Faden) ----
   Tex yuv, rgb; ID3D12Resource* up[FRAMES] = {}; UINT upPitch = 0; int upFmt = -1, upW = 0, upH = 0, upBits = 0; bool hasImg = false; PFrame* show = nullptr; int srvY = -1, srvR = -1; int texW = 0, texH = 0;
@@ -113,6 +113,10 @@ static void plDecode(Player* P) {
   double t0 = fc->start_time != AV_NOPTS_VALUE ? fc->start_time / (double)AV_TIME_BASE : 0;
   { std::lock_guard<std::mutex> l(P->m); P->dur = isStill ? 0 : fdur; P->fps = vfps; P->w = vc ? vc->width : vs ? vs->codecpar->width : 0; P->h = vc ? vc->height : vs ? vs->codecpar->height : 0; P->hasA = ac != nullptr; P->still = isStill; P->hwUsed = hwOn; P->hw12 = hw12;
     P->alpha = (pd && (pd->flags & AV_PIX_FMT_FLAG_ALPHA)) || (vs && vs->codecpar->codec_id == AV_CODEC_ID_HAP && vs->codecpar->codec_tag != MKTAG('H', 'a', 'p', '1') && vs->codecpar->codec_tag != MKTAG('H', 'a', 'p', 'Y')); P->codec = vc ? avcodec_get_name(vc->codec_id) : vs ? avcodec_get_name(vs->codecpar->codec_id) : (ac ? avcodec_get_name(ac->codec_id) : ""); }
+  /* 2.8.6 (Fable R11-7): eine Zeile je geladenem Clip – Codec, Bildformat der Datei und ob sie einen Alpha-Kanal hat (für Overlay/DSK entscheidend) */
+  { const bool al = P->alpha; const char* pf = vc ? av_get_pix_fmt_name(vc->pix_fmt) : nullptr; const std::string cd = P->codec;
+    logf("Player %d: Clip %s – Codec %s, Bildformat %s, %dx%d, Alpha-Kanal: %s", P->k + 1, file.c_str(), cd.empty() ? "?" : cd.c_str(), pf ? pf : (vs ? "wird beim ersten Bild bestimmt" : "kein Bild"), vs ? vs->codecpar->width : 0, vs ? vs->codecpar->height : 0,
+      !vs ? "–" : al ? "ja" : "nein (deckt als Overlay alles ab)"); }
   AVPacket* pk = av_packet_alloc(); AVFrame* fr = av_frame_alloc(); AVFrame* sw = av_frame_alloc(); AVFrame* af = av_frame_alloc();
   int myGen = -1; double base = 0, tlBase = 0, aNext = 0; bool needSeek = true, firstDone = false, eof = false, readSome = false;   /* readSome: Datei wurde schon gelesen → jeder Neustart muss wirklich springen */ double segIn = 0, segOut = 0;
   for (;;) {
@@ -264,10 +268,19 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
   for (AVFrame*& a : gHwRel[fi]) av_frame_free(&a); gHwRel[fi].clear();   // dieser Bild-Platz ist fertig (Fence abgewartet) → Videobilder zurück an den Dekoder
   for (int k = 0; k < PL_N; k++) { Player* P = gPl[k]; if (!P) continue; int st = P->state; if (st == 0 || st == 1 || st == 6) continue;
     int src = SRC_PL0 + k; bool on = plVis(src) > 0;
-    if (on && !P->wasOn && P->autoPlay && (st == 2 || st == 4)) { P->state = st = 3; }
-    if (on && !P->wasOn && P->autoPlay && st == 5) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->seekTo = P->in; P->state = st = 3; P->cv.notify_all(); logf("Player %d: wieder auf Sendung – startet von vorn", k + 1); }   // Runde 7: CUT auf gelaufenen Clip   // auf Sendung → läuft los (wie vMix „Auto Play“)
+    if (on && !P->wasOn && P->autoPlay && (st == 2 || st == 4)) { if (qnow() < gPlKeepUntil.load()) logf("Player %d: auf Sendung – startet nicht von selbst (von der Regie so verlangt)", k + 1); else P->state = st = 3; }
+    /* 2.8.6 (Fable R11-8): Ein Clip, der am Ende steht, startet nur bei einem echten neuen Einsatz von vorn. Er bleibt stehen, wenn er nur
+       hinter Schwarz lag (FTB an/aus), nur einen Augenblick vom Programm war (die Regie hat beim „Weiter“ kurz umgeschaltet) oder die Regie es
+       ausdrücklich verlangt (cut/take mit keep). FTB und ein Overlay darüber nehmen den Clip nicht vom Programm. */
+    if (!on && P->wasOn) { P->offAt = qnow(); P->offTo = tOn ? tTo : gPgm.load(); }
+    if (on && !P->wasOn && P->autoPlay && st == 5) { const double tn = qnow(); const char* why = P->offTo == SRC_BLACK ? "kam aus Schwarz zurück (FTB)" : tn - P->offAt < 0.7 ? "war nur kurz vom Programm" : tn < gPlKeepUntil.load() ? "von der Regie so verlangt" : nullptr;
+      if (why) logf("Player %d: wieder auf Sendung – bleibt am Ende stehen (%s)", k + 1, why);
+      else { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->seekTo = P->in; P->state = st = 3; P->cv.notify_all(); logf("Player %d: wieder auf Sendung – startet von vorn", k + 1); } }   // Runde 7: CUT auf gelaufenen Clip   // auf Sendung → läuft los (wie vMix „Auto Play“)
     if (!on && P->wasOn && st != 5) { if (P->offAir == 1 && st == 3) P->state = st = 4; else if (P->offAir == 2) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->state = st = 2; P->cv.notify_all(); } }
-    if (!on && P->wasOn && st == 5 && P->offAir == 2) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->state = st = 2; P->cv.notify_all(); }
+    /* R11-8: Zurückspulen eines beendeten Clips erst, wenn er 0,7 s vom Programm ist – und nie hinter Schwarz (FTB). Sonst spulte schon ein
+       kurzes Umschalten der Regie zurück, und der Clip lief beim Zurückkommen von vorn. */
+    if (!on && P->wasOn && st == 5 && P->offAir == 2 && P->offTo != SRC_BLACK) P->rwPend = true;
+    if (P->rwPend) { if (on || st != 5) P->rwPend = false; else if (qnow() - P->offAt > 0.7) { P->rwPend = false; std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->state = st = 2; P->cv.notify_all(); } }
     P->wasOn = on;
     PFrame* pick = nullptr; bool ended = false;
     { std::lock_guard<std::mutex> l(P->m);

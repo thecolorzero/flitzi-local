@@ -488,15 +488,27 @@ struct Win { Crop crop; int id = 0, slot = 0, monitor = 0, which = 0; bool maste
 static std::map<int, Win*> gWins; static int gWinId = 0;
 /* Ausgangs-Nummer: beim Wiederherstellen dieselbe wie vorher (die App kennt die Ausgänge unter ihrer Nummer), sonst die nächste freie */
 static bool idUsed(int id);
-static int wantId(const JObj& o) { int w = (int)jnum(o, "want", 0); if (w > 0 && !idUsed(w)) { if (w > gWinId) gWinId = w; return w; } return ++gWinId; } static std::atomic<bool> gWinRecheck{false};
+static void idPend(int id);
+static int wantId(const JObj& o) { int w = (int)jnum(o, "want", 0); if (w > 0 && !idUsed(w)) { if (w > gWinId) gWinId = w; idPend(w); return w; } int n = ++gWinId; idPend(n); return n; } static std::atomic<bool> gWinRecheck{false};
 struct Stats { double fps = 0, cpuMs = 0, cpuMsMax = 0, gpuMs = 0, gpuMsMax = 0, cpuProc = 0, cpuSys = 0; uint64_t frames = 0, late = 0, glitches = 0; std::string clock = "Uhr"; bool free = false; int ref = -1; } gS; static std::mutex gSM;
 static std::mutex gCmdM; static std::deque<std::function<void()>> gCmds;
 static std::atomic<bool> gRun{true};
 static void post(std::function<void()> f) { std::lock_guard<std::mutex> l(gCmdM); gCmds.push_back(std::move(f)); }
 static void logf(const char* fmt, ...);
 /* 2.8.3: im Steuerkanal etwas in der Takt-Schleife ausführen und auf das Ende warten (nur vom Steuerkanal aus aufrufen, nie aus der Schleife) */
-template <class F> static void onLoop(F f) { std::mutex mm; std::condition_variable cv; bool d = false; post([&] { f(); std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
-  std::unique_lock<std::mutex> l(mm); while (!cv.wait_for(l, std::chrono::seconds(10), [&] { return d; })) logf("Steuerkanal wartet auf die Takt-Schleife …"); }
+/* 2.8.5 (Fable N2): Der Auftrag läuft unter einer gemeinsamen Sperre. Wird die Maschine beendet (gRun aus), gibt der Steuerkanal auf und
+   markiert den Auftrag als verlassen – er läuft dann nicht mehr und fasst nichts auf dem Stapel des Aufrufers an. Rückgabe: true = ausgeführt. */
+struct LoopJob { std::mutex m; std::condition_variable cv; bool done = false, gone = false; };
+template <class F> static bool onLoop(F f) { auto J = std::make_shared<LoopJob>(); F* fp = &f;
+  post([J, fp] { std::lock_guard<std::mutex> l(J->m); if (J->gone) return; (*fp)(); J->done = true; J->cv.notify_one(); });
+  std::unique_lock<std::mutex> l(J->m); double t0 = 0; int n = 0;
+  while (!J->cv.wait_for(l, std::chrono::milliseconds(200), [&] { return J->done; })) { if (!gRun) { J->gone = true; return false; } if (++n % 50 == 0) logf("Steuerkanal wartet auf die Takt-Schleife …"); }
+  (void)t0; return true; }
+/* 2.8.5 (Fable N2): Momentaufnahme für den Steuerkanal. Die Takt-Schleife legt sie ab (kurze Sperre); „outs“, belegte Nummern und belegte
+   SDI-Anschlüsse werden nur noch daraus gelesen. So antwortet der Steuerkanal auch, wenn die Schleife hängt – die Regie sieht „Notbetrieb“. */
+struct LoopSnap { std::string outs = "[]"; int wk = 0, wd = -1, nWins = 0; std::set<int> ids, dlDevs; };
+static std::mutex gSnapM; static LoopSnap gSnap; static std::mutex gIdPendM; static std::map<int, double> gIdPend;   /* gIdPend: gerade vergebene Nummern, bis die Schleife sie kennt */
+static void idPend(int id) { std::lock_guard<std::mutex> l(gIdPendM); gIdPend[id] = qnow(); }
 // Rücklesen für Vorschaubilder und Prüfpunkte
 struct Readback { ID3D12Resource* buf = nullptr; int w = 0, h = 0; UINT pitch = 0; Tex smallTex; int which = 0; UINT64 fv = 0; bool pending = false; std::function<void(const uint8_t*, int, int, UINT)> done; };
 static Readback gRb;
@@ -734,7 +746,7 @@ static void identDraw(uint8_t* d, int w, int h, int rowB, int n, const std::stri
 static std::string dlIdent(int secs) {
   if (gIdentRun.exchange(true)) return "[]";
   static const COLORREF C[8] = {RGB(200, 40, 40), RGB(30, 120, 220), RGB(30, 160, 80), RGB(220, 140, 20), RGB(140, 60, 200), RGB(20, 160, 170), RGB(210, 60, 140), RGB(110, 110, 120)};
-  std::set<int> used; onLoop([&] { for (auto& kv : gDl) if (!kv.second->dead) used.insert(kv.second->dev); });   // 2.8.3: Liste in der Takt-Schleife lesen
+  std::set<int> used; { std::lock_guard<std::mutex> l(gSnapM); used = gSnap.dlDevs; }   /* 2.8.5 (Fable N2): aus der Momentaufnahme */
   struct On { IDeckLinkOutput* o; IDeckLinkMutableVideoFrame* f; }; std::vector<On> on; std::string a = "["; bool first = true;
   struct Md { BMDDisplayMode m; const wchar_t* t; int w, h; }; const Md tryM[] = {{modeFor(gW, gH, gFpsN, gFpsD, gInter), L"wie Projekt", gW, gH}, {bmdModeHD1080p50, L"1080p50", 1920, 1080}, {bmdModeHD1080i50, L"1080i50", 1920, 1080}, {bmdModeHD720p50, L"720p50", 1280, 720}};
   for (size_t i = 0; i < gIn.size(); i++) { std::string st = "ok", fm;
@@ -1205,6 +1217,16 @@ static void histRecord() {   // Programmbild in den Ring (nach compose), danach 
 }
 
 /* ---------- Takt-Schleife ---------- */
+/* 2.8.5 (Fable N2): Momentaufnahme der Ausgänge – nur aus der Takt-Schleife aufrufen */
+static int gSnapWins() { std::lock_guard<std::mutex> l(gSnapM); return gSnap.nWins; }
+static void snapUpdate() { LoopSnap S; std::string a = "["; bool f = true;
+  for (auto& kv : gWins) { if (!f) a += ","; f = false; S.ids.insert(kv.first); a += JW().n("win", kv.first).t("kind", "monitor").n("mon", kv.second->monitor).b("sync", kv.second->master).n("hz", kv.second->period > 0 ? 1 / kv.second->period : 0).n("dropped", (double)kv.second->glitches).n("delay", kv.second->delay).n("src", kv.second->which).n("w", kv.second->w).n("h", kv.second->h).k("crop").raw(cropJson(kv.second->crop)).done(); }
+  for (auto& kv : gDl) { if (!f) a += ","; f = false; S.ids.insert(kv.first); if (!kv.second->dead) S.dlDevs.insert(kv.second->dev);
+    a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("clock", (void*)kv.second == gClkD.load()).b("ref", dlRefCached(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("under", (double)kv.second->under).n("latMiss", (double)kv.second->latMiss).n("rep", (double)kv.second->rep).n("skip", (double)kv.second->skip).n("aJump", (double)kv.second->aJump).n("ppm", kv.second->ppm.load()).b("ppmOk", kv.second->ppmOk).n("lat", gOutLat).b("direct", kv.second->zc).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
+  for (auto& kv : gEnc) { if (!f) a += ","; f = false; S.ids.insert(kv.first); a += JW().n("win", kv.first).t("kind", "enc").b("conn", kv.second->conn).n("sent", (double)kv.second->sent).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).done(); }
+  S.outs = a + "]"; S.wk = gWantKind; S.wd = gWantDev; S.nWins = (int)gWins.size();
+  { std::lock_guard<std::mutex> l(gIdPendM); for (int id : S.ids) gIdPend.erase(id); }
+  std::lock_guard<std::mutex> l(gSnapM); gSnap = std::move(S); }
 static void renderLoop() {
   DWORD taskIdx = 0; HANDLE av = AvSetMmThreadCharacteristicsW(L"Playback", &taskIdx); if (av) AvSetMmThreadPriority(av, AVRT_PRIORITY_HIGH); else SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS); if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
@@ -1215,8 +1237,9 @@ static void renderLoop() {
     while (gNotBusy) Sleep(0);   // Notbetrieb-Faden ist gerade an den Ausgängen: erst fertig werden lassen
     gBeat = qnow(); if (int hm = gHangMs.exchange(0)) { logf("Hängertest: %d ms", hm); Sleep(hm); }
     MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    std::deque<std::function<void()>> C; { std::lock_guard<std::mutex> l(gCmdM); C.swap(gCmds); } for (auto& f : C) f(); gDlN = (int)gDl.size();
-    for (auto it = gWins.begin(); it != gWins.end();) { if (it->second->dead) { winClose(it->second); winModeBack(it->second); delete it->second; it = gWins.erase(it); } else ++it; }
+    std::deque<std::function<void()>> C; { std::lock_guard<std::mutex> l(gCmdM); C.swap(gCmds); } for (auto& f : C) f(); gDlN = (int)gDl.size(); bool snapNow = !C.empty();
+    for (auto it = gWins.begin(); it != gWins.end();) { if (it->second->dead) { winClose(it->second); winModeBack(it->second); delete it->second; it = gWins.erase(it); snapNow = true; } else ++it; }
+    { static int snapN = 0; if (snapNow || ++snapN >= 5) { snapN = 0; snapUpdate(); } }   /* 2.8.5 (Fable N2): sofort nach jedem Auftrag, sonst alle 5 Bilder (Zähler) */
     if (gWinRecheck.exchange(false)) { auto MM = monitors();   // nur wenn Windows eine Änderung meldet (Kabel gezogen, Auflösung geändert) – keine laufende Kontrolle
       for (auto& kv : gWins) { Win* W = kv.second; if (W->dead || !W->hwnd || W->monitor < 0 || W->monitor >= (int)MM.size()) continue; RECT wr = {}; GetWindowRect(W->hwnd, &wr); const RECT& mr = MM[W->monitor].r;
         if (wr.left != mr.left || wr.top != mr.top || wr.right != mr.right || wr.bottom != mr.bottom) { std::string e; flushGpu(); winClose(W); if (!winOpen(W, e)) { logf("Ausgang %d: Monitor %d nicht mehr da (%s)", W->id, W->monitor + 1, e.c_str()); W->dead = true; } else logf("Ausgang %d: Monitor %d hat sich geändert, neu angelegt (%dx%d)", W->id, W->monitor + 1, W->w, W->h); } } }
@@ -1300,7 +1323,8 @@ static std::vector<double> flashEdges(const std::vector<std::pair<double, std::a
   if (range < 20) return e; int mid = 0; { int mn = 255, mx = 0; for (auto& f : v) { mn = std::min(mn, (int)f.second[tile]); mx = std::max(mx, (int)f.second[tile]); } mid = (mn + mx) / 2; }
   double lastE = -10; for (size_t i = 1; i < v.size(); i++) { int a = v[i - 1].second[tile], b = v[i].second[tile]; if (a < mid && b >= mid && v[i].first - lastE > 0.5) { e.push_back(v[i].first); lastE = v[i].first; } }
   return e; }
-static bool idUsed(int id) { bool u = false; onLoop([&] { u = gWins.count(id) || gDl.count(id) || gEnc.count(id); }); return u; }   // 2.8.3: in der Takt-Schleife nachsehen
+static bool idUsed(int id) { { std::lock_guard<std::mutex> l(gSnapM); if (gSnap.ids.count(id)) return true; }   /* 2.8.5 (Fable N2): aus der Momentaufnahme, wartet nie auf die Schleife */
+  std::lock_guard<std::mutex> l(gIdPendM); const double t = qnow(); for (auto it = gIdPend.begin(); it != gIdPend.end();) { if (t - it->second > 30) it = gIdPend.erase(it); else ++it; } return gIdPend.count(id) > 0; }   // 2.8.3: in der Takt-Schleife nachsehen
 static std::string handle(const JObj& o, std::function<void(std::string)> reply);
 static void b64(const uint8_t* p, size_t n, std::string& o) { static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; o.reserve(o.size() + (n + 2) / 3 * 4);
   for (size_t i = 0; i < n; i += 3) { uint32_t v = p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0); o += T[v >> 18 & 63]; o += T[v >> 12 & 63]; o += i + 1 < n ? T[v >> 6 & 63] : '='; o += i + 2 < n ? T[v & 63] : '='; } }
@@ -1313,7 +1337,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "adapters") return r.k("list").raw(adapterList()).done();
   if (c == "inputs") { std::string a = "["; for (size_t i = 0; i < gIn.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("open", gIn[i]->open).b("sig", gIn[i]->open && gIn[i]->hasImg && inSig(gIn[i])).done(); } return r.k("list").raw(a + "]").done(); }
   if (c == "open") { int i = (int)jnum(o, "i", -1); std::string e; std::mutex mm; std::condition_variable cv; bool d = false; if (gDlN > 0) brace("Kamera-Eingang wird geöffnet");
-    post([&] { e = openInput(i); std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); }); std::unique_lock<std::mutex> l(mm); while (!cv.wait_for(l, std::chrono::seconds(10), [&] { return d; })) logf("Steuerkanal wartet auf die Takt-Schleife …") /* 2.8.3 (Fable B6): nie vor dem Ende zurückkehren – der Auftrag nutzt Werte auf diesem Stapel */;
+    (void)d; if (!onLoop([&] { e = openInput(i); })) return JW().b("ok", false).t("error", "Maschine wird beendet").done();   /* 2.8.5 (Fable N2): wartet sicher, gibt beim Beenden auf */
     if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.done(); }
   if (c == "close") { int i = (int)jnum(o, "i", -1); brace("Kamera-Eingang wird geschlossen"); post([=] { closeInput(i); }); return r.done(); }
   if (c == "status") { std::string a = "["; std::lock_guard<std::mutex> l(gInM); for (size_t i = 0; i < gIn.size(); i++) { In* I = gIn[i]; if (i) a += ",";
@@ -1414,8 +1438,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
   if (c == "dlident") { int sec = std::max(3, std::min(60, (int)jnum(o, "sec", 15))); return r.k("list").raw(dlIdent(sec)).done(); }
   if (c == "dlouts") { std::string a = "["; bool f = true; for (size_t i = 0; i < gIn.size(); i++) { IDeckLinkOutput* o = nullptr; if (gIn[i]->dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o) == S_OK && o) { o->Release(); if (!f) a += ","; f = false; a += JW().n("i", (double)i).t("name", gIn[i]->name).b("busyIn", gIn[i]->open).done(); } } return r.k("list").raw(a + "]").done(); }
   if (c == "dlout") { int dv = (int)jnum(o, "dev", -1), sr = (int)jnum(o, "src", 0); sr = sr == SRC_BLACK || (sr > SRC_VIEW0 && sr <= SRC_VIEW0 + 12) ? sr : std::max(0, std::min(4, sr)); bool ms = jnum(o, "master", 0) != 0; int id = wantId(o); std::string e; std::mutex mm; std::condition_variable cv; bool d = false; if (gDlN > 0) brace("SDI-Ausgang wird angelegt");
-    post([&] { bool ms2 = ms || (gWantKind == 1 && gWantDev == dv && !dlMaster()); DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms2; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms2) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; gWantKind = 1; gWantDev = dv; /* Meldung kommt einmal aus der Takt-Schleife („Taktgeber … wieder da“) */ } gDl[id] = O; } else delete O; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
-    std::unique_lock<std::mutex> l(mm); while (!cv.wait_for(l, std::chrono::seconds(10), [&] { return d; })) logf("Steuerkanal wartet auf die Takt-Schleife …") /* 2.8.3 (Fable B6): nie vor dem Ende zurückkehren – der Auftrag nutzt Werte auf diesem Stapel */; if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.n("win", id).done(); }
+    (void)d; if (!onLoop([&] { bool ms2 = ms || (gWantKind == 1 && gWantDev == dv && !dlMaster()); DlOut* O = new DlOut(); O->id = id; O->dev = dv; O->master = ms2; O->src = sr == 1 ? 0 : sr; e = dlOpen(O); if (e.empty()) { if (ms2) { for (auto& kv : gDl) kv.second->master = false; for (auto& kv : gWins) kv.second->master = false; gWantKind = 1; gWantDev = dv; /* Meldung kommt einmal aus der Takt-Schleife („Taktgeber … wieder da“) */ } gDl[id] = O; } else delete O; })) return JW().b("ok", false).t("error", "Maschine wird beendet").done(); if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.n("win", id).done(); }
   if (c == "dlclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); brace("SDI-Ausgang wird freigegeben"); post([=] { auto it = gDl.find(id); if (it != gDl.end()) { DlOut* O = it->second; gDl.erase(it); dlCloseAsync(O); } }); return r.done(); }
   if (c == "map") {   // Feed-Mapping: win (Fenster/SDI) oder ndi (NDI-Sender); x, y, w, h (Anteile der Leinwand), mode 0 einpassen / 1 füllen / 2 1:1
     Crop C; C.x = (float)jnum(o, "x", 0); C.y = (float)jnum(o, "y", 0); C.w = (float)jnum(o, "w", 1); C.h = (float)jnum(o, "h", 1); C.mode = std::max(0, std::min(2, (int)jnum(o, "mode", 0)));
@@ -1424,17 +1447,13 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     post([=] { if (win >= 0) { auto a = gWins.find(win); if (a != gWins.end()) a->second->crop = C; auto b = gDl.find(win); if (b != gDl.end()) b->second->crop = C; }
       if (nd >= 0) { std::lock_guard<std::mutex> l(gNdiOutM); auto n = gNdiOut.find(nd); if (n != gNdiOut.end()) n->second->crop = C; } });
     return r.done(); }
-  if (c == "outs") { std::string a = "["; int wk = 0, wd = -1; onLoop([&] { bool f = true; for (auto& kv : gWins) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "monitor").n("mon", kv.second->monitor).b("sync", kv.second->master).n("hz", kv.second->period > 0 ? 1 / kv.second->period : 0).n("dropped", (double)kv.second->glitches).n("delay", kv.second->delay).n("src", kv.second->which).n("w", kv.second->w).n("h", kv.second->h).k("crop").raw(cropJson(kv.second->crop)).done(); }
-    for (auto& kv : gDl) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "sdi").n("dev", kv.second->dev).t("name", kv.second->name).t("mode", kv.second->mode).b("sync", kv.second->master).b("clock", (void*)kv.second == gClkD.load()).b("ref", dlRefLocked(kv.second)).n("late", (double)kv.second->late).n("dropped", (double)kv.second->dropped).n("under", (double)kv.second->under).n("latMiss", (double)kv.second->latMiss).n("rep", (double)kv.second->rep).n("skip", (double)kv.second->skip).n("aJump", (double)kv.second->aJump).n("ppm", kv.second->ppm.load()).b("ppmOk", kv.second->ppmOk).n("lat", gOutLat).b("direct", kv.second->zc).n("delay", kv.second->delay).n("src", kv.second->src).n("w", gW).n("h", gH).k("crop").raw(cropJson(kv.second->crop)).done(); }
-    for (auto& kv : gEnc) { if (!f) a += ","; f = false; a += JW().n("win", kv.first).t("kind", "enc").b("conn", kv.second->conn).n("sent", (double)kv.second->sent).n("dropped", (double)kv.second->dropped).n("delay", kv.second->delay).n("src", kv.second->src).done(); }
-    wk = gWantKind; wd = gWantDev; });   /* 2.8.3 (Fable B3): Listen nur in der Takt-Schleife lesen – kein Wettlauf mit Anlegen/Entfernen */
-    return r.n("wantKind", wk).n("wantDev", wd).k("list").raw(a + "]").done(); }
+  if (c == "outs") { std::string a; int wk = 0, wd = -1; { std::lock_guard<std::mutex> l(gSnapM); a = gSnap.outs; wk = gSnap.wk; wd = gSnap.wd; }   /* 2.8.5 (Fable N2): Momentaufnahme der Takt-Schleife – antwortet auch bei einem Hänger */
+    return r.n("wantKind", wk).n("wantDev", wd).b("notbetrieb", gNot).k("list").raw(a).done(); }
   if (c == "winclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); brace("Monitor-Ausgang wird entfernt"); post([=] { auto it = gWins.find(id); if (it != gWins.end()) it->second->dead = true; }); return r.done(); }
   if (c == "enc") {   // Encoder-Ausgang anlegen → Antwort: Pipe-Name, aus der ffmpeg das Bild liest (UYVY, Projektformat)
     int sr0 = (int)jnum(o, "src", 0), sr = (sr0 >= 100 && sr0 < 200) || (sr0 > SRC_VIEW0 && sr0 <= SRC_VIEW0 + 12) ? sr0 : std::max(0, std::min(4, sr0)); int id = wantId(o); std::wstring nm = gPipeName + L"-enc" + std::to_wstring(id); std::mutex mm; std::condition_variable cv; bool d = false;
     bool w10 = jnum(o, "bits", 8) == 10; bool v10 = false;
-    post([&] { EncOut* E = new EncOut(); E->id = id; E->src = sr == 1 ? 0 : sr; E->pipe = nm; E->want10 = w10; encOpen(E); v10 = E->v210; E->th = std::thread(encWriter, E); gEnc[id] = E; std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
-    std::unique_lock<std::mutex> l(mm); while (!cv.wait_for(l, std::chrono::seconds(10), [&] { return d; })) logf("Steuerkanal wartet auf die Takt-Schleife …") /* 2.8.3 (Fable B6): nie vor dem Ende zurückkehren – der Auftrag nutzt Werte auf diesem Stapel */;
+    (void)d; if (!onLoop([&] { EncOut* E = new EncOut(); E->id = id; E->src = sr == 1 ? 0 : sr; E->pipe = nm; E->want10 = w10; encOpen(E); v10 = E->v210; E->th = std::thread(encWriter, E); gEnc[id] = E; })) return JW().b("ok", false).t("error", "Maschine wird beendet").done();
     bool aud = jnum(o, "aud", 0) != 0; if (aud) eaOpen(id, nm, (int)jnum(o, "adelay", 0));
     return r.n("win", id).t("pipe", narrow(nm.c_str())).t("apipe", aud ? narrow((nm + L"-a").c_str()) : std::string()).n("w", gW).n("h", gH).n("fps", (double)gFpsN / gFpsD).b("inter", gInter).b("v210", v10).n("bits", v10 ? 10 : 8).done(); }
   if (c == "encclose") { int id = (int)jnum(o, "out", jnum(o, "id", 0)); eaClose(id);   // Takt-Faden gibt nur die GPU-Teile frei; auf den Schreib-Faden wartet ein eigener Faden (ein hängendes ffmpeg hält nie das Bild an)
@@ -1469,12 +1488,11 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     return r.n("frames", fr).n("ms", fr * per).n("max", dlyMaxFrames() * per).done(); }
   if (c == "master") {   /* Taktgeber wählen: nur ein SDI-Ausgang (id) oder id 0 = Uhr der Maschine. Monitore nie (2.8.1). */
     int id = (int)jnum(o, "out", jnum(o, "id", 0)); std::string e; std::mutex mm; std::condition_variable cv; bool d = false;
-    post([&] { if (id && gWins.count(id)) e = "Monitore geben keinen Takt vor – Sync geht nur über einen SDI-Ausgang (oder Referenz)";
+    (void)d; if (!onLoop([&] { if (id && gWins.count(id)) e = "Monitore geben keinen Takt vor – Sync geht nur über einen SDI-Ausgang (oder Referenz)";
       else if (id && !gDl.count(id)) e = "Ausgang gibt es nicht";
       else { gWantKind = 0; gWantDev = -1; for (auto& kv : gWins) kv.second->master = false; for (auto& kv : gDl) { kv.second->master = kv.first == id; if (kv.first == id) { gWantKind = 1; gWantDev = kv.second->dev; } }
-        logf("Taktgeber: %s", id ? ("SDI " + std::to_string(gWantDev + 1)).c_str() : "Uhr der Maschine"); }
-      std::lock_guard<std::mutex> l(mm); d = true; cv.notify_one(); });
-    std::unique_lock<std::mutex> l(mm); while (!cv.wait_for(l, std::chrono::seconds(5), [&] { return d; })) logf("Steuerkanal wartet auf die Takt-Schleife …") /* 2.8.3 (Fable B6): nie vor dem Ende zurückkehren – der Auftrag nutzt Werte auf diesem Stapel */; if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.done(); }
+        logf("Taktgeber: %s", id ? ("SDI " + std::to_string(gWantDev + 1)).c_str() : "Uhr der Maschine"); } })) return JW().b("ok", false).t("error", "Maschine wird beendet").done();
+    if (!e.empty()) return JW().b("ok", false).t("error", e).done(); return r.done(); }
   if (c == "format") { int w = (int)jnum(o, "w", 1920), h = (int)jnum(o, "h", 1080), f = (int)jnum(o, "fps", 50), dd = (int)jnum(o, "den", 1); bool in = jnum(o, "inter", 0) != 0; int bits = o.count("bits") ? (jnum(o, "bits", 8) == 16 ? 16 : jnum(o, "bits", 8) == 10 ? 10 : 8) : gBits;
     { bool chg = (w != gW || h != gH || f != gFpsN || dd != gFpsD || in != gInter || bits != gBits); if (chg && gDlN > 0) brace("Format wird umgestellt"); }
     post([=] { bool bch = bits != gBits; bool ch = (w != gW || h != gH || f != gFpsN || dd != gFpsD || in != gInter || bch); if (ch) flushGpu(); gW = w; gH = h; gFpsN = f; gFpsD = dd; gInter = in;
@@ -1486,7 +1504,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
       if (ch) for (auto& kv : gEnc) { encFreeGpu(kv.second); encOpen(kv.second); }
       if (ch) for (auto& kv : gDl) { DlOut* O = kv.second; bool ms = O->master; int dv = O->dev; dlClose(O); O->master = ms; O->dev = dv; O->next = 0; std::string e = dlOpen(O); if (!e.empty()) { logf("SDI-Ausgang %d: %s", O->id, e.c_str()); O->dead = true; } } mkTex(pgm, w, h, SRV_PGM, RTV_PGM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); mkTex(pvw, w, h, SRV_PVW, RTV_PVW, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gMixFmt); }); return r.done(); }
   if (c == "stats") { { PROCESS_MEMORY_COUNTERS pm = {}; if (GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof pm)) r.n("memMB", std::round(pm.WorkingSetSize / 1048576.0)); } std::lock_guard<std::mutex> l(gSM); r.t("queuePrio", gQueuePrio).n("fps", gS.fps).n("target", (double)gFpsN / gFpsD).n("cpuMs", gS.cpuMs).n("cpuMsMax", gS.cpuMsMax).n("gpuMs", gS.gpuMs).n("gpuMsMax", gS.gpuMsMax)
-      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gWins.size()).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("sdiUnder", (double)gSdiUnderT).n("sdiRep", (double)gSdiRepT).n("monSkip", (double)gMonSkipT).n("sdiLate", (double)gSdiLateT).n("braceN", (double)gBraceN).n("ainFill", (double)gAinFill).n("ainTrim", (double)gAinTrim).n("pvEnc", (double)gPvEnc).n("pvDrop", (double)gPvDrop).n("pvEncMs", gPvEncUs / 1000.0).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).n("bits", gBits); sysJson(r); return r.done(); }
+      .n("cpuProc", gS.cpuProc).n("cpuSys", gS.cpuSys).n("frames", (double)gS.frames).n("late", (double)gS.late).n("dropped", (double)gS.glitches).t("clock", gS.clock).t("gpu", gGpuName).n("w", gW).n("h", gH).n("windows", (double)gSnapWins()).n("bufMB", (double)(poolBytes() >> 20)).b("notbetrieb", gNot).n("notCount", (double)gNotN).n("sdiUnder", (double)gSdiUnderT).n("sdiRep", (double)gSdiRepT).n("monSkip", (double)gMonSkipT).n("sdiLate", (double)gSdiLateT).n("braceN", (double)gBraceN).n("ainFill", (double)gAinFill).n("ainTrim", (double)gAinTrim).n("pvEnc", (double)gPvEnc).n("pvDrop", (double)gPvDrop).n("pvEncMs", gPvEncUs / 1000.0).n("beatMs", std::lround((qnow() - gBeat) * 1000)).b("freerun", gS.free).n("ref", gS.ref).b("inter", gInter).n("bits", gBits); sysJson(r); return r.done(); }
   if (c == "thumb" || c == "probe") { int which = (int)jnum(o, "which", -1), w = (int)jnum(o, "w", 320), h = (int)jnum(o, "h", 180); auto it = o.find("pts"); std::vector<double> pts = it != o.end() ? it->second.a : std::vector<double>();
     w = std::max(16, std::min(1920, w)); h = std::max(9, std::min(1080, h)); bool probe = c == "probe";
     post([=] { if (gRb.pending) { reply(JW().b("ok", false).t("error", "beschäftigt").done()); return; } gRb.pending = true; gRb.fv = 0; gRb.which = which; gRb.w = w; gRb.h = h;

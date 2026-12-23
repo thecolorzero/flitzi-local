@@ -1475,11 +1475,15 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
         brace("Bildschirmmodus wird umgestellt", 1.0); LONG rc = ChangeDisplaySettingsExW(dn.c_str(), &dm, nullptr, CDS_FULLSCREEN, nullptr);   // CDS_FULLSCREEN: gilt nur, solange die Maschine läuft – Windows stellt danach selbst zurück
         if (rc != DISP_CHANGE_SUCCESSFUL) return JW().b("ok", false).t("error", "Der Monitor kann dieses Format nicht").done();
         logf("Monitor %d auf %dx%d @ %d Hz gestellt", mon + 1, fw, fh, fz); mdev = dn; Sleep(300); } } { auto MM = monitors(); if (mon >= 0 && mon < (int)MM.size()) logf("Monitor-Ausgang %d: %s, Fenster %dx%d, Grafikkarte %dx%d @ %d Hz", mon + 1, MM[mon].name.c_str(), (int)(MM[mon].r.right - MM[mon].r.left), (int)(MM[mon].r.bottom - MM[mon].r.top), MM[mon].pw, MM[mon].ph, MM[mon].hz); }
-    post([=] { Win* W = new Win(); W->id = id; W->monitor = mon; W->which = which; W->modeDev = mdev; W->mName = mname; W->mW = mw; W->mH = mh; W->mHz = mhz; int slot = 0; for (bool f = true; f; ) { f = false; for (auto& kv : gWins) if (kv.second->slot == slot) { slot++; f = true; } } W->slot = slot;
+    /* 2.8.5 (Fable N2): Das Fenster wird in der Takt-Schleife angelegt und die Antwort wartet darauf – sie sagt jetzt ehrlich, ob es geklappt hat.
+       Vorher kam „ok“ sofort; viele Aufträge hintereinander stauten sich in der Schleife (im Test über 1000 Fenster in einem Durchlauf → Absturz). */
+    std::string werr; if (!onLoop([&, id, mon, which, ms] { Win* W = new Win(); W->id = id; W->monitor = mon; W->which = which; W->modeDev = mdev; W->mName = mname; W->mW = mw; W->mH = mh; W->mHz = mhz; int slot = 0; for (bool f = true; f; ) { f = false; for (auto& kv : gWins) if (kv.second->slot == slot) { slot++; f = true; } } W->slot = slot;
       /* 2.8.5 (Fable R10-2): Ein Monitor = ein Ausgang, auch in der Maschine. Lag dort schon ein Fenster (oder trägt eines dieselbe Nummer), wird es zuerst
          geschlossen. Sonst liegen zwei Fenster übereinander: „Nichts (schwarz)“ schaltet dann nur eines, das andere zeigt weiter sein Bild. */
       for (auto it = gWins.begin(); it != gWins.end();) { Win* X = it->second; if (X->monitor == mon || it->first == id) { logf("Monitor %d hatte schon Ausgang %d – ersetzt durch Ausgang %d", mon + 1, X->id, id); if (W->modeDev.empty()) W->modeDev = X->modeDev; winClose(X); delete X; it = gWins.erase(it); } else ++it; }
-      (void)ms; W->master = false;   /* 2.8.1 (Cihan 23.12.): Monitore geben nie den Takt vor – nur SDI/Referenz, sonst die Uhr der Maschine */ std::string e; if (!winOpen(W, e)) { logf("%s", e.c_str()); delete W; return; } gWins[id] = W; });
+      (void)ms; W->master = false;   /* 2.8.1 (Cihan 23.12.): Monitore geben nie den Takt vor – nur SDI/Referenz, sonst die Uhr der Maschine */ if (slot >= 16) { werr = "Zu viele Monitor-Ausgänge (höchstens 16)"; delete W; return; }
+      std::string e; if (!winOpen(W, e)) { logf("%s", e.c_str()); werr = e.empty() ? "Ausgabe-Fenster ging nicht" : e; delete W; return; } gWins[id] = W; })) return JW().b("ok", false).t("error", "Maschine wird beendet").done();
+    if (!werr.empty()) return JW().b("ok", false).t("error", werr).done();
     return r.n("win", id).done(); }
   if (c == "outlat") { if (o.count("lat")) { int v = (int)jnum(o, "lat", 3); gOutLat = std::max(1, std::min(8, v)); logf("In-to-Out-Latenz SDI: %d Bilder", (int)gOutLat); } return r.n("lat", gOutLat).done(); }
   if (c == "view") return viewCmd(o);

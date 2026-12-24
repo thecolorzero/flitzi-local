@@ -40,6 +40,9 @@ const f = n => path.join(TMP, n);
     await call({ c: 'cut', src: 1000 }); await sleep(1200); await call({ c: 'cut', src: 2000, keep: 1 }); await sleep(500); const c = await pl(0); ok(c.state !== 'läuft', 'cut mit keep: Clip startet nicht von selbst (' + c.state + ')');
     await call({ c: 'cut', src: 1000 }); await sleep(1500); await call({ c: 'cut', src: 2000 }); await sleep(700); const d = await pl(0); ok(d.state === 'läuft' && d.pos < 1.6, 'echter neuer Einsatz nach anderem Programm: startet von vorn (' + d.state + ', ' + d.pos + ')');
     await sleep(3000); ok((await pl(0)).state === 'ende', 'läuft wieder bis zum Ende'); }
+  // 0.15.2 (Runde 13): nach Schwarz lag eine andere Quelle auf Sendung → echter neuer Einsatz, Clip startet von vorn
+  { await call({ c: 'cut', src: -1 }); await sleep(1000); await call({ c: 'cut', src: 1000 }); await sleep(1000); await call({ c: 'cut', src: 2000 }); await sleep(600); const e = await pl(0);
+    ok(e.state === 'läuft' && e.pos < 1.5, 'Schwarz → andere Quelle → Clip: startet von vorn (' + e.state + ', ' + e.pos + ')'); await sleep(3000); }
 
   // 1b) Runde 7: beendeten Clip neu starten – „Von vorn“ (seek 0 + play) und erneut cue + play (wie CUT auf gelaufenen Clip)
   await call({ c: 'plseek', p: 0, t: 0 }); await call({ c: 'plplay', p: 0 }); await sleep(1200); const r1 = await pl(0); console.log('Von vorn', JSON.stringify(r1));
@@ -48,6 +51,11 @@ const f = n => path.join(TMP, n);
   await sleep(2400); ok((await pl(0)).state === 'ende', 'nach Von vorn wieder Ende (HOLD)');
   await call({ c: 'plcue', p: 0 }); await call({ c: 'plplay', p: 0 }); await sleep(1200); const r2 = await pl(0); console.log('Cue+Play', JSON.stringify(r2));
   ok(r2.state === 'läuft' && r2.pos > 0.7 && r2.pos < 1.8, 'Cue + Play nach Ende: läuft von vorn (Position ' + r2.pos + ')');
+  // 0.15.2 (Runde 13): Sprung mitten im Clip (LAST 10 s) – das Bild muss sofort an der neuen Stelle stehen, nicht erst am Ende
+  { await call({ c: 'plcue', p: 0 }); await call({ c: 'plplay', p: 0 }); await sleep(500); await call({ c: 'plseek', p: 0, t: 1.5 }); await sleep(400); const q = await pl(0); console.log('nach Sprung', JSON.stringify(q));
+    ok(q.state === 'läuft' && q.pos > 1.6 && q.pos < 2.3, 'Sprung: Position läuft ab 1,5 s (' + q.pos + ')');
+    ok(q.shown >= 1.4 && Math.abs(q.shown - q.pos) < 0.4, 'Sprung: gezeigtes Bild passt zur Position (Bild ' + q.shown + ', Position ' + q.pos + ')');
+    const v1 = await call({ c: 'thumb', w: 64, h: 36 }); await sleep(300); const v2 = await call({ c: 'thumb', w: 64, h: 36 }); ok(v1.rgba && v2.rgba && v1.rgba !== v2.rgba, 'Sprung: Bild bewegt sich weiter'); await sleep(1600); }
   await sleep(2400);
 
   // 2) LOOP: läuft über das Ende hinaus weiter
@@ -124,7 +132,7 @@ const f = n => path.join(TMP, n);
   // 2.8.5 (Fable, R10 4d.4): Logo-Clips mit Alpha in anderen Macharten (QuickTime Animation, PNG in MOV, ProRes 4444 mit ganz durchsichtigem Rand) als Overlay –
   // am durchsichtigen Rand muss das Programm (Farbbalken) zu sehen sein, nicht Schwarz. Einmal mit 8 Bit, einmal mit 10 Bit Verarbeitung.
   { const src = 'color=c=black@0.0:size=640x360:rate=25:duration=2,format=rgba,drawbox=x=220:y=120:w=200:h=120:color=white@1.0:t=fill:replace=1';
-    const kinds = [['logo-qtrle.mov', ['-c:v', 'qtrle', '-pix_fmt', 'argb']], ['logo-png.mov', ['-c:v', 'png', '-pix_fmt', 'rgba']], ['logo-4444.mov', ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le']]];
+    const kinds = [['logo-qtrle.mov', ['-c:v', 'qtrle', '-pix_fmt', 'argb']], ['logo-png.mov', ['-c:v', 'png', '-pix_fmt', 'rgba']], ['logo-4444.mov', ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le']], ['logo-12bit.mkv', ['-c:v', 'ffv1', '-pix_fmt', 'yuva444p12le']]];   // Runde 13: testlogo kommt als yuva444p12le aus dem Dekoder
     for (const [n, a] of kinds) try { ff(['-f', 'lavfi', '-i', src].concat(a, [f(n)])); } catch (e) { console.log('Testdatei', n, 'nicht baubar'); }
     for (const bits of [8, 10]) { await call({ c: 'ovl', layer: 0, src: -1 }); await call({ c: 'format', w: 640, h: 360, fps: 25, den: 1, bits }); await sleep(900); await call({ c: 'cut', src: 1000 }); await sleep(300); const b0 = await px(0.03, 0.3), m0 = await px(0.5, 0.5);
       for (const [n] of kinds) { if (!fs.existsSync(f(n))) continue; const L = await call({ c: 'plload', p: 2, file: f(n), end: 'loop' }); if (!L.ok) { ok(false, n + ' lädt nicht: ' + (L.error || '')); continue; }

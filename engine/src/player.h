@@ -128,7 +128,7 @@ static void plDecode(Player* P) {
       if (P->stop) break;
       if (P->gen != myGen || P->seekTo >= 0) { myGen = P->gen; double st = P->seekTo >= 0 ? P->seekTo : P->in; P->seekTo = -1; segIn = P->in; segOut = P->out > 0 ? P->out : 1e18;
         for (PFrame* f : P->q) { if (P->pool.size() < 8) { f->drop(); P->pool.push_back(f); } else delete f; } P->q.clear(); P->aq.clear(); P->decEnd = false;
-        base = st; tlBase = st - segIn; aNext = tlBase; needSeek = true; eof = false; } }
+        base = st; tlBase = 0; aNext = st - segIn; needSeek = true; eof = false; } }   /* 0.15.2 (Runde 13): Zeitleiste = Dateizeit − IN. Vorher zusätzlich + Sprungweite → nach LAST 10 s kamen die Bilder mit doppelter Zeit an und erschienen erst am Ende */
     if (needSeek) { P->where = 8; needSeek = false; int64_t ts = (int64_t)((base + t0) * AV_TIME_BASE); if (base > 0.001 || readSome) avformat_seek_file(fc, -1, INT64_MIN, ts, ts, 0);   /* Runde 7: vorher „|| !firstDone“ – Clip ohne IN-Punkt sprang bei Von vorn / erneutem CUT / Schleife nie zurück und las am Dateiende weiter */
       if (vc) avcodec_flush_buffers(vc); if (ac) avcodec_flush_buffers(ac); if (swr) { swr_free(&swr); AVChannelLayout outL; av_channel_layout_default(&outL, 2); AVChannelLayout inL; if (ac->ch_layout.nb_channels > 0) av_channel_layout_copy(&inL, &ac->ch_layout); else av_channel_layout_default(&inL, 2); swr_alloc_set_opts2(&swr, &outL, AV_SAMPLE_FMT_FLT, 48000, &inL, ac->sample_fmt, ac->sample_rate, 0, nullptr); swr_init(swr); av_channel_layout_uninit(&inL); } }
     P->where = 2; int rr = eof ? AVERROR_EOF : av_read_frame(fc, pk); readSome = true;
@@ -273,6 +273,8 @@ static void plTick() {   // vor compose(): je Player den Abspielkopf um einen Ta
        hinter Schwarz lag (FTB an/aus), nur einen Augenblick vom Programm war (die Regie hat beim „Weiter“ kurz umgeschaltet) oder die Regie es
        ausdrücklich verlangt (cut/take mit keep). FTB und ein Overlay darüber nehmen den Clip nicht vom Programm. */
     if (!on && P->wasOn) { P->offAt = qnow(); P->offTo = tOn ? tTo : gPgm.load(); }
+    /* 0.15.2 (Runde 13): Lag nach dem Schwarz noch eine andere Quelle auf Sendung (z. B. eine Kamera), ist das ein neuer Einsatz – nicht mehr „aus Schwarz zurück“. */
+    if (!on && st == 5 && P->offTo == SRC_BLACK && !tOn) { const int pg = gPgm.load(); if (pg != SRC_BLACK && pg != src) P->offTo = pg; }
     if (on && !P->wasOn && P->autoPlay && st == 5) { const double tn = qnow(); const char* why = P->offTo == SRC_BLACK ? "kam aus Schwarz zurück (FTB)" : tn - P->offAt < 0.7 ? "war nur kurz vom Programm" : tn < gPlKeepUntil.load() ? "von der Regie so verlangt" : nullptr;
       if (why) logf("Player %d: wieder auf Sendung – bleibt am Ende stehen (%s)", k + 1, why);
       else { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->seekTo = P->in; P->state = st = 3; P->cv.notify_all(); logf("Player %d: wieder auf Sendung – startet von vorn", k + 1); } }   // Runde 7: CUT auf gelaufenen Clip   // auf Sendung → läuft los (wie vMix „Auto Play“)
@@ -350,7 +352,7 @@ static std::string plInfo(Player* P, int k) {
   static const char* SN[] = {"leer", "lädt", "bereit", "läuft", "pause", "ende", "fehler"}; static const char* EN[] = {"hold", "loop", "next", "stop"};
   std::lock_guard<std::mutex> l(P->m); double L = plSegLen(P); auto db = [](float v) { return v > 1e-5f ? 20 * std::log10(v) : -100.0f; };
   return JW().n("p", k).n("src", SRC_PL0 + k).t("state", SN[std::max(0, std::min(6, P->state.load()))]).t("file", P->file).n("pos", std::lround(std::fmod(P->ph, L > 0 && P->endMode == 1 ? L : 1e18) * 1000) / 1000.0)
-    .n("len", std::lround(L * 1000) / 1000.0).n("dur", P->dur).n("in", P->in).n("out", P->out).t("end", EN[std::max(0, std::min(3, P->endMode))]).n("next", P->nextSrc).n("w", P->w).n("h", P->h).n("fps", P->fps)
+    .n("shown", P->show ? std::lround(P->show->t * 1000) / 1000.0 : -1.0).n("len", std::lround(L * 1000) / 1000.0).n("dur", P->dur).n("in", P->in).n("out", P->out).t("end", EN[std::max(0, std::min(3, P->endMode))]).n("next", P->nextSrc).n("w", P->w).n("h", P->h).n("fps", P->fps)
     .b("audio", P->hasA).b("alpha", P->alpha).b("still", P->still).b("hw", P->hwUsed).b("zeroCopy", P->hw12).t("codec", P->codec).n("vol", std::lround(db(P->vol) * 10) / 10.0).b("mute", P->mute).b("afv", P->afv).b("auto", P->autoPlay).n("offair", P->offAir)
     .n("under", (double)P->under).n("aunder", (double)P->aUnder).n("vis", std::lround(plVis(SRC_PL0 + k) * 100) / 100.0).n("L", std::lround(db(P->pkL))).n("R", std::lround(db(P->pkR))).t("error", P->err).done(); }
 static void plApply(Player* P, const JObj& o) {   // Einstellungen übernehmen (unter P->m aufrufen)

@@ -318,7 +318,7 @@ function engsWrite(o) { o.app = app.getVersion(); const f = ENGS_FILE(); let cur
   if (cur && cur.app && semv(cur.app) > semv(o.app)) { if (!ENGS_OLDWARN) { ENGS_OLDWARN = true; log('Maschinen-Zustand stammt von der neueren Version ' + cur.app + ' – diese App (' + o.app + ') überschreibt ihn nicht, sondern speichert daneben'); } fs.writeFileSync(f + '.v' + o.app + '.json', JSON.stringify(o)); return; }
   const tmp = f + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(o)); try { if (fs.existsSync(f)) fs.copyFileSync(f, f + '.bak'); } catch (e) {} fs.renameSync(tmp, f); }
 function engsRead() { const f = ENGS_FILE(); for (const x of [f, f + '.bak']) { try { const o = JSON.parse(fs.readFileSync(x, 'utf8')); if (o && typeof o === 'object') { if (x !== f) log('Maschinen-Zustand war beschädigt – nehme die vorige Fassung (.bak)'); return o; } } catch (e) {} } return null; }
-function engsSave() { clearTimeout(engsT); engsT = setTimeout(async () => { await engsWant(); try {
+function engsSave() { if (ENG.parked) return; /* 2.8.8: gestoppt – gespeicherte Einrichtung nicht mit dem leeren Zustand überschreiben */ clearTimeout(engsT); engsT = setTimeout(async () => { if (ENG.parked) return; await engsWant(); try {
   const o = ENGS.fmt ? { fmt: ENGS.fmt, inputs: [...ENGS.inputs], indl: [...ENGS.indl], lut: [...ENGS.lut], wins: [...ENGS.wins], dls: [...ENGS.dls], pgm: ENGS.pgm, pvw: ENGS.pvw, pl: [...ENGS.pl], ovl: ENGS.ovl, gfx: GFX.cfg || null } : { fmt: null };
   engsWrite(o); } catch (e) {} }, 400); }
 /* 2.8.5 (Fable N8): Der Maschinen-Zustand trägt die App-Version, die ihn geschrieben hat. Fehlt sie (Datei von Hand geändert, sehr alte Fassung,
@@ -334,9 +334,10 @@ function engsBakCheck(o) { try { if (!o || o.app || ENGS_BAKASK) return; const f
         if (r.response !== 0) { log('Maschinen-Zustand: jetzige Fassung behalten (Antwort im Dialog)'); return; }
         try { fs.copyFileSync(f, f + '.ohne-version.json'); fs.copyFileSync(keep, f); try { fs.copyFileSync(keep, f + '.bak'); } catch (e) {} log('Maschinen-Zustand: vorige Fassung (.bak, Version ' + b.app + ') wiederhergestellt – Neustart'); app.relaunch(); app.quit(); } catch (e) { log('Maschinen-Zustand: .bak ließ sich nicht übernehmen: ' + e.message); } }).catch(() => {}); };
     if (mainWin) setTimeout(ask, 2500); else app.once('browser-window-created', () => setTimeout(ask, 4000)); } catch (e) {} }
+function engsFill(o) { ENGS.fmt = o.fmt; for (const i of o.inputs || []) ENGS.inputs.add(i); for (const [k, v] of o.indl || []) ENGS.indl.set(k, v); for (const [k, v] of o.lut || []) ENGS.lut.set(k, v);
+  for (const [k, v] of o.wins || []) ENGS.wins.set(k, v); for (const [k, v] of o.dls || []) ENGS.dls.set(k, v); ENGS.pgm = o.pgm; ENGS.pvw = o.pvw; for (const [k, v] of o.pl || []) ENGS.pl.set(k, v); ENGS.ovl = o.ovl || {}; if (o.gfx) GFX.cfg = o.gfx; }
 async function engsAuto() { let o = null; o = engsRead(); if (!o) return; engsBakCheck(o); if (!o || !o.fmt || !engExe() || (ENG.sock && !ENG.idle)) return;
-  ENGS.fmt = o.fmt; for (const i of o.inputs || []) ENGS.inputs.add(i); for (const [k, v] of o.indl || []) ENGS.indl.set(k, v); for (const [k, v] of o.lut || []) ENGS.lut.set(k, v);
-  for (const [k, v] of o.wins || []) ENGS.wins.set(k, v); for (const [k, v] of o.dls || []) ENGS.dls.set(k, v); ENGS.pgm = o.pgm; ENGS.pvw = o.pvw; for (const [k, v] of o.pl || []) ENGS.pl.set(k, v); ENGS.ovl = o.ovl || {}; if (o.gfx) GFX.cfg = o.gfx;
+  engsFill(o);
   log('Start: Einrichtung der Videomaschine wird wiederhergestellt (Format, Eingänge, Ausgänge)'); try { await engStart(); ENG.idle = false; if (!ENG.adopted) await engRestore(); engEvent({ t: 'restart', n: 0, restored: true, auto: true }); } catch (e) { log('Videomaschine Autostart: ' + e.message); } }
 /* ---------- In-to-Out-Latenz der SDI-Ausgänge (wie Aximmetry): Bilder Vorlauf bei der Karte. Wird sie nicht gehalten, kommt eine Meldung mit Lösung. ---------- */
 const LAT = { prev: new Map(), lastMsg: new Map(), born: new Map(), busy: false };
@@ -818,7 +819,10 @@ async function engCall(cmd) {
   if (cmd.c === 'gfxstat') return { ok: true, err: GFX.err || '', on: !!GFX.win, sent: GFX.sent, skipped: GFX.skipped, w: GFX.w, h: GFX.h, pipe: !!GFX.sock, mode: GFX.mode, gpuOk: GFX.gpuOk, gpuFail: GFX.gpuFail, gpuDrop: GFX.gpuDrop };
 
   /* nur „Starten“ (format/start) startet die Maschine – alle anderen Abfragen wecken eine gestoppte Maschine nicht auf */
-  if (!engOn()) { if (cmd.c !== 'format' && cmd.c !== 'start') return { ok: false, error: 'Maschine läuft nicht', off: true }; await engStart(); ENG.idle = false; }
+  if (!engOn()) { if (cmd.c !== 'format' && cmd.c !== 'start') return { ok: false, error: 'Maschine läuft nicht', off: true };
+    if (ENG.parked) { ENG.parked = false; const o = engsRead();   /* 2.8.8 (Runde 13): nach „Maschine stoppen“ kommt beim Starten die ganze Einrichtung zurück (Ausgänge, Eingänge, Grafik) */
+      if (o && o.fmt) { engsFill(o); log('Maschine von Hand gestartet – Einrichtung wird wiederhergestellt'); await engStart(); ENG.idle = false; await engRestore(); engEvent({ t: 'restart', n: 0, restored: true }); return { ok: true, restored: true }; } }
+    await engStart(); ENG.idle = false; }
   if ((cmd.c === 'winclose' || cmd.c === 'dlclose' || cmd.c === 'master' || cmd.c === 'delay' || cmd.c === 'src') && ENGS.map.has(cmd.id)) cmd = Object.assign({}, cmd, { _orig: cmd.id, id: ENGS.map.get(cmd.id) });
   if (cmd.c === 'map' && cmd.win != null && ENGS.map.has(cmd.win)) cmd = Object.assign({}, cmd, { _orig: cmd.win, win: ENGS.map.get(cmd.win) });
   if (cmd.c === 'start') return { ok: true };
@@ -828,7 +832,7 @@ async function engCall(cmd) {
   if (cmd.c === 'outlatget') { const r = ENG.sock ? await engRaw({ c: 'outlat' }) : null; return { ok: true, lat: (r && r.lat) || HWS.outLat || 3 }; }
   const res = await engRaw(cmd, cmd.c === 'asio' || cmd.c === 'asiolist' ? 20000 : undefined); engTrack(cmd, res); return res;
 }
-ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { ENG.want = false; GFX.cfg = null; gfxClose(); for (const S of [...STR.values()]) strStop(S); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; ENGS.pl.clear(); ENGS.lut.clear(); ENGS.ovl = {}; engsSave(); for (const n of [...SVC.keys()]) if (n.startsWith('str-') || n === 'grafik') SVC.delete(n); const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); setTimeout(() => { if (!quitting) kernUp().catch(() => {}); }, 1500); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
+ipcMain.handle('fz-eng', async (e, cmd) => { try { if (cmd && cmd.c === 'stop') { log('Maschine von Hand gestoppt – die Einrichtung bleibt gespeichert, „Maschine starten“ stellt sie wieder her'); clearTimeout(engsT); ENG.parked = true; ENG.want = false; GFX.cfg = null; gfxClose(); for (const S of [...STR.values()]) strStop(S); ENGS.fmt = null; ENGS.inputs.clear(); ENGS.wins.clear(); ENGS.dls.clear(); ENGS.map.clear(); ENGS.pgm = ENGS.pvw = null; ENGS.pl.clear(); ENGS.lut.clear(); ENGS.ovl = {}; for (const n of [...SVC.keys()]) if (n.startsWith('str-') || n === 'grafik') SVC.delete(n); const p = ENG.proc; if (ENG.sock) await engRaw({ c: 'quit' }); setTimeout(() => { if (!quitting) kernUp().catch(() => {}); }, 1500); if (p) setTimeout(() => { try { if (p.exitCode === null) { log('Videomaschine hart beendet'); p.kill(); } } catch (e) {} }, 5000); return { ok: true }; } return await engCall(cmd || {}); } catch (err) { return { ok: false, error: err.message }; } });
 ipcMain.handle('fz-eng-has', () => !!engExe());
 /* Medien für die Maschine: liegt eine Datei nur in der Regie-Datenbank, schreiben wir sie einmal nach %APPDATA%/Flitzi Local/medien */
 /* ===== Sicherungen der Einrichtung (Runde 7: die alte 2.7.1 lief mit demselben Datenordner und hat Kamera-Eingänge und Multiviews überschrieben) =====

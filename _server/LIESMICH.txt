@@ -1,0 +1,1 @@
+Server tauschen: Flitzi-Local-Windows.zip entpacken und Flitzi-Local/flitzi-local.exe nach "Flitzi Local/resources/server/flitzi-local.exe" kopieren (App vorher schließen).

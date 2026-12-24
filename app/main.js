@@ -203,7 +203,7 @@ async function createMain() {
   mainWin.once('ready-to-show', () => { mainWin.maximize(); mainWin.show(); });
   mainWin.on('close', e => { if (TEST) return; if (SHUT) { e.preventDefault(); return; } if (quitting) return;
     /* Entscheidung 22.12. 20:45: Beenden = alles aus. Läuft etwas, kommt eine klare Frage. */
-    const live = [...STR.values()].filter(S => S.state === 'live' || S.state === 'start'); const sdi = ENGS.dls ? ENGS.dls.size : 0, mon = ENGS.wins ? ENGS.wins.size : 0;
+    const live = [...STR.values()].filter(S => S.state === 'live' || S.state === 'start'); const sdi = [...DLLIVE].filter(k => ENGS.dls.has(k)).length, mon = ENGS.wins ? ENGS.wins.size : 0;
     const runs = []; if (engOn()) { if (sdi) runs.push(sdi + ' SDI-Ausgang' + (sdi > 1 ? 'e' : '')); if (mon) runs.push(mon + ' Monitor-Ausgang' + (mon > 1 ? 'e' : '')); }
     for (const S of live) runs.push(S.cfg && S.cfg.kind === 'file' ? 'Aufnahme' : 'Stream');
     const r = dialog.showMessageBoxSync(mainWin, runs.length
@@ -266,7 +266,7 @@ function svcEnsure() { for (const [n, sp] of SVC) if (sp && !n.startsWith('str-'
 const engOn = () => !!ENG.sock && !ENG.idle;   // Maschine „gestartet“ (Format gesetzt) – der Kern allein läuft immer
 function engExe() { const p = path.join(__dirname, 'engine', 'flitzi-engine.exe'); return fs.existsSync(p) ? p : null; }
 function engEvent(ev) { for (const w of BrowserWindow.getAllWindows()) try { w.webContents.send('fz-eng-event', ev); } catch (e) {} }
-function engConnect(tries) { return new Promise((ok, no) => { const net = require('net'); const go = n => { const s = net.connect('\\\\.\\pipe\\' + ENG_PIPE);
+function engConnect(tries, gone) { return new Promise((ok, no) => { const net = require('net'); const go = n => { if (gone && gone()) return no(new Error('Maschine hat sich beendet')); const s = net.connect('\\\\.\\pipe\\' + ENG_PIPE);
   s.once('connect', () => { ENG.sock = s; ENG.buf = ''; s.setEncoding('utf8'); setTimeout(svcEnsure, 50);
     s.on('data', d => { ENG.buf += d; let i; while ((i = ENG.buf.indexOf('\n')) >= 0) { const line = ENG.buf.slice(0, i); ENG.buf = ENG.buf.slice(i + 1); let o; try { o = JSON.parse(line); } catch (e) { continue; } const w = ENG.wait.get(o.id); if (w) { ENG.wait.delete(o.id); clearTimeout(w.t); w.ok(o); } } });
     s.on('close', () => { ENG.sock = null; if (ENG.adopted) { ENG.adopted = false; ENG.starting = null; if (ENG.want && ENG.restarts < 20) { ENG.restarts++; log('Übernommene Maschine ist weg – starte neu'); setTimeout(() => engStart().then(() => engRestore()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } } for (const w of ENG.wait.values()) { clearTimeout(w.t); w.ok({ ok: false, error: 'Verbindung zur Maschine getrennt' }); } ENG.wait.clear(); }); ok(); });
@@ -288,7 +288,7 @@ function engStart() {
     ENG.idle = !ENGS.fmt;
     const p = spawn(exe, ['--pipe', ENG_PIPE, '--parent', String(process.pid), '--log', path.join(app.getPath('userData'), 'videomaschine.log')].concat(/^-?\d+,\d+$/.test(HWS.adapter || '') ? ['--adapter', HWS.adapter] : [], process.env.FLITZI_WARP ? ['--warp'] : [] /* N4: Software-Zeichner nur noch ausdrücklich (Umgebungsvariable FLITZI_WARP=1) */), { windowsHide: true, stdio: 'ignore', detached: true }); if (!ENG.gpuLost) ENG.fatal = '';   /* detached: sonst hängt Node (libuv) die Maschine an einen Job, der sie beim Beenden der App mitreißt – „Ausgänge weiterlaufen lassen“ ging deshalb nie (Runde 6) */
     ENG.proc = p; ENG.pid = p.pid; log('Videomaschine gestartet (pid ' + p.pid + ')'); setTimeout(() => { try { showProf().engineStarted(); } catch (e) {} }, 500);
-    p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
+    p.on('exit', code => { log('Videomaschine beendet (' + code + ')'); DLLIVE.clear(); ENG.proc = null; ENG.starting = null; if (ENG.sock) try { ENG.sock.destroy(); } catch (e) {}
       if (code === 87) { ENG.gpuLost = Date.now(); ENG.gpuTry = 0; log('Grafikkarte war ausgefallen (Treiber-Reset) – Videomaschine startet neu und stellt die Einrichtung wieder her'); engEvent({ t: 'warn', text: 'Grafikkarte war kurz weg (Treiber-Reset). Die Videomaschine startet neu – SDI ist ein paar Sekunden aus.' }); }
       /* 2.8.5 (Fable N4): Nach einem Ausfall der Grafikkarte ist die richtige Karte oft erst nach einigen Sekunden wieder da. Bis zu 30 s jede Sekunde neu versuchen
          (Code 3 = eingestellte Karte fehlt, Code 4 = gar keine Karte mit Direct3D 12) – nie still auf den Software-Zeichner ausweichen. */
@@ -298,10 +298,11 @@ function engStart() {
         if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engGpuBack()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 3000); } return; }
       if (code === 3) { ENG.fatal = 'Die eingestellte Grafikkarte (' + (HWS.adapterName || HWS.adapter) + ') ist nicht da. Einstellungen → Grafikkarte.'; log(ENG.fatal); engEvent({ t: 'fatal', error: ENG.fatal }); return; }   // kein stilles Ausweichen
       if (ENG.want && ENG.restarts < 20) { ENG.restarts++; setTimeout(() => engStart().then(() => engRestore()).then(() => engGpuBack()).then(() => engEvent({ t: 'restart', n: ENG.restarts, restored: true })).catch(() => {}), 300); } });
-    engConnect(60).then(ok, e => { ENG.starting = null; no(e); });
+    const tw = Date.now(); engConnect(300, () => p.exitCode !== null).then(c => { const s = ((Date.now() - tw) / 1000); if (s > 5) log('Videomaschine hat sich erst nach ' + s.toFixed(1) + ' s gemeldet (erster Start einer neuen Version: Windows prüft die Datei)'); ok(c); }, e => { ENG.starting = null; no(e); });
    }); }); return ENG.starting;
 }
 /* Zustand merken, damit die Maschine nach einem Absturz genau so weiterläuft (Format, Eingänge, Ausgänge mit Sync, Programm/Vorschau) */
+const DLLIVE = new Set();   /* Runde 12: nur SDI-Ausgänge, die wirklich laufen (ohne Karte: keine) – für die Rückfrage beim Beenden */
 const ENGS = { indl: new Map(), fmt: null, inputs: new Set(), wins: new Map(), dls: new Map(), map: new Map(), pgm: null, pvw: null, pl: new Map(), plpos: new Map(), ovl: {}, lut: new Map() };
 /* Zustand auch über einen App-Neustart: lief die Maschine beim Beenden, startet sie beim nächsten Start von selbst wieder
    (Format, Eingänge, Monitor-/SDI-Ausgänge, LUTs, Player, Grafik-Ebene, Programm). „Stoppen“ in der Regie löscht das. */
@@ -419,8 +420,8 @@ function engTrack(cmd, res) { if (!res || !res.ok) return; const c = cmd.c; if (
   if (c === 'format' && Object.keys(ATON.g).length) setTimeout(() => engRaw(Object.assign({ c: 'audio' }, ATON.g)).catch(() => {}), 50);
   if (c === 'format' && !ENGS._devs) { ENGS._devs = true; setTimeout(() => atonDevs().catch(() => {}), 120); }
   if (c === 'format') { ENGS.fmt = { w: cmd.w, h: cmd.h, fps: cmd.fps, den: cmd.den, inter: !!cmd.inter, bits: cmd.bits | 0 || 8 }; if (GFX.cfg && (GFX.w !== cmd.w || GFX.h !== cmd.h)) setTimeout(() => gfxOpen(GFX.cfg).catch(() => {}), 300); }
-  else if (c === 'dlout') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.dls.set(res.win, { dev: cmd.dev, master: !!cmd.master, src: cmd.src | 0 }); ENGS.map.set(res.win, res.win); }
-  else if (c === 'dlclose') ENGS.dls.delete(cmd._orig || cmd.id);
+  else if (c === 'dlout') { if (cmd.master) { for (const w of ENGS.wins.values()) w.master = false; for (const w of ENGS.dls.values()) w.master = false; } ENGS.dls.set(res.win, { dev: cmd.dev, master: !!cmd.master, src: cmd.src | 0 }); ENGS.map.set(res.win, res.win); DLLIVE.add(res.win); }
+  else if (c === 'dlclose') { ENGS.dls.delete(cmd._orig || cmd.id); DLLIVE.delete(cmd._orig || cmd.id); DLLIVE.delete(cmd.id); }
   else if (c === 'indelay') { if (+cmd.ms > 0) ENGS.indl.set(cmd.i, +cmd.ms); else ENGS.indl.delete(cmd.i); }
   else if (c === 'src') { const id = cmd._orig || cmd.id, w = ENGS.wins.get(id), d = ENGS.dls.get(id); if (w) w.which = cmd.src; if (d) d.src = cmd.src; }
   else if (c === 'delay') { const id = cmd._orig || cmd.id, w = ENGS.wins.get(id) || ENGS.dls.get(id); if (w) w.ms = cmd.ms; }
@@ -458,7 +459,7 @@ async function engRestore() { if (!ENGS.fmt) return; log('Videomaschine: stelle 
   for (const [i, x] of ENGS.lut) await engRaw({ c: 'lut', i, file: x.file, mix: x.mix });
   if (Object.keys(ATON.g).length) await engRaw(Object.assign({ c: 'audio' }, ATON.g)); await notPush().catch(() => {});
   ENGS.map.clear(); const seenMon = new Set(); for (const [orig, w] of [...ENGS.wins].reverse()) { if (seenMon.has(w.mon)) { ENGS.wins.delete(orig); continue; } seenMon.add(w.mon); const r = await engRaw(Object.assign({ c: 'win', mon: w.mon, which: w.which, master: false, want: orig }, w.w ? { w: w.w, h: w.h, hz: w.hz } : {}));   /* gleiche Nummer wie vorher: die Regie kennt den Ausgang darunter */ if (r && r.ok) { if (r.win !== orig) { ENGS.wins.delete(orig); ENGS.wins.set(r.win, w); } ENGS.map.set(r.win, r.win); if (w.ms) await engRaw({ c: 'delay', id: r.win, ms: w.ms }); if (w.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, w.crop)); } }
-  for (const [orig, d] of [...ENGS.dls]) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0, want: orig }); if (r && r.ok) { if (r.win !== orig) { ENGS.dls.delete(orig); ENGS.dls.set(r.win, d); } ENGS.map.set(r.win, r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); if (d.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, d.crop)); } }
+  for (const [orig, d] of [...ENGS.dls]) { const r = await engRaw({ c: 'dlout', dev: d.dev, master: d.master, src: d.src | 0, want: orig }); if (r && r.ok) { if (r.win !== orig) { ENGS.dls.delete(orig); ENGS.dls.set(r.win, d); } ENGS.map.set(r.win, r.win); DLLIVE.add(r.win); if (d.ms) await engRaw({ c: 'delay', id: r.win, ms: d.ms }); if (d.crop) await engRaw(Object.assign({ c: 'map', win: r.win }, d.crop)); } }
   if (ENGS.pgm != null) await engRaw({ c: 'cut', src: ENGS.pgm }); for (const p of Object.values(ENGS.pip || {})) await engRaw(p); if (ENGS.pvw != null) await engRaw({ c: 'pvw', src: ENGS.pvw });
   await plRestore();
   if (GFX.cfg) await gfxOpen(GFX.cfg).catch(() => {});

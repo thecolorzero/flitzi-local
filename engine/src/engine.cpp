@@ -36,7 +36,7 @@
 #include "json.h"
 #include "aresync.h"
 
-#define FZ_VERSION "0.15.2"
+#define FZ_VERSION "0.15.3"
 template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 static std::string narrow(const wchar_t* w) { if (!w) return ""; int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr); std::string s(n > 0 ? n - 1 : 0, '\0'); if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr); return s; }
 static std::string bstr(BSTR b) { std::string s = narrow(b); if (b) SysFreeString(b); return s; }
@@ -1602,6 +1602,7 @@ static std::string handle(const JObj& o, std::function<void(std::string)> reply)
     int L = (int)jnum(o, "layer", 0); if (L < 0 || L > 1) return JW().b("ok", false).t("error", "layer 0–1").done(); double sec = std::max(0.0, std::min(10.0, jnum(o, "sec", 0.3)));
     { std::lock_guard<std::mutex> l(gOvlM); Ovl& O = gOvl[L]; if (o.count("src")) O.src = (int)jnum(o, "src", SRC_BLACK); if (o.count("top")) O.top = jnum(o, "top", 0) != 0; bool on = o.count("on") ? jnum(o, "on", 1) != 0 : O.src != SRC_BLACK; O.want = on && O.src != SRC_BLACK ? 1.f : 0.f; O.rate = sec > 0 ? (float)(1.0 / sec) : 1000.f; }
     std::string a = "["; { std::lock_guard<std::mutex> l(gOvlM); for (int q = 0; q < 2; q++) { if (q) a += ","; a += JW().n("layer", q).n("src", gOvl[q].src).b("on", gOvl[q].want > 0).b("top", gOvl[q].top).n("a", std::lround(gOvl[q].a * 100) / 100.0).done(); } }
+    { std::lock_guard<std::mutex> l(gOvlM); static int lastS[2] = {-9, -9}; if (gOvl[L].src != lastS[L]) { lastS[L] = gOvl[L].src; logf("Overlay %d: Quelle %d%s, Programm darunter %d", L + 1, gOvl[L].src, gOvl[L].top ? " (über der Grafik)" : " (unter der Grafik)", gPgm.load()); } }   /* 0.15.3 (Runde 14): Spur für „Logo deckt schwarz ab“ */
     return r.k("list").raw(a + "]").done(); }
   if (c == "state") return r.n("program", gPgm).n("preview", gPvw).b("trans", tOn).n("plev", (double)gPlEv).done();
   if (c == "monitors") { std::string a = "["; auto M = monitors(); for (size_t i = 0; i < M.size(); i++) { if (i) a += ","; a += JW().n("i", (double)i).t("name", M[i].name).n("x", M[i].r.left).n("y", M[i].r.top).n("w", M[i].r.right - M[i].r.left).n("h", M[i].r.bottom - M[i].r.top).b("primary", M[i].primary).n("hz", M[i].hz).n("pw", M[i].pw).n("ph", M[i].ph).done(); } return r.k("list").raw(a + "]").done(); }

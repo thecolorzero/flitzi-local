@@ -136,6 +136,9 @@ static void plDecode(Player* P) {
     auto queueFrame = [&](PFrame* pf, double pts) -> bool {
       pf->t = tlBase + (pts - segIn);
       { std::lock_guard<std::mutex> l(P->m); if (P->gen != myGen) { if (P->pool.size() < 8) { pf->drop(); P->pool.push_back(pf); } else delete pf; return false; } P->q.push_back(pf); }
+      if (!firstDone && (pf->fmt == 1 || pf->fmt == 3) && P->alpha && !pf->px.empty()) {   /* 0.15.3 (Runde 14): wie viel vom ersten Bild ist durchsichtig? (Spur für „Logo deckt schwarz ab“) */
+        size_t n = 0, tr = 0; const int bpp = pf->fmt == 3 ? 8 : 4; for (int y = 0; y < pf->h; y += 8) for (int x = 0; x < pf->w; x += 8) { const uint8_t* q = pf->px.data() + (size_t)y * pf->pitch + (size_t)x * bpp; unsigned a = pf->fmt == 3 ? (unsigned)(q[6] | (q[7] << 8)) >> 8 : q[3]; n++; if (a < 128) tr++; }
+        if (n) logf("Player %d: erstes Bild %d %% durchsichtig (Format %s)", P->k + 1, (int)(tr * 100 / n), pf->fmt == 3 ? "RGBA 16 Bit" : "RGBA 8 Bit"); }
       if (!firstDone) { firstDone = true; if (P->state == 1) P->state = 2; std::function<void(std::string)> rp; { std::lock_guard<std::mutex> l(P->m); rp.swap(P->loadReply); }
         if (rp) { std::string msg; { std::lock_guard<std::mutex> l(P->m); msg = JW().b("ok", true).n("p", P->k).n("src", SRC_PL0 + P->k).n("dur", P->dur).n("fps", P->fps).n("w", P->w).n("h", P->h).b("audio", P->hasA).b("alpha", P->alpha).b("still", P->still).b("hw", P->hwUsed).b("zeroCopy", P->hw12).t("codec", P->codec).done(); } rp(msg); } }
       return false; };
@@ -387,7 +390,7 @@ static std::string plHandle(const std::string& c, const JObj& o, std::function<v
   if (c == "plplay") { int st = P->state; if (st == 5) { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->decEnd = false; P->seekTo = P->in; P->cv.notify_all(); } if (st >= 2 && st <= 5) P->state = 3; return r.done(); }
   if (c == "plpause") { if (P->state == 3) P->state = 4; return r.done(); }
   if (c == "plcue") { std::lock_guard<std::mutex> l(P->m); P->gen++; P->ph = 0; P->seekTo = -1; if (P->state != 6) P->state = 2; P->cv.notify_all(); return r.done(); }
-  if (c == "plseek") { double t = std::max(0.0, jnum(o, "t", 0)); std::lock_guard<std::mutex> l(P->m); double L = plSegLen(P); if (L > 0) t = std::min(t, L); P->seekTo = P->in + t; P->ph = t; P->gen++; P->decEnd = false;   /* sonst sieht der Takt noch das alte Dateiende und meldet sofort wieder „Ende“ (Runde 6: „Von vorn“ blieb bei 0,04 s stehen) */ if (P->state == 5) P->state = 4; P->cv.notify_all(); return r.done(); }
+  if (c == "plseek") { double t = std::max(0.0, jnum(o, "t", 0)); std::lock_guard<std::mutex> l(P->m); double L = plSegLen(P); if (L > 0) t = std::min(t, std::max(0.0, L - 0.08)); /* 0.15.3: nie genau aufs Ende – sonst kommt kein Bild mehr (schwarz) */ P->seekTo = P->in + t; P->ph = t; P->gen++; P->decEnd = false;   /* sonst sieht der Takt noch das alte Dateiende und meldet sofort wieder „Ende“ (Runde 6: „Von vorn“ blieb bei 0,04 s stehen) */ if (P->state == 5) P->state = 4; P->cv.notify_all(); return r.done(); }
   if (c == "plset") { std::lock_guard<std::mutex> l(P->m); bool reseek = o.count("in") || o.count("out"); plApply(P, o); if (reseek && P->state == 2) { P->gen++; P->ph = 0; } P->cv.notify_all(); return r.done(); }
   if (c == "plclose") { plLock.unlock(); plClose(k); return r.done(); }
   return JW().b("ok", false).t("error", "unbekannter Player-Befehl").done();

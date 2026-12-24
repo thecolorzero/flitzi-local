@@ -3,14 +3,55 @@ on:
   push:
     branches: [main]
     paths: ['app/**', 'engine/**', 'server/**', 'tools/**', '.github/workflows/app-windows.yml']
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      kanal_aus_lauf:
+        description: 'Test-Kanal füllen: Nummer eines fertigen Build-Laufs (leer = normal bauen)'
+        required: false
+        default: ''
 permissions:
   contents: write
 env:
   # ASIO (Steinberg-SDK) erst einschalten, wenn Cihan die Steinberg-Lizenz unterschrieben hat ('1'). Bis dahin ohne ASIO (19.12.2026, Cihan).
   FZ_ASIO_ON: '0'
 jobs:
+  # Test-Kanal (2.9.0): legt Installer + Update-Datei eines fertigen Build-Laufs in die Vorabversion „test-kanal“.
+  # Daraus holen sich Test-Builds ihr Update im Programm (Einstellungen › Version und Updates) – ohne öffentlichen Release.
+  # Start nur von Hand mit der Lauf-Nummer. „releases/latest“ und die Versionsliste der App sehen Vorabversionen nicht.
+  kanal:
+    if: github.event_name == 'workflow_dispatch' && inputs.kanal_aus_lauf != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Installer aus dem Build-Lauf in den Test-Kanal legen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LAUF: ${{ inputs.kanal_aus_lauf }}
+        run: |
+          set -e
+          gh run download "$LAUF" -R "$GITHUB_REPOSITORY" -n Flitzi-Local-App-Windows -D art
+          ls -la art
+          test -f art/latest.yml || { echo "In diesem Lauf fehlt latest.yml (Build vor 2.9.0?)"; exit 1; }
+          EXE=$(grep -m1 '^path:' art/latest.yml | sed 's/^path: *//')
+          VER=$(grep -m1 '^version:' art/latest.yml | sed 's/^version: *//')
+          test -f "art/$EXE" || { echo "Installer $EXE fehlt im Lauf"; exit 1; }
+          if ! gh release view test-kanal -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create test-kanal -R "$GITHUB_REPOSITORY" --prerelease --latest=false --title "Test-Kanal (nur intern, kein Release)" --notes "Test-Builds für das Update im Programm. Nicht für Kunden. Wird bei jedem Füllen überschrieben."
+          fi
+          # erst Installer und Blockmap, zuletzt die Update-Datei: so zeigt sie nie auf eine fehlende Datei
+          gh release upload test-kanal -R "$GITHUB_REPOSITORY" "art/$EXE" --clobber
+          if [ -f "art/$EXE.blockmap" ]; then gh release upload test-kanal -R "$GITHUB_REPOSITORY" "art/$EXE.blockmap" --clobber; fi
+          gh release upload test-kanal -R "$GITHUB_REPOSITORY" art/latest.yml --clobber
+          # ältere Installer im Kanal wegräumen
+          gh release view test-kanal -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | while read -r A; do
+            case "$A" in latest.yml|"$EXE"|"$EXE.blockmap") ;; *) echo "entferne $A"; gh release delete-asset test-kanal "$A" -R "$GITHUB_REPOSITORY" --yes ;; esac
+          done
+          gh release edit test-kanal -R "$GITHUB_REPOSITORY" --prerelease --notes "Test-Builds für das Update im Programm. Nicht für Kunden. Aktuell: $VER aus Lauf $LAUF."
+          echo "Test-Kanal: $VER"
   build:
+    if: github.event_name != 'workflow_dispatch' || inputs.kanal_aus_lauf == ''
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -192,6 +233,8 @@ jobs:
           Compress-Archive -Path "app/out/Flitzi Local" -DestinationPath dist/Flitzi-Local-App-Windows.zip -CompressionLevel Optimal
           Get-Item dist/Flitzi-Local-App-Windows.zip | Select-Object Name, Length
           Copy-Item dist-installer/Flitzi-Local-Setup-*.exe dist/
+          Copy-Item dist-installer/Flitzi-Local-Setup-*.exe.blockmap dist/   # Update im Programm: Blockmap und latest.yml gehören zum Installer (Test-Kanal)
+          Copy-Item dist-installer/latest.yml dist/
           Get-ChildItem dist | Select-Object Name, Length
       - name: App-Dateien auf Branch app-build (zum schnellen Austauschen am Testrechner, ohne Release)
         shell: bash
@@ -212,6 +255,8 @@ jobs:
           path: |
             dist/Flitzi-Local-App-Windows.zip
             dist/Flitzi-Local-Setup-*.exe
+            dist/Flitzi-Local-Setup-*.exe.blockmap
+            dist/latest.yml
           retention-days: 30
       - name: Version veröffentlichen (nur main) – die letzten 2 bleiben auf dem Server
         if: github.ref_name == 'main'

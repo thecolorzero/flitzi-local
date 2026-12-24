@@ -1,3 +1,11 @@
+Flitzi Local 2.9.0 – Update im Programm ohne Rechte-Abfrage (Test-Build, kein Release)
+
+- Installation je Benutzer (Ordner %LOCALAPPDATA%\Programs\Flitzi Local): Installer und Update brauchen keine Administratorrechte mehr
+- Firewall-Freigaben: Windows fragt nur bei der ersten Installation einmal nach, bei Updates nicht mehr
+- Test-Builds holen ihr Update aus dem Test-Kanal, nicht aus den öffentlichen Releases
+- Update aus dem Programm läuft still: App schließt, installiert, startet neu
+- Umstieg von einer älteren Version: alte Version einmal von Hand deinstallieren, dann 2.9.0 installieren
+
 Flitzi Local 2.7.1 – Regie Entwurf 15 und Korrekturen aus dem Hallentest
 
 - Neue Regie (Entwurf 15) jetzt fest in der App: Ausgänge „erst wohin, dann was“, DSK 1/2, Übergänge, Moderator- und Team-Tablets (Gästebetreuung, Backstage, Kunde), Plan/Ist, Moderationskarten
